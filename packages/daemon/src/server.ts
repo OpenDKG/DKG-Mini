@@ -23,6 +23,13 @@ import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
 import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
 import { DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
+import {
+  StagingValidationError,
+  getSandboxPolicy,
+  openCapturesFolder,
+  removeStagedFileSafely,
+  stageUploadedFile,
+} from './sandbox.js';
 import { ReminderScheduler } from './scheduler.js';
 import { WsHub } from './ws.js';
 
@@ -53,6 +60,22 @@ const UpdateSettingsSchema = z.object({
 
 const RejectRunSchema = z.object({
   reason: z.string().optional(),
+});
+
+const StageUploadSchema = z.object({
+  name: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(128).default('application/octet-stream'),
+  base64Data: z.string().min(1),
+  exifStripped: z.boolean().optional(),
+});
+
+const PushClipboardSchema = z.object({
+  text: z.string(),
+  source: z.string().max(120).optional(),
+});
+
+const OpenCapturesSchema = z.object({
+  open: z.boolean().optional(),
 });
 
 export interface CreateDaemonAppOptions {
@@ -106,10 +129,12 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<unknown> {
   const chunks: Buffer[] = [];
   let totalSize = 0;
-  const maxBytes = 2 * 1024 * 1024;
 
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -131,7 +156,8 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp {
   const config = options.config ?? loadConfig();
-  const store = new DaemonStore(options.dataDir ?? config.dataDir);
+  const dataDir = options.dataDir ?? config.dataDir;
+  const store = new DaemonStore(dataDir);
   const wsHub = new WsHub();
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
   const startedAtMs = Date.now();
@@ -202,7 +228,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           ok: true,
           service: '@dkg-mini/daemon',
-          version: '0.1.0',
+          version: '0.2.0',
           uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
           dkgConnected: dkgStatus.connected,
           authRequired: Boolean(config.deviceBearerToken),
@@ -240,6 +266,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         broadcast({ type: 'item_created', item });
         if (item.recipient?.handle) {
           broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
+          if (item.mode === 'message' || item.mode === 'handoff') {
+            broadcast({
+              type: 'peek_notification',
+              id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              mode: item.mode,
+              title: item.title,
+              body: item.body || `${item.mode} for ${item.recipient.handle}`,
+              itemId: item.id,
+              actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
+              timestamp: new Date().toISOString(),
+            });
+          }
         }
         void dkg.publishItem(item);
         sendJson(res, 201, { item });
@@ -361,6 +399,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         broadcast({ type: 'item_created', item });
         if (item.recipient?.handle) {
           broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
+          if (item.mode === 'message' || item.mode === 'handoff') {
+            broadcast({
+              type: 'peek_notification',
+              id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              mode: item.mode,
+              title: item.title,
+              body: item.body || `${item.mode} for ${item.recipient.handle}`,
+              itemId: item.id,
+              actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
+              timestamp: new Date().toISOString(),
+            });
+          }
         }
         void dkg.publishItem(item);
         broadcast({ type: 'bot_mood', mood: 'happy', reason: `Saved ${item.mode}` });
@@ -555,9 +605,101 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      // -----------------------------------------------------------------------
+      // v0.2 Staging, Clipboard Ring, Selective History Clear, Sandbox & Tools
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/staging') {
+        sendJson(res, 200, { attachments: store.listStagedAttachments() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/staging/upload') {
+        const rawBody = await readJsonBody(req, 36 * 1024 * 1024);
+        const input = StageUploadSchema.parse(rawBody);
+        const staged = stageUploadedFile(dataDir, input);
+        const attachment = store.addStagedAttachment(staged);
+        broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
+        sendJson(res, 201, { attachment });
+        return;
+      }
+
+      const stagingMatch = pathname.match(/^\/api\/staging\/([^/]+)$/);
+      if (method === 'DELETE' && stagingMatch) {
+        const id = decodeURIComponent(stagingMatch[1]);
+        const record = store.getStagedAttachmentRecord(id);
+        if (!record) throw new HttpError(404, `Staged attachment ${id} not found`);
+        store.deleteStagedAttachment(id);
+        if (store.countStagedBySha256(record.attachment.sha256) === 0) {
+          removeStagedFileSafely(dataDir, record.storagePath);
+        }
+        broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
+        sendJson(res, 200, { deleted: true, id });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/clipboard/history') {
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 20;
+        sendJson(res, 200, {
+          entries: store.listClipboardHistory(Number.isFinite(limit) ? limit : 20),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/clipboard/history') {
+        const rawBody = await readJsonBody(req);
+        const input = PushClipboardSchema.parse(rawBody);
+        const result = store.pushClipboardEntry(input);
+        if (result.skipped) {
+          sendJson(res, 200, { skipped: true });
+          return;
+        }
+        if (result.entry && !result.duplicate) {
+          broadcast({ type: 'clipboard_updated', entry: result.entry });
+        }
+        sendJson(res, result.duplicate ? 200 : 201, {
+          skipped: false,
+          duplicate: Boolean(result.duplicate),
+          entry: result.entry,
+        });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/clipboard/history') {
+        const deletedCount = store.clearClipboardHistory();
+        sendJson(res, 200, { cleared: true, deletedCount });
+        return;
+      }
+
+      const historyMatch = pathname.match(/^\/api\/history\/([^/]+)$/);
+      if (method === 'DELETE' && historyMatch) {
+        const target = decodeURIComponent(historyMatch[1]);
+        const { deletedCount } = store.clearHistoryForTarget(target);
+        broadcast({ type: 'history_cleared', target, deletedCount });
+        sendJson(res, 200, { target, deletedCount });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/sandbox/policy') {
+        sendJson(res, 200, getSandboxPolicy(dataDir));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tools/open-captures') {
+        const rawBody = await readJsonBody(req);
+        const input = OpenCapturesSchema.parse(rawBody);
+        const result = await openCapturesFolder(dataDir, { open: input.open });
+        sendJson(res, 200, result);
+        return;
+      }
+
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err instanceof StagingValidationError) {
         sendJson(res, err.status, { error: err.message });
         return;
       }

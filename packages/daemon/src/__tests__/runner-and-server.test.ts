@@ -104,15 +104,15 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
 
       const item = store.createItem({
         mode: 'handoff',
-        title: 'Clean build cache',
-        body: 'Run rm -rf dist and rebuild',
+        title: 'Write raw disk image',
+        body: 'Run dd if=/dev/zero of=/tmp/test.img bs=1M count=1',
         handoff: {
           taskId: 'task_hitl_1',
           sourceActorId: store.getSelfIdentity().actorId,
           sourceHandle: '@owner',
           targetHandle: '@owner/opencode',
           targetAgentRuntime: 'opencode',
-          instructions: 'Run rm -rf dist and rebuild',
+          instructions: 'Run dd if=/dev/zero of=/tmp/test.img bs=1M count=1',
           contextNotes: [],
           maxSteps: 10,
           stepTimeoutMs: 5000,
@@ -123,7 +123,7 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
 
       const paused = runner.startRun(item);
       expect(paused.status).toBe('awaiting_approval');
-      expect(paused.requiresApprovalReason).toContain('rm -rf');
+      expect(paused.requiresApprovalReason).toContain('dd if=');
       expect(executed).toBe(false);
 
       const approved = runner.approveRun(paused.runId);
@@ -157,8 +157,8 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
           if (step === 2) {
             return {
               done: true,
-              proposedCommand: 'rm -rf /tmp/foo',
-              output: 'Removed temp dir after approval',
+              proposedCommand: 'dd if=/dev/zero of=/tmp/foo.img bs=1M count=1',
+              output: 'Created image after approval',
             };
           }
           return { done: true, output: 'Done' };
@@ -167,7 +167,7 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
 
       const item = store.createItem({
         mode: 'handoff',
-        title: 'Inspect and clean temp',
+        title: 'Inspect and image temp',
         body: 'Inspect workspace safely',
         handoff: {
           taskId: 'task_mid_hitl_1',
@@ -188,7 +188,7 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
       const paused = await runner.waitForRun(started.runId);
       expect(paused?.status).toBe('awaiting_approval');
       expect(paused?.stepsUsed).toBe(1);
-      expect(paused?.requiresApprovalReason).toContain('rm -rf');
+      expect(paused?.requiresApprovalReason).toContain('dd if=');
       expect(events.some((e) => e.type === 'bot_mood' && e.mood === 'alert')).toBe(true);
 
       const resumed = runner.approveRun(started.runId);

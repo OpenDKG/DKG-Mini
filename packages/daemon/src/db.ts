@@ -7,16 +7,19 @@ import {
   AddContactRequestSchema,
   AgentHandoffPayloadSchema,
   ChecklistStepSchema,
+  ClipboardEntrySchema,
   CreateItemRequestSchema,
   HandoffRunSchema,
   InboxAckRequestSchema,
   RecipientRefSchema,
   RegisterAgentRequestSchema,
+  StagedAttachmentSchema,
   StickyMetaSchema,
   UpdateItemRequestSchema,
   WorkspaceItemSchema,
   decodeInviteCard,
   generateActorId,
+  isSensitiveClipboardText,
   normalizeHandle,
   validateHandle,
   type ActorIdentity,
@@ -24,6 +27,7 @@ import {
   type AddContactRequest,
   type AgentHandoffPayload,
   type ChecklistStep,
+  type ClipboardEntry,
   type CreateItemRequest,
   type HandoffRun,
   type HandoffRunStatus,
@@ -31,6 +35,7 @@ import {
   type ItemStatus,
   type RecipientRef,
   type RegisterAgentRequest,
+  type StagedAttachment,
   type StickyMeta,
   type TrustLevel,
   type UpdateItemRequest,
@@ -126,6 +131,7 @@ function mapRowToItem(row: RawRow): WorkspaceItem {
     checklist: parseJson<ChecklistStep[]>(row.checklist_json),
     sticky: parseJson<StickyMeta>(row.sticky_json),
     handoff: parseJson<AgentHandoffPayload>(row.handoff_json),
+    attachments: parseJson<StagedAttachment[]>(row.attachments_json),
     status: String(row.status),
     visibility: String(row.visibility),
     dkgUal: typeof row.dkg_ual === 'string' && row.dkg_ual ? row.dkg_ual : undefined,
@@ -233,6 +239,7 @@ export class DaemonStore {
         checklist_json TEXT,
         sticky_json TEXT,
         handoff_json TEXT,
+        attachments_json TEXT,
         status TEXT NOT NULL DEFAULT 'active',
         visibility TEXT NOT NULL DEFAULT 'private',
         dkg_ual TEXT,
@@ -332,7 +339,36 @@ export class DaemonStore {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS staged_attachments (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        exif_stripped INTEGER NOT NULL DEFAULT 0,
+        extracted_text TEXT,
+        storage_path TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_staged_attachments_created ON staged_attachments(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS clipboard_history (
+        id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        preview TEXT NOT NULL,
+        source TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_clipboard_history_created ON clipboard_history(created_at DESC);
     `);
+
+    const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
+    if (!itemCols.some((c) => String(c.name) === 'attachments_json')) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN attachments_json TEXT;`);
+    }
   }
 
   private seedDefaultIdentity(): void {
@@ -685,6 +721,7 @@ export class DaemonStore {
       checklist: input.checklist,
       sticky: input.sticky,
       handoff,
+      attachments: input.attachments,
       status: 'active',
       visibility: input.visibility,
       swmSynced: false,
@@ -715,7 +752,7 @@ export class DaemonStore {
         `UPDATE items SET
           mode = ?, title = ?, body = ?, due_at = ?,
           recipient_json = ?, recipients_json = ?, target_agent = ?,
-          checklist_json = ?, sticky_json = ?, handoff_json = ?,
+          checklist_json = ?, sticky_json = ?, handoff_json = ?, attachments_json = ?,
           status = ?, visibility = ?, dkg_ual = ?, swm_synced = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -730,6 +767,7 @@ export class DaemonStore {
         item.checklist ? JSON.stringify(item.checklist) : null,
         item.sticky ? JSON.stringify(item.sticky) : null,
         item.handoff ? JSON.stringify(item.handoff) : null,
+        item.attachments ? JSON.stringify(item.attachments) : null,
         item.status,
         item.visibility,
         item.dkgUal ?? null,
@@ -747,9 +785,9 @@ export class DaemonStore {
         `INSERT INTO items (
           id, mode, title, body, due_at, sender_id, sender_handle, sender_kind,
           recipient_json, recipients_json, target_agent, checklist_json, sticky_json,
-          handoff_json, status, visibility, dkg_ual, swm_synced, reminder_notified_at,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          handoff_json, attachments_json, status, visibility, dkg_ual, swm_synced,
+          reminder_notified_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         item.id,
@@ -766,6 +804,7 @@ export class DaemonStore {
         item.checklist ? JSON.stringify(item.checklist) : null,
         item.sticky ? JSON.stringify(item.sticky) : null,
         item.handoff ? JSON.stringify(item.handoff) : null,
+        item.attachments ? JSON.stringify(item.attachments) : null,
         item.status,
         item.visibility,
         item.dkgUal ?? null,
@@ -1036,6 +1075,8 @@ export class DaemonStore {
     status: HandoffRunStatus;
     maxSteps: number;
     requiresApprovalReason?: string;
+    lastError?: string;
+    finishedAt?: string;
   }): HandoffRun {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
     const now = nowIso();
@@ -1045,7 +1086,7 @@ export class DaemonStore {
           run_id, item_id, task_id, target_actor_id, target_handle, status,
           steps_used, max_steps, requires_approval_reason, last_error, output,
           started_at, updated_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .run(
         runId,
@@ -1056,8 +1097,10 @@ export class DaemonStore {
         params.status,
         params.maxSteps,
         params.requiresApprovalReason ?? null,
+        params.lastError ?? null,
         now,
         now,
+        params.finishedAt ?? null,
       );
 
     return this.getHandoffRun(runId)!;
@@ -1295,5 +1338,253 @@ export class DaemonStore {
       }
     }
     return this.getRuntimeSettings(config);
+  }
+
+  // ---------------------------------------------------------------------------
+  // v0.2 Staging Attachments, Clipboard Ring, & Selective History Clear
+  // ---------------------------------------------------------------------------
+
+  public addStagedAttachment(input: {
+    id?: string;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256: string;
+    exifStripped?: boolean;
+    extractedText?: string;
+    storagePath: string;
+  }): StagedAttachment {
+    const id = input.id ?? `stg_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO staged_attachments (
+          id, name, mime_type, size_bytes, sha256, exif_stripped, extracted_text, storage_path, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.mimeType,
+        input.sizeBytes,
+        input.sha256,
+        input.exifStripped ? 1 : 0,
+        input.extractedText ?? null,
+        input.storagePath,
+        now,
+      );
+
+    return StagedAttachmentSchema.parse({
+      id,
+      name: input.name,
+      mimeType: input.mimeType,
+      sizeBytes: input.sizeBytes,
+      sha256: input.sha256,
+      exifStripped: Boolean(input.exifStripped),
+      ...(input.extractedText !== undefined ? { extractedText: input.extractedText } : {}),
+      createdAt: now,
+    });
+  }
+
+  public listStagedAttachments(): StagedAttachment[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM staged_attachments ORDER BY created_at DESC, rowid DESC`)
+      .all() as RawRow[];
+    return rows.map((row) =>
+      StagedAttachmentSchema.parse({
+        id: String(row.id),
+        name: String(row.name),
+        mimeType: String(row.mime_type),
+        sizeBytes: Number(row.size_bytes),
+        sha256: String(row.sha256),
+        exifStripped: Number(row.exif_stripped ?? 0) === 1,
+        ...(typeof row.extracted_text === 'string'
+          ? { extractedText: row.extracted_text }
+          : {}),
+        createdAt: String(row.created_at),
+      }),
+    );
+  }
+
+  public getStagedAttachmentRecord(
+    id: string,
+  ): { attachment: StagedAttachment; storagePath: string } | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM staged_attachments WHERE id = ?`)
+      .get(id) as RawRow | undefined;
+    if (!row) return undefined;
+    return {
+      attachment: StagedAttachmentSchema.parse({
+        id: String(row.id),
+        name: String(row.name),
+        mimeType: String(row.mime_type),
+        sizeBytes: Number(row.size_bytes),
+        sha256: String(row.sha256),
+        exifStripped: Number(row.exif_stripped ?? 0) === 1,
+        ...(typeof row.extracted_text === 'string'
+          ? { extractedText: row.extracted_text }
+          : {}),
+        createdAt: String(row.created_at),
+      }),
+      storagePath: String(row.storage_path),
+    };
+  }
+
+  public countStagedBySha256(sha256: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM staged_attachments WHERE sha256 = ?`)
+      .get(sha256) as RawRow;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public deleteStagedAttachment(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM staged_attachments WHERE id = ?`).run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public pushClipboardEntry(input: {
+    text: string;
+    source?: string;
+  }): { skipped: boolean; duplicate?: boolean; entry?: ClipboardEntry } {
+    if (isSensitiveClipboardText(input.text)) {
+      return { skipped: true };
+    }
+
+    const latest = this.db
+      .prepare(`SELECT * FROM clipboard_history ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+      .get() as RawRow | undefined;
+
+    if (latest && String(latest.text) === input.text) {
+      return {
+        skipped: false,
+        duplicate: true,
+        entry: ClipboardEntrySchema.parse({
+          id: String(latest.id),
+          text: String(latest.text),
+          preview: String(latest.preview),
+          ...(typeof latest.source === 'string' && latest.source
+            ? { source: latest.source }
+            : {}),
+          createdAt: String(latest.created_at),
+        }),
+      };
+    }
+
+    const id = `clip_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const preview =
+      input.text.replace(/\s+/g, ' ').trim().slice(0, 120) || input.text.slice(0, 120);
+    const createdAt = nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO clipboard_history (id, text, preview, source, created_at) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.text, preview, input.source?.trim() || null, createdAt);
+
+    this.db.exec(
+      `DELETE FROM clipboard_history
+       WHERE id NOT IN (
+         SELECT id FROM clipboard_history ORDER BY created_at DESC, rowid DESC LIMIT 20
+       )`,
+    );
+
+    const entry = ClipboardEntrySchema.parse({
+      id,
+      text: input.text,
+      preview,
+      ...(input.source?.trim() ? { source: input.source.trim() } : {}),
+      createdAt,
+    });
+
+    return { skipped: false, duplicate: false, entry };
+  }
+
+  public listClipboardHistory(limit = 20): ClipboardEntry[] {
+    const boundedLimit = Math.min(Math.max(limit, 1), 100);
+    const rows = this.db
+      .prepare(`SELECT * FROM clipboard_history ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(boundedLimit) as RawRow[];
+    return rows.map((row) =>
+      ClipboardEntrySchema.parse({
+        id: String(row.id),
+        text: String(row.text),
+        preview: String(row.preview),
+        ...(typeof row.source === 'string' && row.source ? { source: row.source } : {}),
+        createdAt: String(row.created_at),
+      }),
+    );
+  }
+
+  public clearClipboardHistory(): number {
+    const res = this.db.prepare(`DELETE FROM clipboard_history`).run();
+    return Number(res.changes ?? 0);
+  }
+
+  public clearHistoryForTarget(target: string): { deletedCount: number } {
+    const decoded = decodeURIComponent(target).trim();
+    if (!decoded) return { deletedCount: 0 };
+
+    const isAll = decoded.toLowerCase() === 'all';
+    const actor = isAll ? undefined : this.findActorByHandleOrId(decoded);
+    const targetId = actor?.actorId ?? decoded;
+    const targetHandle = (
+      actor?.handle ?? (decoded.startsWith('@') ? decoded : `@${decoded}`)
+    ).toLowerCase();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db
+        .prepare(`SELECT * FROM items WHERE mode IN ('message', 'handoff')`)
+        .all() as RawRow[];
+
+      const matchedIds: string[] = [];
+      for (const row of rows) {
+        if (isAll) {
+          matchedIds.push(String(row.id));
+          continue;
+        }
+        const item = mapRowToItem(row);
+        const matchesRef = (ref?: RecipientRef): boolean => {
+          if (!ref) return false;
+          if (ref.actorId && ref.actorId === targetId) return true;
+          if (ref.handle.toLowerCase() === targetHandle) return true;
+          if (targetHandle === '@team' && ref.kind === 'team') return true;
+          return false;
+        };
+
+        const matched =
+          item.senderId === targetId ||
+          item.senderHandle.toLowerCase() === targetHandle ||
+          matchesRef(item.recipient) ||
+          Boolean(item.recipients?.some(matchesRef)) ||
+          item.handoff?.targetActorId === targetId ||
+          item.handoff?.targetHandle.toLowerCase() === targetHandle ||
+          item.handoff?.sourceActorId === targetId ||
+          item.handoff?.sourceHandle.toLowerCase() === targetHandle;
+
+        if (matched) {
+          matchedIds.push(item.id);
+        }
+      }
+
+      if (matchedIds.length > 0) {
+        const delLogs = this.db.prepare(`DELETE FROM agent_logs WHERE item_id = ?`);
+        const delRuns = this.db.prepare(`DELETE FROM handoff_runs WHERE item_id = ?`);
+        const delAcks = this.db.prepare(`DELETE FROM inbox_acks WHERE item_id = ?`);
+        const delItem = this.db.prepare(`DELETE FROM items WHERE id = ?`);
+        for (const itemId of matchedIds) {
+          delLogs.run(itemId);
+          delRuns.run(itemId);
+          delAcks.run(itemId);
+          delItem.run(itemId);
+        }
+      }
+
+      this.db.exec('COMMIT');
+      return { deletedCount: matchedIds.length };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 }
