@@ -1,0 +1,1293 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  ActorIdentitySchema,
+  AddContactRequestSchema,
+  AgentHandoffPayloadSchema,
+  ChecklistStepSchema,
+  CreateItemRequestSchema,
+  HandoffRunSchema,
+  InboxAckRequestSchema,
+  RecipientRefSchema,
+  RegisterAgentRequestSchema,
+  StickyMetaSchema,
+  UpdateItemRequestSchema,
+  WorkspaceItemSchema,
+  decodeInviteCard,
+  generateActorId,
+  normalizeHandle,
+  validateHandle,
+  type ActorIdentity,
+  type ActorKind,
+  type AddContactRequest,
+  type AgentHandoffPayload,
+  type ChecklistStep,
+  type CreateItemRequest,
+  type HandoffRun,
+  type HandoffRunStatus,
+  type InboxAckRequest,
+  type ItemStatus,
+  type RecipientRef,
+  type RegisterAgentRequest,
+  type StickyMeta,
+  type TrustLevel,
+  type UpdateItemRequest,
+  type Visibility,
+  type WorkspaceItem,
+  type WorkspaceMode,
+} from '@dkg-mini/shared';
+import type { DaemonConfig } from './config.js';
+
+export interface AgentLogEntry {
+  id: number;
+  runId: string;
+  itemId: string;
+  level: 'info' | 'warn' | 'error';
+  line: string;
+  timestamp: string;
+}
+
+export interface InboxAckRecord {
+  id: string;
+  itemId: string;
+  actorId: string;
+  status: 'accepted' | 'running' | 'done' | 'failed';
+  message?: string;
+  output?: string;
+  createdAt: string;
+}
+
+export type SyncOpType = 'wm_publish' | 'swm_publish' | 'swm_status';
+
+export interface SyncQueueEntry {
+  id: string;
+  opType: SyncOpType;
+  itemId?: string;
+  payloadJson: string;
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RuntimeSettings {
+  aiProvider: string;
+  opencodeUrl: string;
+  ollamaHost: string;
+  ollamaModel: string;
+  dkgApiUrl: string;
+  dkgContextGraphId: string;
+  autoSyncDkg: boolean;
+  hasAiApiKey: boolean;
+  hasTeamSwmPassphrase: boolean;
+}
+
+export interface ListItemsFilter {
+  mode?: WorkspaceMode;
+  status?: ItemStatus;
+  q?: string;
+  limit?: number;
+}
+
+export interface InboxFilter {
+  status?: ItemStatus;
+  mode?: WorkspaceMode;
+}
+
+interface RawRow {
+  [key: string]: unknown;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function parseJson<T>(raw: unknown): T | undefined {
+  if (typeof raw !== 'string' || !raw) return undefined;
+  return JSON.parse(raw) as T;
+}
+
+function mapRowToItem(row: RawRow): WorkspaceItem {
+  return WorkspaceItemSchema.parse({
+    id: String(row.id),
+    mode: String(row.mode),
+    title: String(row.title),
+    body: String(row.body ?? ''),
+    dueAt: typeof row.due_at === 'string' && row.due_at ? row.due_at : undefined,
+    senderId: String(row.sender_id),
+    senderHandle: String(row.sender_handle),
+    senderKind: String(row.sender_kind),
+    recipient: parseJson<RecipientRef>(row.recipient_json),
+    recipients: parseJson<RecipientRef[]>(row.recipients_json),
+    targetAgent:
+      typeof row.target_agent === 'string' && row.target_agent ? row.target_agent : undefined,
+    checklist: parseJson<ChecklistStep[]>(row.checklist_json),
+    sticky: parseJson<StickyMeta>(row.sticky_json),
+    handoff: parseJson<AgentHandoffPayload>(row.handoff_json),
+    status: String(row.status),
+    visibility: String(row.visibility),
+    dkgUal: typeof row.dkg_ual === 'string' && row.dkg_ual ? row.dkg_ual : undefined,
+    swmSynced: Number(row.swm_synced ?? 0) === 1,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  });
+}
+
+function mapRowToActor(row: RawRow): ActorIdentity {
+  return ActorIdentitySchema.parse({
+    actorId: String(row.actor_id),
+    kind: String(row.kind),
+    handle: String(row.handle),
+    displayName: String(row.display_name),
+    ownerActorId:
+      typeof row.owner_actor_id === 'string' && row.owner_actor_id
+        ? row.owner_actor_id
+        : undefined,
+    agentRuntime:
+      typeof row.agent_runtime === 'string' && row.agent_runtime
+        ? row.agent_runtime
+        : undefined,
+    dkgPeerId:
+      typeof row.dkg_peer_id === 'string' && row.dkg_peer_id ? row.dkg_peer_id : undefined,
+    capabilities: parseJson<string[]>(row.capabilities_json) ?? [],
+    trustLevel: String(row.trust_level),
+    autoAcceptHandoffs: Number(row.auto_accept_handoffs ?? 0) === 1,
+    createdAt: String(row.created_at),
+  });
+}
+
+function mapRowToHandoffRun(row: RawRow): HandoffRun {
+  return HandoffRunSchema.parse({
+    runId: String(row.run_id),
+    itemId: String(row.item_id),
+    taskId: String(row.task_id),
+    targetActorId:
+      typeof row.target_actor_id === 'string' && row.target_actor_id
+        ? row.target_actor_id
+        : undefined,
+    targetHandle: String(row.target_handle),
+    status: String(row.status),
+    stepsUsed: Number(row.steps_used ?? 0),
+    maxSteps: Number(row.max_steps ?? 15),
+    requiresApprovalReason:
+      typeof row.requires_approval_reason === 'string' && row.requires_approval_reason
+        ? row.requires_approval_reason
+        : undefined,
+    lastError:
+      typeof row.last_error === 'string' && row.last_error ? row.last_error : undefined,
+    output: typeof row.output === 'string' && row.output ? row.output : undefined,
+    startedAt: String(row.started_at),
+    updatedAt: String(row.updated_at),
+    finishedAt:
+      typeof row.finished_at === 'string' && row.finished_at ? row.finished_at : undefined,
+  });
+}
+
+export class DaemonStore {
+  public readonly db: DatabaseSync;
+  public readonly dbPath: string;
+
+  constructor(dataDirOrMemory: string) {
+    if (dataDirOrMemory === ':memory:') {
+      this.dbPath = ':memory:';
+    } else {
+      fs.mkdirSync(dataDirOrMemory, { recursive: true });
+      this.dbPath = path.join(dataDirOrMemory, 'dkg-mini.sqlite');
+    }
+
+    this.db = new DatabaseSync(this.dbPath, {
+      enableForeignKeyConstraints: true,
+      timeout: 5000,
+    });
+
+    if (this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+
+    this.migrate();
+    this.seedDefaultIdentity();
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        due_at TEXT,
+        sender_id TEXT NOT NULL,
+        sender_handle TEXT NOT NULL,
+        sender_kind TEXT NOT NULL DEFAULT 'human',
+        recipient_json TEXT,
+        recipients_json TEXT,
+        target_agent TEXT,
+        checklist_json TEXT,
+        sticky_json TEXT,
+        handoff_json TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        visibility TEXT NOT NULL DEFAULT 'private',
+        dkg_ual TEXT,
+        swm_synced INTEGER NOT NULL DEFAULT 0,
+        reminder_notified_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_items_mode ON items(mode);
+      CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
+      CREATE INDEX IF NOT EXISTS idx_items_due_at ON items(due_at);
+      CREATE INDEX IF NOT EXISTS idx_items_updated_at ON items(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS actors (
+        actor_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        handle TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        owner_actor_id TEXT,
+        agent_runtime TEXT,
+        dkg_peer_id TEXT,
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        trust_level TEXT NOT NULL DEFAULT 'known',
+        auto_accept_handoffs INTEGER NOT NULL DEFAULT 0,
+        is_self INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_actors_handle ON actors(handle);
+      CREATE INDEX IF NOT EXISTS idx_actors_is_self ON actors(is_self);
+
+      CREATE TABLE IF NOT EXISTS inbox_acks (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message TEXT,
+        output TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_inbox_acks_item ON inbox_acks(item_id);
+
+      CREATE TABLE IF NOT EXISTS handoff_runs (
+        run_id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        target_actor_id TEXT,
+        target_handle TEXT NOT NULL,
+        status TEXT NOT NULL,
+        steps_used INTEGER NOT NULL DEFAULT 0,
+        max_steps INTEGER NOT NULL DEFAULT 15,
+        requires_approval_reason TEXT,
+        last_error TEXT,
+        output TEXT,
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_handoff_runs_item ON handoff_runs(item_id);
+      CREATE INDEX IF NOT EXISTS idx_handoff_runs_status ON handoff_runs(status);
+
+      CREATE TABLE IF NOT EXISTS agent_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES handoff_runs(run_id) ON DELETE CASCADE,
+        item_id TEXT NOT NULL,
+        level TEXT NOT NULL,
+        line TEXT NOT NULL,
+        timestamp TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_logs_run ON agent_logs(run_id, id);
+
+      CREATE TABLE IF NOT EXISTS sync_queue (
+        id TEXT PRIMARY KEY,
+        op_type TEXT NOT NULL,
+        item_id TEXT,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sync_queue_created ON sync_queue(created_at);
+
+      CREATE TABLE IF NOT EXISTS seen_swm_packets (
+        packet_id TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  private seedDefaultIdentity(): void {
+    const existingSelf = this.db
+      .prepare(
+        `SELECT * FROM actors WHERE kind = 'human' AND is_self = 1 ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get() as RawRow | undefined;
+
+    const now = nowIso();
+    let ownerId: string;
+    let ownerHandle: string;
+
+    if (!existingSelf) {
+      ownerId = generateActorId('human');
+      ownerHandle = '@owner';
+      this.db
+        .prepare(
+          `INSERT INTO actors (
+            actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+            dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+            created_at, updated_at
+          ) VALUES (?, 'human', ?, ?, NULL, NULL, NULL, ?, 'self', 0, 1, ?, ?)`,
+        )
+        .run(ownerId, ownerHandle, 'Owner', JSON.stringify(['workspace', 'approve']), now, now);
+    } else {
+      ownerId = String(existingSelf.actor_id);
+      ownerHandle = String(existingSelf.handle);
+    }
+
+    const existingAgents = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM actors WHERE kind = 'agent' AND is_self = 1`)
+      .get() as RawRow;
+    if (Number(existingAgents?.cnt ?? 0) === 0) {
+      const agentHandle = `${ownerHandle}/opencode`;
+      const agentId = generateActorId('agent');
+      this.db
+        .prepare(
+          `INSERT INTO actors (
+            actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+            dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+            created_at, updated_at
+          ) VALUES (?, 'agent', ?, ?, ?, 'opencode', NULL, ?, 'self', 0, 1, ?, ?)`,
+        )
+        .run(
+          agentId,
+          agentHandle,
+          'OpenCode Runner',
+          ownerId,
+          JSON.stringify(['code', 'test', 'handoff']),
+          now,
+          now,
+        );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Identity & Contacts
+  // ---------------------------------------------------------------------------
+
+  public getSelfIdentity(): ActorIdentity {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM actors WHERE kind = 'human' AND is_self = 1 ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get() as RawRow | undefined;
+    if (!row) {
+      this.seedDefaultIdentity();
+      return this.getSelfIdentity();
+    }
+    return mapRowToActor(row);
+  }
+
+  public listLocalAgents(): ActorIdentity[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM actors WHERE kind = 'agent' AND is_self = 1 ORDER BY created_at ASC`,
+      )
+      .all() as RawRow[];
+    return rows.map(mapRowToActor);
+  }
+
+  public updateSelfIdentity(input: {
+    handle?: string;
+    displayName?: string;
+    dkgPeerId?: string;
+    capabilities?: string[];
+  }): ActorIdentity {
+    const current = this.getSelfIdentity();
+    let nextHandle = current.handle;
+    if (input.handle !== undefined) {
+      const normalized = normalizeHandle(input.handle, 'human');
+      const check = validateHandle(normalized, 'human');
+      if (!check.valid) {
+        throw new Error(check.reason ?? 'Invalid human handle');
+      }
+      nextHandle = normalized;
+    }
+
+    const nextDisplayName = input.displayName?.trim() || current.displayName;
+    const nextPeerId =
+      input.dkgPeerId !== undefined ? input.dkgPeerId.trim() || null : current.dkgPeerId ?? null;
+    const nextCapabilities = input.capabilities ?? current.capabilities;
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `UPDATE actors
+         SET handle = ?, display_name = ?, dkg_peer_id = ?, capabilities_json = ?, updated_at = ?
+         WHERE actor_id = ?`,
+      )
+      .run(
+        nextHandle,
+        nextDisplayName,
+        nextPeerId,
+        JSON.stringify(nextCapabilities),
+        now,
+        current.actorId,
+      );
+
+    return this.getSelfIdentity();
+  }
+
+  public registerLocalAgent(rawInput: RegisterAgentRequest): ActorIdentity {
+    const input = RegisterAgentRequestSchema.parse(rawInput);
+    const self = this.getSelfIdentity();
+    let handle = input.handle.trim().toLowerCase();
+    if (!handle.startsWith('@')) {
+      handle = handle.includes('/') || handle.startsWith('agent:')
+        ? `@${handle}`
+        : `${self.handle}/${handle.replace(/\s+/g, '-')}`;
+    }
+    const check = validateHandle(handle, 'agent');
+    if (!check.valid) {
+      throw new Error(check.reason ?? 'Invalid agent handle');
+    }
+
+    const actorId = generateActorId('agent');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO actors (
+          actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          created_at, updated_at
+        ) VALUES (?, 'agent', ?, ?, ?, ?, NULL, ?, 'self', ?, 1, ?, ?)`,
+      )
+      .run(
+        actorId,
+        handle,
+        input.displayName.trim(),
+        self.actorId,
+        input.agentRuntime,
+        JSON.stringify(input.capabilities),
+        input.autoAcceptHandoffs ? 1 : 0,
+        now,
+        now,
+      );
+
+    return this.getActorById(actorId)!;
+  }
+
+  public deleteLocalAgent(actorId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM actors WHERE actor_id = ? AND kind = 'agent' AND is_self = 1`)
+      .run(actorId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public listContacts(): ActorIdentity[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM actors WHERE is_self = 0 ORDER BY display_name ASC, created_at ASC`)
+      .all() as RawRow[];
+    return rows.map(mapRowToActor);
+  }
+
+  public addContact(rawInput: AddContactRequest): ActorIdentity {
+    const input = AddContactRequestSchema.parse(rawInput);
+    const normalized = normalizeHandle(input.handle, input.kind);
+    const check = validateHandle(normalized, input.kind);
+    if (!check.valid) {
+      throw new Error(check.reason ?? 'Invalid contact handle');
+    }
+
+    const actorId = generateActorId(input.kind);
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO actors (
+          actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        actorId,
+        input.kind,
+        normalized,
+        input.displayName.trim(),
+        input.agentRuntime ?? null,
+        input.dkgPeerId?.trim() || null,
+        JSON.stringify(input.capabilities),
+        input.trustLevel,
+        input.autoAcceptHandoffs ? 1 : 0,
+        now,
+        now,
+      );
+
+    return this.getActorById(actorId)!;
+  }
+
+  public importContactCard(
+    uri: string,
+    options?: { trustLevel?: Exclude<TrustLevel, 'self'>; autoAcceptHandoffs?: boolean },
+  ): ActorIdentity {
+    const payload = decodeInviteCard(uri);
+    const existing = this.getActorById(payload.actorId);
+    if (existing && existing.trustLevel === 'self') {
+      return existing;
+    }
+
+    const now = nowIso();
+    const trustLevel = options?.trustLevel ?? existing?.trustLevel ?? 'known';
+    const autoAccept =
+      options?.autoAcceptHandoffs ?? existing?.autoAcceptHandoffs ?? false;
+
+    this.db
+      .prepare(
+        `INSERT INTO actors (
+          actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(actor_id) DO UPDATE SET
+          kind = excluded.kind,
+          handle = excluded.handle,
+          display_name = excluded.display_name,
+          agent_runtime = excluded.agent_runtime,
+          dkg_peer_id = excluded.dkg_peer_id,
+          capabilities_json = excluded.capabilities_json,
+          trust_level = excluded.trust_level,
+          auto_accept_handoffs = excluded.auto_accept_handoffs,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        payload.actorId,
+        payload.kind,
+        payload.handle.toLowerCase(),
+        payload.displayName,
+        payload.agentRuntime ?? null,
+        payload.dkgPeerId ?? null,
+        JSON.stringify(payload.capabilities),
+        trustLevel,
+        autoAccept ? 1 : 0,
+        existing?.createdAt ?? now,
+        now,
+      );
+
+    return this.getActorById(payload.actorId)!;
+  }
+
+  public deleteContact(actorId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM actors WHERE actor_id = ? AND is_self = 0`)
+      .run(actorId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public getActorById(actorId: string): ActorIdentity | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM actors WHERE actor_id = ?`)
+      .get(actorId) as RawRow | undefined;
+    return row ? mapRowToActor(row) : undefined;
+  }
+
+  public findActorByHandleOrId(handleOrId: string): ActorIdentity | undefined {
+    const trimmed = decodeURIComponent(handleOrId).trim();
+    if (!trimmed) return undefined;
+
+    const byId = this.getActorById(trimmed);
+    if (byId) return byId;
+
+    const candidateHandle = trimmed.startsWith('@')
+      ? trimmed.toLowerCase()
+      : `@${trimmed.toLowerCase()}`;
+    const row = this.db
+      .prepare(`SELECT * FROM actors WHERE lower(handle) = ?`)
+      .get(candidateHandle) as RawRow | undefined;
+    return row ? mapRowToActor(row) : undefined;
+  }
+
+  public isSelfOrOwnedActor(actorIdOrHandle: string): boolean {
+    const actor = this.findActorByHandleOrId(actorIdOrHandle);
+    if (!actor) return false;
+    return actor.trustLevel === 'self';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace Items & Inbox
+  // ---------------------------------------------------------------------------
+
+  public createItem(
+    rawInput: CreateItemRequest,
+    senderOverride?: { actorId: string; handle: string; kind: ActorKind },
+  ): WorkspaceItem {
+    const input = CreateItemRequestSchema.parse(rawInput);
+    const self = this.getSelfIdentity();
+    const sender = senderOverride ?? {
+      actorId: self.actorId,
+      handle: self.handle,
+      kind: self.kind,
+    };
+
+    const id = `item_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const now = nowIso();
+    const recipient = input.recipient ? this.resolveRecipient(input.recipient) : undefined;
+    const recipients = input.recipients?.map((r) => this.resolveRecipient(r));
+
+    let handoff = input.handoff ? AgentHandoffPayloadSchema.parse(input.handoff) : undefined;
+    if (input.mode === 'handoff' && !handoff && (recipient || input.targetAgent)) {
+      const targetHandle = recipient?.handle ?? `${self.handle}/${input.targetAgent ?? 'opencode'}`;
+      const matchedTarget = this.findActorByHandleOrId(targetHandle);
+      handoff = AgentHandoffPayloadSchema.parse({
+        taskId: `task_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        sourceActorId: sender.actorId,
+        sourceHandle: sender.handle,
+        targetActorId: recipient?.actorId ?? matchedTarget?.actorId,
+        targetHandle: matchedTarget?.handle ?? targetHandle,
+        targetAgentRuntime: input.targetAgent ?? matchedTarget?.agentRuntime ?? 'opencode',
+        instructions: input.body || input.title,
+        contextNotes: [],
+        maxSteps: 15,
+        stepTimeoutMs: 60000,
+        requireApproval: true,
+      });
+    }
+
+    const item = WorkspaceItemSchema.parse({
+      id,
+      mode: input.mode,
+      title: input.title,
+      body: input.body,
+      dueAt: input.dueAt,
+      senderId: sender.actorId,
+      senderHandle: sender.handle,
+      senderKind: sender.kind,
+      recipient,
+      recipients,
+      targetAgent: input.targetAgent,
+      checklist: input.checklist,
+      sticky: input.sticky,
+      handoff,
+      status: 'active',
+      visibility: input.visibility,
+      swmSynced: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.insertItemRecord(item);
+    return item;
+  }
+
+  public upsertExternalItem(itemInput: WorkspaceItem): { item: WorkspaceItem; created: boolean } {
+    const item = WorkspaceItemSchema.parse(itemInput);
+    const existing = this.getItemById(item.id);
+    if (!existing) {
+      this.insertItemRecord(item);
+      return { item, created: true };
+    }
+
+    this.db
+      .prepare(
+        `UPDATE items SET
+          mode = ?, title = ?, body = ?, due_at = ?,
+          recipient_json = ?, recipients_json = ?, target_agent = ?,
+          checklist_json = ?, sticky_json = ?, handoff_json = ?,
+          status = ?, visibility = ?, dkg_ual = ?, swm_synced = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        item.mode,
+        item.title,
+        item.body,
+        item.dueAt ?? null,
+        item.recipient ? JSON.stringify(item.recipient) : null,
+        item.recipients ? JSON.stringify(item.recipients) : null,
+        item.targetAgent ?? null,
+        item.checklist ? JSON.stringify(item.checklist) : null,
+        item.sticky ? JSON.stringify(item.sticky) : null,
+        item.handoff ? JSON.stringify(item.handoff) : null,
+        item.status,
+        item.visibility,
+        item.dkgUal ?? null,
+        item.swmSynced ? 1 : 0,
+        item.updatedAt,
+        item.id,
+      );
+
+    return { item: this.getItemById(item.id)!, created: false };
+  }
+
+  private insertItemRecord(item: WorkspaceItem): void {
+    this.db
+      .prepare(
+        `INSERT INTO items (
+          id, mode, title, body, due_at, sender_id, sender_handle, sender_kind,
+          recipient_json, recipients_json, target_agent, checklist_json, sticky_json,
+          handoff_json, status, visibility, dkg_ual, swm_synced, reminder_notified_at,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        item.id,
+        item.mode,
+        item.title,
+        item.body,
+        item.dueAt ?? null,
+        item.senderId,
+        item.senderHandle,
+        item.senderKind,
+        item.recipient ? JSON.stringify(item.recipient) : null,
+        item.recipients ? JSON.stringify(item.recipients) : null,
+        item.targetAgent ?? null,
+        item.checklist ? JSON.stringify(item.checklist) : null,
+        item.sticky ? JSON.stringify(item.sticky) : null,
+        item.handoff ? JSON.stringify(item.handoff) : null,
+        item.status,
+        item.visibility,
+        item.dkgUal ?? null,
+        item.swmSynced ? 1 : 0,
+        item.createdAt,
+        item.updatedAt,
+      );
+  }
+
+  private resolveRecipient(ref: RecipientRef): RecipientRef {
+    const parsed = RecipientRefSchema.parse(ref);
+    if (parsed.kind === 'self') {
+      const self = this.getSelfIdentity();
+      return {
+        kind: 'self',
+        actorId: self.actorId,
+        handle: self.handle,
+        displayName: self.displayName,
+      };
+    }
+    if (parsed.kind === 'team') {
+      return {
+        kind: 'team',
+        handle: parsed.handle || '@team',
+        displayName: parsed.displayName ?? 'Team SWM',
+      };
+    }
+    const matched =
+      (parsed.actorId ? this.getActorById(parsed.actorId) : undefined) ??
+      this.findActorByHandleOrId(parsed.handle);
+    if (matched) {
+      return {
+        kind: matched.kind,
+        actorId: matched.actorId,
+        handle: matched.handle,
+        displayName: matched.displayName,
+      };
+    }
+    return parsed;
+  }
+
+  public getItemById(id: string): WorkspaceItem | undefined {
+    const row = this.db.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as RawRow | undefined;
+    return row ? mapRowToItem(row) : undefined;
+  }
+
+  public listItems(filter: ListItemsFilter = {}): WorkspaceItem[] {
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (filter.mode) {
+      conditions.push('mode = ?');
+      params.push(filter.mode);
+    }
+    if (filter.status) {
+      conditions.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter.q?.trim()) {
+      const pattern = `%${filter.q.trim().toLowerCase()}%`;
+      conditions.push(
+        '(lower(title) LIKE ? OR lower(body) LIKE ? OR lower(sender_handle) LIKE ?)',
+      );
+      params.push(pattern, pattern, pattern);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(filter.limit ?? 200, 1), 500);
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM items ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as RawRow[];
+    return rows.map(mapRowToItem);
+  }
+
+  public updateItem(id: string, rawInput: UpdateItemRequest): WorkspaceItem | undefined {
+    const existing = this.getItemById(id);
+    if (!existing) return undefined;
+
+    const input = UpdateItemRequestSchema.parse(rawInput);
+    const now = nowIso();
+    const nextDueAt = input.dueAt === null ? undefined : (input.dueAt ?? existing.dueAt);
+    const dueAtChanged = input.dueAt !== undefined && input.dueAt !== existing.dueAt;
+
+    const updated = WorkspaceItemSchema.parse({
+      ...existing,
+      title: input.title ?? existing.title,
+      body: input.body ?? existing.body,
+      dueAt: nextDueAt,
+      status: input.status ?? existing.status,
+      checklist: input.checklist
+        ? input.checklist.map((c) => ChecklistStepSchema.parse(c))
+        : existing.checklist,
+      sticky: input.sticky ? StickyMetaSchema.parse(input.sticky) : existing.sticky,
+      visibility: input.visibility ?? existing.visibility,
+      updatedAt: now,
+    });
+
+    this.db
+      .prepare(
+        `UPDATE items SET
+          title = ?, body = ?, due_at = ?, status = ?,
+          checklist_json = ?, sticky_json = ?, visibility = ?,
+          reminder_notified_at = CASE WHEN ? = 1 THEN NULL ELSE reminder_notified_at END,
+          updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        updated.title,
+        updated.body,
+        updated.dueAt ?? null,
+        updated.status,
+        updated.checklist ? JSON.stringify(updated.checklist) : null,
+        updated.sticky ? JSON.stringify(updated.sticky) : null,
+        updated.visibility,
+        dueAtChanged ? 1 : 0,
+        updated.updatedAt,
+        id,
+      );
+
+    return this.getItemById(id);
+  }
+
+  public setItemDkgUal(id: string, dkgUal: string, visibility?: Visibility): WorkspaceItem | undefined {
+    const existing = this.getItemById(id);
+    if (!existing) return undefined;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE items SET dkg_ual = ?, visibility = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(dkgUal, visibility ?? existing.visibility, now, id);
+    return this.getItemById(id);
+  }
+
+  public setItemSwmSynced(id: string, synced: boolean): void {
+    this.db
+      .prepare(`UPDATE items SET swm_synced = ?, updated_at = ? WHERE id = ?`)
+      .run(synced ? 1 : 0, nowIso(), id);
+  }
+
+  public deleteItem(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM items WHERE id = ?`).run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public getDueReminders(referenceIso: string = nowIso()): WorkspaceItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM items
+         WHERE mode = 'reminder'
+           AND status = 'active'
+           AND due_at IS NOT NULL
+           AND reminder_notified_at IS NULL
+           AND due_at <= ?
+         ORDER BY due_at ASC`,
+      )
+      .all(referenceIso) as RawRow[];
+    return rows.map(mapRowToItem);
+  }
+
+  public markReminderNotified(id: string, notifiedAt: string = nowIso()): void {
+    this.db
+      .prepare(`UPDATE items SET reminder_notified_at = ? WHERE id = ?`)
+      .run(notifiedAt, id);
+  }
+
+  public getInboxForActor(
+    handleOrId: string,
+    filter: InboxFilter = {},
+  ): { actor?: ActorIdentity; items: WorkspaceItem[] } {
+    const decoded = decodeURIComponent(handleOrId).trim();
+    const actor = this.findActorByHandleOrId(decoded);
+    const targetId = actor?.actorId ?? decoded;
+    const targetHandle = (
+      actor?.handle ?? (decoded.startsWith('@') ? decoded : `@${decoded}`)
+    ).toLowerCase();
+
+    const allItems = this.listItems({
+      mode: filter.mode,
+      status: filter.status,
+      limit: 500,
+    });
+
+    const matched = allItems.filter((item) => {
+      if (targetHandle === '@team') {
+        return (
+          item.recipient?.kind === 'team' ||
+          item.recipient?.handle.toLowerCase() === '@team' ||
+          item.recipients?.some((r) => r.kind === 'team')
+        );
+      }
+
+      const matchesRef = (ref?: RecipientRef) => {
+        if (!ref) return false;
+        if (ref.actorId && ref.actorId === targetId) return true;
+        if (ref.handle.toLowerCase() === targetHandle) return true;
+        return false;
+      };
+
+      if (matchesRef(item.recipient)) return true;
+      if (item.recipients?.some(matchesRef)) return true;
+      if (item.handoff) {
+        if (item.handoff.targetActorId && item.handoff.targetActorId === targetId) return true;
+        if (item.handoff.targetHandle.toLowerCase() === targetHandle) return true;
+      }
+      return false;
+    });
+
+    return { actor, items: matched };
+  }
+
+  public ackInboxItem(
+    itemId: string,
+    rawAck: InboxAckRequest,
+  ): { item: WorkspaceItem; ack: InboxAckRecord } | undefined {
+    const existing = this.getItemById(itemId);
+    if (!existing) return undefined;
+
+    const ackInput = InboxAckRequestSchema.parse(rawAck);
+    const ackId = `ack_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO inbox_acks (id, item_id, actor_id, status, message, output, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ackId,
+        itemId,
+        ackInput.actorId,
+        ackInput.status,
+        ackInput.message ?? null,
+        ackInput.output ?? null,
+        now,
+      );
+
+    this.db
+      .prepare(`UPDATE items SET status = ?, updated_at = ? WHERE id = ?`)
+      .run(ackInput.status, now, itemId);
+
+    const updatedItem = this.getItemById(itemId)!;
+    return {
+      item: updatedItem,
+      ack: {
+        id: ackId,
+        itemId,
+        actorId: ackInput.actorId,
+        status: ackInput.status,
+        message: ackInput.message,
+        output: ackInput.output,
+        createdAt: now,
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Handoff Runs & Agent Logs
+  // ---------------------------------------------------------------------------
+
+  public createHandoffRun(params: {
+    itemId: string;
+    taskId: string;
+    targetActorId?: string;
+    targetHandle: string;
+    status: HandoffRunStatus;
+    maxSteps: number;
+    requiresApprovalReason?: string;
+  }): HandoffRun {
+    const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO handoff_runs (
+          run_id, item_id, task_id, target_actor_id, target_handle, status,
+          steps_used, max_steps, requires_approval_reason, last_error, output,
+          started_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, NULL)`,
+      )
+      .run(
+        runId,
+        params.itemId,
+        params.taskId,
+        params.targetActorId ?? null,
+        params.targetHandle,
+        params.status,
+        params.maxSteps,
+        params.requiresApprovalReason ?? null,
+        now,
+        now,
+      );
+
+    return this.getHandoffRun(runId)!;
+  }
+
+  public getHandoffRun(runId: string): HandoffRun | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM handoff_runs WHERE run_id = ?`)
+      .get(runId) as RawRow | undefined;
+    return row ? mapRowToHandoffRun(row) : undefined;
+  }
+
+  public listHandoffRuns(itemId?: string): HandoffRun[] {
+    const rows = itemId
+      ? (this.db
+          .prepare(`SELECT * FROM handoff_runs WHERE item_id = ? ORDER BY started_at DESC`)
+          .all(itemId) as RawRow[])
+      : (this.db
+          .prepare(`SELECT * FROM handoff_runs ORDER BY started_at DESC LIMIT 100`)
+          .all() as RawRow[]);
+    return rows.map(mapRowToHandoffRun);
+  }
+
+  public updateHandoffRun(
+    runId: string,
+    patch: {
+      status?: HandoffRunStatus;
+      stepsUsed?: number;
+      requiresApprovalReason?: string | null;
+      lastError?: string | null;
+      output?: string | null;
+      finishedAt?: string | null;
+    },
+  ): HandoffRun | undefined {
+    const existing = this.getHandoffRun(runId);
+    if (!existing) return undefined;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE handoff_runs SET
+          status = ?,
+          steps_used = ?,
+          requires_approval_reason = ?,
+          last_error = ?,
+          output = ?,
+          updated_at = ?,
+          finished_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.stepsUsed ?? existing.stepsUsed,
+        patch.requiresApprovalReason === null
+          ? null
+          : (patch.requiresApprovalReason ?? existing.requiresApprovalReason ?? null),
+        patch.lastError === null ? null : (patch.lastError ?? existing.lastError ?? null),
+        patch.output === null ? null : (patch.output ?? existing.output ?? null),
+        now,
+        patch.finishedAt === null ? null : (patch.finishedAt ?? existing.finishedAt ?? null),
+        runId,
+      );
+
+    return this.getHandoffRun(runId);
+  }
+
+  public appendAgentLog(
+    runId: string,
+    itemId: string,
+    level: 'info' | 'warn' | 'error',
+    line: string,
+    timestamp: string = nowIso(),
+  ): AgentLogEntry {
+    const res = this.db
+      .prepare(
+        `INSERT INTO agent_logs (run_id, item_id, level, line, timestamp) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(runId, itemId, level, line, timestamp);
+    return {
+      id: Number(res.lastInsertRowid),
+      runId,
+      itemId,
+      level,
+      line,
+      timestamp,
+    };
+  }
+
+  public listAgentLogs(runId: string): AgentLogEntry[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_logs WHERE run_id = ? ORDER BY id ASC`)
+      .all(runId) as RawRow[];
+    return rows.map((row) => ({
+      id: Number(row.id),
+      runId: String(row.run_id),
+      itemId: String(row.item_id),
+      level: String(row.level) as 'info' | 'warn' | 'error',
+      line: String(row.line),
+      timestamp: String(row.timestamp),
+    }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Offline DKG Sync Queue & Seen SWM Packets
+  // ---------------------------------------------------------------------------
+
+  public enqueueSync(opType: SyncOpType, payload: unknown, itemId?: string): SyncQueueEntry {
+    const id = `sync_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = nowIso();
+    const payloadJson = JSON.stringify(payload);
+    this.db
+      .prepare(
+        `INSERT INTO sync_queue (id, op_type, item_id, payload_json, attempts, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`,
+      )
+      .run(id, opType, itemId ?? null, payloadJson, now, now);
+
+    return {
+      id,
+      opType,
+      itemId,
+      payloadJson,
+      attempts: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  public listSyncQueue(limit = 50): SyncQueueEntry[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sync_queue ORDER BY created_at ASC LIMIT ?`)
+      .all(limit) as RawRow[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      opType: String(row.op_type) as SyncOpType,
+      itemId: typeof row.item_id === 'string' ? row.item_id : undefined,
+      payloadJson: String(row.payload_json),
+      attempts: Number(row.attempts ?? 0),
+      lastError: typeof row.last_error === 'string' ? row.last_error : undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  public deleteSyncQueueEntry(id: string): void {
+    this.db.prepare(`DELETE FROM sync_queue WHERE id = ?`).run(id);
+  }
+
+  public markSyncQueueAttempt(id: string, errorMessage: string): void {
+    this.db
+      .prepare(
+        `UPDATE sync_queue SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(errorMessage, nowIso(), id);
+  }
+
+  public countSyncQueue(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM sync_queue`).get() as RawRow;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public hasSeenSwmPacket(packetId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT packet_id FROM seen_swm_packets WHERE packet_id = ?`)
+      .get(packetId) as RawRow | undefined;
+    return Boolean(row);
+  }
+
+  public markSeenSwmPacket(packetId: string): void {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO seen_swm_packets (packet_id, received_at) VALUES (?, ?)`)
+      .run(packetId, nowIso());
+  }
+
+  // ---------------------------------------------------------------------------
+  // Runtime Settings
+  // ---------------------------------------------------------------------------
+
+  public getSetting(key: string): string | undefined {
+    const row = this.db
+      .prepare(`SELECT value FROM settings WHERE key = ?`)
+      .get(key) as RawRow | undefined;
+    return typeof row?.value === 'string' ? row.value : undefined;
+  }
+
+  public setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(key, value, nowIso());
+  }
+
+  public getRuntimeSettings(config: DaemonConfig): RuntimeSettings {
+    return {
+      aiProvider: this.getSetting('aiProvider') ?? config.aiProvider,
+      opencodeUrl: this.getSetting('opencodeUrl') ?? config.opencodeUrl,
+      ollamaHost: this.getSetting('ollamaHost') ?? config.ollamaHost,
+      ollamaModel: this.getSetting('ollamaModel') ?? config.ollamaModel,
+      dkgApiUrl: this.getSetting('dkgApiUrl') ?? config.dkgApiUrl,
+      dkgContextGraphId: this.getSetting('dkgContextGraphId') ?? config.dkgContextGraphId,
+      autoSyncDkg: (this.getSetting('autoSyncDkg') ?? 'true') === 'true',
+      hasAiApiKey: Boolean(config.aiProviderApiKey),
+      hasTeamSwmPassphrase: Boolean(config.teamSwmPassphrase),
+    };
+  }
+
+  public updateRuntimeSettings(
+    patch: Partial<{
+      aiProvider: string;
+      opencodeUrl: string;
+      ollamaHost: string;
+      ollamaModel: string;
+      dkgApiUrl: string;
+      dkgContextGraphId: string;
+      autoSyncDkg: boolean;
+    }>,
+    config: DaemonConfig,
+  ): RuntimeSettings {
+    const entries: Array<[string, string | undefined]> = [
+      ['aiProvider', patch.aiProvider],
+      ['opencodeUrl', patch.opencodeUrl],
+      ['ollamaHost', patch.ollamaHost],
+      ['ollamaModel', patch.ollamaModel],
+      ['dkgApiUrl', patch.dkgApiUrl],
+      ['dkgContextGraphId', patch.dkgContextGraphId],
+      [
+        'autoSyncDkg',
+        patch.autoSyncDkg !== undefined ? String(patch.autoSyncDkg) : undefined,
+      ],
+    ];
+    for (const [key, value] of entries) {
+      if (value !== undefined) {
+        this.setSetting(key, value);
+      }
+    }
+    return this.getRuntimeSettings(config);
+  }
+}
