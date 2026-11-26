@@ -6,12 +6,11 @@ import {
   type StickyMeta,
   type WorkspaceItem,
 } from '@dkg-mini/shared';
-import { SPRING_COZY, STICKY_PALETTE, type ThemeVariant } from '../../lib/theme';
+import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
 interface StickyWorkspaceProps {
   items: WorkspaceItem[];
-  themeVariant: ThemeVariant;
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
   onQuickCreate: (color: StickyColor) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -21,7 +20,6 @@ const DEFAULT_ROTATIONS = [-2.2, 1.8, -1.2, 2.4, -1.6, 1.4];
 
 export function StickyWorkspace({
   items,
-  themeVariant,
   onUpdateSticky,
   onQuickCreate,
   onDelete,
@@ -92,8 +90,8 @@ export function StickyWorkspace({
                 transition={SPRING_COZY}
                 className="group relative flex min-h-[126px] flex-col justify-between rounded-2xl p-3 shadow-md"
                 style={{
-                  background: themeVariant === 'dark' ? palette.darkBg : palette.lightBg,
-                  border: `1px solid ${themeVariant === 'dark' ? palette.darkBorder : palette.lightBorder}`,
+                  background: palette.darkBg,
+                  border: `1px solid ${palette.darkBorder}`,
                 }}
               >
                 {/* Header: Pin + Delete */}
@@ -111,8 +109,8 @@ export function StickyWorkspace({
                     className={cn(
                       'inline-flex cursor-pointer items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition',
                       pinned
-                        ? 'bg-black/20 text-[var(--text-primary)]'
-                        : 'text-[var(--text-muted)] hover:bg-black/10',
+                        ? 'bg-black/25 text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:bg-black/15',
                     )}
                   >
                     <Pin size={11} className={pinned ? 'fill-current' : ''} style={{ color: palette.accent }} />

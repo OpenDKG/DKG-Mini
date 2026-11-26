@@ -3,14 +3,40 @@ import { motion } from 'motion/react';
 interface IconProps {
   active?: boolean;
   hovered?: boolean;
+  running?: boolean;
   color?: string;
   size?: number;
 }
 
-export function NoteIcon({ active, hovered, color = 'currentColor', size = 18 }: IconProps) {
-  const animate = active || hovered;
+export function NoteIcon({ active, hovered, running, color = 'currentColor', size = 18 }: IconProps) {
+  const animate = active || hovered || running;
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className="overflow-visible">
+    <motion.svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className="overflow-visible"
+      animate={
+        hovered
+          ? { rotate: [-6, 6, -3, 0], scale: 1.12 }
+          : active || running
+            ? { scale: [1, 1.05, 1] }
+            : { rotate: 0, scale: 1 }
+      }
+      transition={
+        hovered
+          ? { type: 'spring', stiffness: 460, damping: 14 }
+          : active || running
+            ? { duration: 2.6, repeat: Infinity, ease: 'easeInOut' }
+            : { duration: 0.2 }
+      }
+      style={
+        active || running
+          ? { filter: `drop-shadow(0 0 6px ${color}88)` }
+          : undefined
+      }
+    >
       <rect
         x="4"
         y="3.5"
@@ -40,19 +66,19 @@ export function NoteIcon({ active, hovered, color = 'currentColor', size = 18 }:
         transition={{ duration: 0.45, ease: 'easeOut' }}
       />
       <motion.g
-        animate={animate ? { rotate: [-12, 8, -4], x: [0, 1, 0], y: [0, -1, 0] } : { rotate: 0, x: 0, y: 0 }}
+        animate={animate ? { rotate: [-14, 10, -4], x: [0, 1.2, 0], y: [0, -1.2, 0] } : { rotate: 0, x: 0, y: 0 }}
         transition={{ duration: 0.45, ease: 'easeOut' }}
         style={{ transformOrigin: '18px 15px' }}
       >
         <path
           d="M15.5 18.5L20.8 13.2C21.3 12.7 21.3 11.9 20.8 11.4L19.6 10.2C19.1 9.7 18.3 9.7 17.8 10.2L12.5 15.5L12 19L15.5 18.5Z"
           fill={active ? color : 'none'}
-          fillOpacity={active ? 0.25 : 0}
+          fillOpacity={active ? 0.28 : 0}
           stroke={color}
           strokeWidth="1.6"
           strokeLinejoin="round"
         />
       </motion.g>
-    </svg>
+    </motion.svg>
   );
 }

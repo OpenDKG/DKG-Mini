@@ -8,9 +8,17 @@ import { HandoffIcon } from './HandoffIcon';
 
 export { NoteIcon, StickyIcon, ReminderIcon, PlanIcon, MailIcon, HandoffIcon };
 
+export interface AnimatedIconProps {
+  active?: boolean;
+  hovered?: boolean;
+  running?: boolean;
+  color?: string;
+  size?: number;
+}
+
 export const MODE_ICON_MAP: Record<
   WorkspaceMode,
-  React.ComponentType<{ active?: boolean; hovered?: boolean; color?: string; size?: number }>
+  React.ComponentType<AnimatedIconProps>
 > = {
   note: NoteIcon,
   sticky: StickyIcon,

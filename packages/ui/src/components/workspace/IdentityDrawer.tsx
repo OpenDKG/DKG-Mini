@@ -16,7 +16,6 @@ import {
 import {
   decodeInviteCard,
   encodeInviteCard,
-  MODE_THEMES,
   normalizeHandle,
   validateHandle,
   type ActorIdentity,
@@ -25,14 +24,15 @@ import {
   type AgentRuntime,
   type RecipientRef,
   type RegisterAgentRequest,
+  type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { SPRING_COZY, type ThemeVariant } from '../../lib/theme';
+import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 
 interface IdentityDrawerProps {
   open: boolean;
   activeMode: WorkspaceMode;
-  themeVariant: ThemeVariant;
+  customization: UiCustomization;
   selfIdentity: ActorIdentity;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
@@ -49,7 +49,7 @@ interface IdentityDrawerProps {
 export function IdentityDrawer({
   open,
   activeMode,
-  themeVariant,
+  customization,
   selfIdentity,
   localAgents,
   contacts,
@@ -81,7 +81,7 @@ export function IdentityDrawer({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const modeTheme = MODE_THEMES[activeMode];
+  const modeTheme = resolveModeTheme(activeMode, customization);
 
   const myInviteCard = useMemo(() => {
     try {
@@ -200,8 +200,7 @@ export function IdentityDrawer({
       exit={{ opacity: 0 }}
       className="absolute inset-0 z-40 flex flex-col backdrop-blur-2xl"
       style={{
-        background:
-          themeVariant === 'dark' ? 'rgba(10, 12, 22, 0.94)' : 'rgba(250, 248, 243, 0.96)',
+        background: 'rgba(10, 12, 22, 0.96)',
       }}
     >
       {/* Header */}
@@ -315,7 +314,7 @@ export function IdentityDrawer({
                   key={agent.actorId}
                   className="flex items-center justify-between rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex min-w-0 items-center gap-2">
                     <Bot size={13} style={{ color: modeTheme.accentHex }} />
                     <div className="min-w-0">
                       <p className="font-mono-axiom truncate text-[11px] font-semibold text-[var(--text-primary)]">
@@ -499,7 +498,7 @@ export function IdentityDrawer({
                 transition={SPRING_COZY}
                 className="flex items-center justify-between rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5"
               >
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex min-w-0 items-center gap-2">
                   {c.kind === 'agent' ? (
                     <Bot size={13} style={{ color: modeTheme.accentHex }} />
                   ) : (

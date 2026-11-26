@@ -1,21 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Bot, Moon, RefreshCw, Search, Settings, Sun, User, Volume2, VolumeX, X } from 'lucide-react';
 import {
-  MODE_THEMES,
+  Bot,
+  FolderOpen,
+  Headphones,
+  RefreshCw,
+  Search,
+  Settings,
+  User,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
   WORKSPACE_MODES,
   type ActorIdentity,
   type RecipientRef,
+  type UiCustomization,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { SPRING_COZY, type ThemeVariant } from '../../lib/theme';
+import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { MODE_ICON_MAP } from '../animated-icons';
 
 interface CommandPaletteProps {
   open: boolean;
   activeMode: WorkspaceMode;
-  themeVariant: ThemeVariant;
+  customization: UiCustomization;
   muted: boolean;
   items: WorkspaceItem[];
   contacts: ActorIdentity[];
@@ -23,7 +34,8 @@ interface CommandPaletteProps {
   onClose: () => void;
   onSelectMode: (mode: WorkspaceMode) => void;
   onSelectRecipient: (recipient: RecipientRef, mode: WorkspaceMode) => void;
-  onToggleTheme: () => void;
+  onToggleFocusDnd: () => void;
+  onOpenCaptures: () => void;
   onToggleMute: () => void;
   onSyncDkg: () => Promise<void>;
   onOpenSettings: () => void;
@@ -33,7 +45,7 @@ interface CommandPaletteProps {
 export function CommandPalette({
   open,
   activeMode,
-  themeVariant,
+  customization,
   muted,
   items,
   contacts,
@@ -41,7 +53,8 @@ export function CommandPalette({
   onClose,
   onSelectMode,
   onSelectRecipient,
-  onToggleTheme,
+  onToggleFocusDnd,
+  onOpenCaptures,
   onToggleMute,
   onSyncDkg,
   onOpenSettings,
@@ -49,7 +62,7 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
-  const modeTheme = MODE_THEMES[activeMode];
+  const modeTheme = resolveModeTheme(activeMode, customization);
 
   useEffect(() => {
     if (open) {
@@ -63,7 +76,7 @@ export function CommandPalette({
   const q = query.trim().toLowerCase();
 
   const matchingModes = WORKSPACE_MODES.filter((m) => {
-    const t = MODE_THEMES[m];
+    const t = resolveModeTheme(m, customization);
     return !q || t.label.toLowerCase().includes(q) || m.includes(q) || t.eyebrow.toLowerCase().includes(q);
   });
 
@@ -90,7 +103,7 @@ export function CommandPalette({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       onClick={onClose}
-      className="absolute inset-0 z-50 flex items-start justify-center bg-black/55 p-3 pt-12 backdrop-blur-md"
+      className="absolute inset-0 z-50 flex items-start justify-center bg-black/65 p-3 pt-12 backdrop-blur-md"
     >
       <motion.div
         initial={{ opacity: 0, y: -12, scale: 0.96 }}
@@ -100,10 +113,9 @@ export function CommandPalette({
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[82%] w-full flex-col overflow-hidden rounded-2xl shadow-2xl backdrop-blur-2xl"
         style={{
-          background:
-            themeVariant === 'dark' ? 'rgba(13, 16, 29, 0.96)' : 'rgba(255, 255, 255, 0.98)',
+          background: 'rgba(10, 12, 22, 0.97)',
           border: `1px solid ${modeTheme.accentHex}55`,
-          boxShadow: `0 20px 50px -12px rgba(0,0,0,0.6), 0 0 28px -8px ${modeTheme.glowRgba}`,
+          boxShadow: `0 20px 50px -12px rgba(0,0,0,0.8), 0 0 28px -8px ${modeTheme.glowRgba}`,
         }}
       >
         {/* Search bar */}
@@ -135,7 +147,7 @@ export function CommandPalette({
               </div>
               <div className="grid grid-cols-3 gap-1.5">
                 {matchingModes.map((m) => {
-                  const t = MODE_THEMES[m];
+                  const t = resolveModeTheme(m, customization);
                   const Icon = MODE_ICON_MAP[m];
                   return (
                     <button
@@ -211,7 +223,7 @@ export function CommandPalette({
               </div>
               <div className="space-y-1">
                 {matchingItems.map((item) => {
-                  const t = MODE_THEMES[item.mode];
+                  const t = resolveModeTheme(item.mode, customization);
                   return (
                     <button
                       key={item.id}
@@ -246,13 +258,24 @@ export function CommandPalette({
               <button
                 type="button"
                 onClick={() => {
-                  onToggleTheme();
+                  onToggleFocusDnd();
                   onClose();
                 }}
                 className="flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--surface-card)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:opacity-90"
               >
-                {themeVariant === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
-                <span>{themeVariant === 'dark' ? 'Soft Cloud' : 'Twilight Cozy'}</span>
+                <Headphones size={13} style={{ color: customization.focusDndMode ? modeTheme.accentHex : undefined }} />
+                <span>{customization.focusDndMode ? 'Disable Focus DND' : 'Focus / DND Mode'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenCaptures();
+                  onClose();
+                }}
+                className="flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--surface-card)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:opacity-90"
+              >
+                <FolderOpen size={13} />
+                <span>Open Captures</span>
               </button>
               <button
                 type="button"
@@ -296,7 +319,7 @@ export function CommandPalette({
                 className="flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--surface-card)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:opacity-90"
               >
                 <Settings size={13} />
-                <span>Daemon & PWA</span>
+                <span>Settings & OpenDKG</span>
               </button>
             </div>
           </div>

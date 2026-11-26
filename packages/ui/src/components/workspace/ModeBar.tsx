@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
-import { MODE_THEMES, WORKSPACE_MODES, type WorkspaceMode } from '@dkg-mini/shared';
-import { SPRING_COZY, type ThemeVariant } from '../../lib/theme';
+import { WORKSPACE_MODES, type UiCustomization, type WorkspaceMode } from '@dkg-mini/shared';
+import { getIconShapeStyle, resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { MODE_ICON_MAP } from '../animated-icons';
@@ -9,7 +9,8 @@ import { MODE_ICON_MAP } from '../animated-icons';
 interface ModeBarProps {
   activeMode: WorkspaceMode;
   counts: Record<WorkspaceMode, number>;
-  themeVariant: ThemeVariant;
+  customization: UiCustomization;
+  hasRunningHandoff?: boolean;
   variant?: 'top' | 'mobile-bottom';
   onSelectMode: (mode: WorkspaceMode) => void;
 }
@@ -17,11 +18,13 @@ interface ModeBarProps {
 export function ModeBar({
   activeMode,
   counts,
-  themeVariant,
+  customization,
+  hasRunningHandoff = false,
   variant = 'top',
   onSelectMode,
 }: ModeBarProps) {
   const [hoveredMode, setHoveredMode] = useState<WorkspaceMode | null>(null);
+  const shapeStyle = getIconShapeStyle(customization.iconShape);
 
   return (
     <nav
@@ -31,16 +34,17 @@ export function ModeBar({
         variant === 'mobile-bottom' ? 'w-full' : '',
       )}
       style={{
-        background: themeVariant === 'dark' ? 'rgba(10, 12, 22, 0.56)' : 'rgba(255, 255, 255, 0.72)',
+        background: 'rgba(10, 12, 22, 0.72)',
         border: '1px solid var(--border-subtle)',
       }}
     >
       {WORKSPACE_MODES.map((mode) => {
-        const theme = MODE_THEMES[mode];
+        const theme = resolveModeTheme(mode, customization);
         const Icon = MODE_ICON_MAP[mode];
         const active = activeMode === mode;
         const hovered = hoveredMode === mode;
         const count = counts[mode] ?? 0;
+        const running = mode === 'handoff' && hasRunningHandoff;
 
         return (
           <button
@@ -53,24 +57,24 @@ export function ModeBar({
             onMouseEnter={() => setHoveredMode(mode)}
             onMouseLeave={() => setHoveredMode((cur) => (cur === mode ? null : cur))}
             className={cn(
-              'relative flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 px-1 transition-colors focus:outline-none',
+              'relative flex cursor-pointer flex-col items-center justify-center gap-0.5 py-1.5 px-1 transition-colors focus:outline-none',
               active
-                ? themeVariant === 'dark'
-                  ? 'text-white'
-                  : 'text-slate-900'
+                ? 'text-white'
                 : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
             )}
+            style={shapeStyle}
             title={`${theme.label} — ${theme.description}`}
           >
             {active && (
               <motion.span
                 layoutId={variant === 'top' ? 'mode-bar-active-top' : 'mode-bar-active-mobile'}
                 transition={SPRING_COZY}
-                className="absolute inset-0 rounded-xl"
+                className="absolute inset-0"
                 style={{
-                  background: `linear-gradient(155deg, ${theme.accentHex}30, ${theme.secondaryHex}1a)`,
-                  border: `1px solid ${theme.accentHex}66`,
-                  boxShadow: `0 0 14px -3px ${theme.glowRgba}`,
+                  ...shapeStyle,
+                  background: `linear-gradient(155deg, ${theme.accentHex}34, ${theme.secondaryHex}1c)`,
+                  border: `1px solid ${theme.accentHex}75`,
+                  boxShadow: `0 0 18px -3px ${theme.glowRgba}`,
                 }}
               />
             )}
@@ -79,7 +83,8 @@ export function ModeBar({
               <Icon
                 active={active}
                 hovered={hovered}
-                color={active || hovered ? theme.accentHex : 'currentColor'}
+                running={running}
+                color={active || hovered || running ? theme.accentHex : 'currentColor'}
                 size={17}
               />
               {count > 0 && (
@@ -95,7 +100,7 @@ export function ModeBar({
               )}
             </span>
 
-            <span className="relative z-10 text-[10px] font-semibold tracking-tight leading-none mt-0.5">
+            <span className="relative z-10 mt-0.5 text-[10px] font-semibold leading-none tracking-tight">
               {theme.shortLabel}
             </span>
           </button>

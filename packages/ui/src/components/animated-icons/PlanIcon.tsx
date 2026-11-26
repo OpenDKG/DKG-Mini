@@ -3,14 +3,36 @@ import { motion } from 'motion/react';
 interface IconProps {
   active?: boolean;
   hovered?: boolean;
+  running?: boolean;
   color?: string;
   size?: number;
 }
 
-export function PlanIcon({ active, hovered, color = 'currentColor', size = 18 }: IconProps) {
-  const animate = active || hovered;
+export function PlanIcon({ active, hovered, running, color = 'currentColor', size = 18 }: IconProps) {
+  const animate = active || hovered || running;
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className="overflow-visible">
+    <motion.svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className="overflow-visible"
+      animate={
+        hovered
+          ? { rotate: [-5, 5, -2, 0], scale: 1.12 }
+          : active || running
+            ? { scale: [1, 1.05, 1] }
+            : { rotate: 0, scale: 1 }
+      }
+      transition={
+        hovered
+          ? { type: 'spring', stiffness: 460, damping: 14 }
+          : active || running
+            ? { duration: 2.6, repeat: Infinity, ease: 'easeInOut' }
+            : { duration: 0.2 }
+      }
+      style={active || running ? { filter: `drop-shadow(0 0 6px ${color}88)` } : undefined}
+    >
       <rect
         x="4"
         y="4"
@@ -18,7 +40,7 @@ export function PlanIcon({ active, hovered, color = 'currentColor', size = 18 }:
         height="16"
         rx="4"
         fill={active ? color : 'none'}
-        fillOpacity={active ? 0.14 : 0}
+        fillOpacity={active ? 0.16 : 0}
         stroke={color}
         strokeWidth="1.75"
       />
@@ -44,6 +66,6 @@ export function PlanIcon({ active, hovered, color = 'currentColor', size = 18 }:
         transition={{ duration: 0.35, delay: 0.15 }}
       />
       <path d="M14.5 14.8H17" stroke={color} strokeWidth="1.6" strokeLinecap="round" />
-    </svg>
+    </motion.svg>
   );
 }
