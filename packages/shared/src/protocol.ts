@@ -180,6 +180,7 @@ export const AddContactRequestSchema = z.object({
   kind: ActorKindSchema,
   handle: z.string().min(3),
   displayName: z.string().min(1).max(64),
+  email: z.string().email().optional(),
   agentRuntime: AgentRuntimeSchema.optional(),
   dkgPeerId: z.string().optional(),
   capabilities: z.array(z.string()).default([]),
@@ -187,6 +188,46 @@ export const AddContactRequestSchema = z.object({
   autoAcceptHandoffs: z.boolean().default(false),
 });
 export type AddContactRequest = z.infer<typeof AddContactRequestSchema>;
+
+export const EmailProviderPresetSchema = z.enum(['gmail', 'outlook', 'icloud', 'custom']);
+export type EmailProviderPreset = z.infer<typeof EmailProviderPresetSchema>;
+
+export const EmailAccountStatusSchema = z.object({
+  connected: z.boolean(),
+  email: z.string().email().optional(),
+  provider: EmailProviderPresetSchema.optional(),
+  imapHost: z.string().optional(),
+  imapPort: z.number().int().optional(),
+  smtpHost: z.string().optional(),
+  smtpPort: z.number().int().optional(),
+  lastSyncAt: z.string().optional(),
+  lastError: z.string().optional(),
+});
+export type EmailAccountStatus = z.infer<typeof EmailAccountStatusSchema>;
+
+export const EmailMessageSchema = z.object({
+  id: z.string().min(1),
+  uid: z.number().int().optional(),
+  folder: z.enum(['inbox', 'sent']),
+  from: z.string(),
+  to: z.string(),
+  subject: z.string(),
+  snippet: z.string(),
+  body: z.string(),
+  date: z.string(),
+  unread: z.boolean().default(false),
+});
+export type EmailMessage = z.infer<typeof EmailMessageSchema>;
+
+export const OtpRequestResponseSchema = z.object({
+  challengeId: z.string().min(1),
+  email: z.string().email(),
+  desiredHandle: z.string().min(3),
+  expiresAt: z.string(),
+  delivery: z.enum(['smtp', 'smtp_required']),
+  message: z.string(),
+});
+export type OtpRequestResponse = z.infer<typeof OtpRequestResponseSchema>;
 
 export const DkgStatusSchema = z.object({
   connected: z.boolean(),
@@ -246,6 +287,10 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
     itemId: z.string().optional(),
     actionLabel: z.string().optional(),
     timestamp: z.string(),
+  }),
+  z.object({
+    type: z.literal('mail_synced'),
+    count: z.number().int().min(0),
   }),
 ]);
 export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;
