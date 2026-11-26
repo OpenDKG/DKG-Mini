@@ -704,6 +704,12 @@ export class DaemonStore {
       return { item, created: true };
     }
 
+    const isStatusReplyToOriginalSender =
+      existing.senderId === item.recipient?.actorId ||
+      existing.senderHandle.toLowerCase() === item.recipient?.handle.toLowerCase();
+
+    const nextRecipient = isStatusReplyToOriginalSender ? existing.recipient : item.recipient;
+
     this.db
       .prepare(
         `UPDATE items SET
@@ -718,7 +724,7 @@ export class DaemonStore {
         item.title,
         item.body,
         item.dueAt ?? null,
-        item.recipient ? JSON.stringify(item.recipient) : null,
+        nextRecipient ? JSON.stringify(nextRecipient) : null,
         item.recipients ? JSON.stringify(item.recipients) : null,
         item.targetAgent ?? null,
         item.checklist ? JSON.stringify(item.checklist) : null,

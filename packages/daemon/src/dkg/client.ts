@@ -254,8 +254,20 @@ export class DkgBridge {
 
   public async publishHandoffStatusToSwm(run: HandoffRun, item: WorkspaceItem): Promise<boolean> {
     if (item.visibility === 'private') return false;
+    const candidate = this.store.findActorByHandleOrId(run.targetActorId ?? run.targetHandle);
+    const localExecutor =
+      candidate && candidate.trustLevel === 'self' ? candidate : this.store.getSelfIdentity();
+
     const statusItem: WorkspaceItem = {
       ...item,
+      senderId: localExecutor.actorId,
+      senderHandle: localExecutor.handle,
+      senderKind: localExecutor.kind,
+      recipient: {
+        kind: item.senderKind,
+        actorId: item.senderId,
+        handle: item.senderHandle,
+      },
       status:
         run.status === 'completed'
           ? 'done'
@@ -267,6 +279,8 @@ export class DkgBridge {
       updatedAt: run.updatedAt,
     };
     const packet = this.createEncryptedSwmPacket(statusItem);
+    this.store.markSeenSwmPacket(packet.packetId);
+
     const payload = {
       name: `status_${run.runId}_${run.status}_${Date.now()}`,
       contextGraphId: this.getContextGraphId(),
