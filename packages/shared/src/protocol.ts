@@ -5,9 +5,11 @@ import {
   AgentRuntimeSchema,
   BotMoodSchema,
   ChecklistStepSchema,
+  ClipboardEntrySchema,
   HandoffRunSchema,
   ItemStatusSchema,
   RecipientRefSchema,
+  StagedAttachmentSchema,
   StickyMetaSchema,
   VisibilitySchema,
   WorkspaceItemSchema,
@@ -97,6 +99,15 @@ export const MODE_THEMES: Record<WorkspaceMode, ModeThemeToken> = {
   },
 };
 
+export const OPENDKG_LINKS = {
+  website: 'https://opendkg.org/',
+  githubRepo: 'https://github.com/a-51-50/DKG-Mini',
+  githubOrg: 'https://github.com/OpenDKG',
+  donateUrl: 'https://opendkg.org/donate/',
+  ethAddress: '0xFac745f39D832BC6A7B6D7F306928aBDC2C6a8ED',
+  license: 'GPL-3.0',
+} as const;
+
 export const CreateItemRequestSchema = z.object({
   mode: WorkspaceModeSchema,
   title: z.string().min(1).max(200),
@@ -108,6 +119,7 @@ export const CreateItemRequestSchema = z.object({
   checklist: z.array(ChecklistStepSchema).optional(),
   sticky: StickyMetaSchema.optional(),
   handoff: AgentHandoffPayloadSchema.optional(),
+  attachments: z.array(StagedAttachmentSchema).optional(),
   visibility: VisibilitySchema.default('private'),
 });
 export type CreateItemRequest = z.infer<typeof CreateItemRequestSchema>;
@@ -211,6 +223,29 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('identity_updated'),
     self: ActorIdentitySchema.optional(),
+  }),
+  z.object({
+    type: z.literal('history_cleared'),
+    target: z.string(),
+    deletedCount: z.number().int().min(0),
+  }),
+  z.object({
+    type: z.literal('staging_updated'),
+    attachments: z.array(StagedAttachmentSchema),
+  }),
+  z.object({
+    type: z.literal('clipboard_updated'),
+    entry: ClipboardEntrySchema,
+  }),
+  z.object({
+    type: z.literal('peek_notification'),
+    id: z.string(),
+    mode: WorkspaceModeSchema,
+    title: z.string(),
+    body: z.string(),
+    itemId: z.string().optional(),
+    actionLabel: z.string().optional(),
+    timestamp: z.string(),
   }),
 ]);
 export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;
