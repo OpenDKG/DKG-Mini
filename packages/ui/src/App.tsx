@@ -1,39 +1,53 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  CircleDot,
+  EyeOff,
+  GripHorizontal,
+  Headphones,
   Minimize2,
-  Moon,
   PanelLeft,
   PanelRight,
+  Pin,
+  PinOff,
   Search,
   Settings,
-  Sun,
   Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import {
   decodeInviteCard,
-  MODE_THEMES,
   type ActorIdentity,
   type AddContactRequest,
   type AgentRuntime,
   type BotMood,
   type ChecklistStep,
+  type ClipboardEntry,
   type DkgStatus,
   type HandoffRun,
+  type MicroToolResult,
   type RecipientRef,
   type RegisterAgentRequest,
+  type StagedAttachment,
   type StickyColor,
   type StickyMeta,
+  type UiCustomization,
   type Visibility,
+  type WindowDisplayMode,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import {
-  connectDaemonWs,
-  daemonApi,
-} from './lib/api';
+import { connectDaemonWs, daemonApi } from './lib/api';
 import { cn } from './lib/cn';
 import {
   isSoundMuted,
@@ -46,19 +60,34 @@ import {
   setSoundMuted,
 } from './lib/sound';
 import {
+  hideTauriToTray,
   isTauriRuntime,
   listenTauriDockSideChanged,
+  listenTauriOpenCaptures,
   listenTauriTogglePanel,
+  listenTauriWindowModeChanged,
   notifyUser,
+  openTauriCapturesFolder,
   setTauriDockSide,
-  setTauriPanelExpanded,
+  setTauriWindowMode,
+  startTauriWindowDrag,
   type DockSide,
 } from './lib/tauri';
-import { getModeStyleVars, SPRING_COZY, type ThemeVariant } from './lib/theme';
+import {
+  getModeStyleVars,
+  loadUiCustomization,
+  resolveModeTheme,
+  saveUiCustomization,
+  SPRING_COZY,
+} from './lib/theme';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
+import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
 import { ModeBar } from './components/workspace/ModeBar';
 import { MagicInput } from './components/workspace/MagicInput';
+import { DropShelf } from './components/workspace/DropShelf';
+import { ClipboardChip } from './components/workspace/ClipboardChip';
+import { ContextMenu, type ContextMenuState } from './components/workspace/ContextMenu';
 import { NoteWorkspace } from './components/workspace/NoteWorkspace';
 import { StickyWorkspace } from './components/workspace/StickyWorkspace';
 import { ReminderWorkspace } from './components/workspace/ReminderWorkspace';
@@ -85,14 +114,20 @@ const DEFAULT_SELF: ActorIdentity = {
   createdAt: new Date().toISOString(),
 };
 
-const THEME_STORAGE_KEY = 'dkg-mini-theme';
 const DOCK_STORAGE_KEY = 'dkg-mini-dock-side';
+const PINNED_STORAGE_KEY = 'dkg-mini-pinned';
 
 export function App() {
-  const [expanded, setExpanded] = useState<boolean>(() => {
+  const [windowMode, setWindowMode] = useState<WindowDisplayMode>(() => {
+    if (typeof window === 'undefined') return 'expanded';
+    if (isTauriRuntime()) return 'pill';
+    return 'expanded';
+  });
+  const [pinned, setPinned] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
-    if (isTauriRuntime()) return false;
-    return true;
+    const saved = window.localStorage.getItem(PINNED_STORAGE_KEY);
+    if (saved !== null) return saved === 'true';
+    return !isTauriRuntime();
   });
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 640 : false,
@@ -101,10 +136,7 @@ export function App() {
     const saved = typeof window !== 'undefined' ? window.localStorage.getItem(DOCK_STORAGE_KEY) : null;
     return saved === 'left' ? 'left' : 'right';
   });
-  const [themeVariant, setThemeVariant] = useState<ThemeVariant>(() => {
-    const saved = typeof window !== 'undefined' ? window.localStorage.getItem(THEME_STORAGE_KEY) : null;
-    return saved === 'light' ? 'light' : 'dark';
-  });
+  const [customization, setCustomization] = useState<UiCustomization>(() => loadUiCustomization());
   const [muted, setMuted] = useState<boolean>(() => isSoundMuted());
 
   const [activeMode, setActiveMode] = useState<WorkspaceMode>('note');
@@ -122,6 +154,23 @@ export function App() {
   const [daemonOnline, setDaemonOnline] = useState(false);
   const [wsNonce, setWsNonce] = useState(0);
 
+  // v0.2 states: DropShelf, Smart Clipboard, Voice, Peek Notifications, Context Menu, Drag
+  const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
+  const [attachedIds, setAttachedIds] = useState<string[]>([]);
+  const [dropShelfOpen, setDropShelfOpen] = useState(false);
+  const [incomingDropFiles, setIncomingDropFiles] = useState<File[]>([]);
+  const [clipboardHistory, setClipboardHistory] = useState<ClipboardEntry[]>([]);
+  const [injectedDraft, setInjectedDraft] = useState<{ nonce: number; text: string } | null>(null);
+  const [peekToasts, setPeekToasts] = useState<PeekNotificationData[]>([]);
+  const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
+  const [toastBanner, setToastBanner] = useState<string | null>(null);
+
+  const [isTyping, setIsTyping] = useState(false);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [draggingFileOver, setDraggingFileOver] = useState(false);
+  const [previewOffset, setPreviewOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>({ open: false, x: 0, y: 0 });
+
   const [selectedRecipient, setSelectedRecipient] = useState<RecipientRef>({
     kind: 'self',
     actorId: DEFAULT_SELF.actorId,
@@ -136,6 +185,24 @@ export function App() {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const leaveCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
+  const panelDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
+    active: false,
+    lastX: 0,
+    lastY: 0,
+  });
+
+  const expanded = windowMode === 'expanded';
+  const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
+  const focusDnd = customization.focusDndMode;
+
+  const showBanner = useCallback((msg: string) => {
+    setToastBanner(msg);
+    setTimeout(() => {
+      setToastBanner((cur) => (cur === msg ? null : cur));
+    }, 2800);
+  }, []);
 
   const flashMood = useCallback((mood: BotMood, durationMs = 2000) => {
     if (moodTimerRef.current) clearTimeout(moodTimerRef.current);
@@ -146,6 +213,25 @@ export function App() {
       }, durationMs);
     }
   }, []);
+
+  const updateCustomization = useCallback((next: UiCustomization) => {
+    setCustomization(next);
+    saveUiCustomization(next);
+  }, []);
+
+  const playChimeIfAllowed = useCallback(
+    (fn: () => void) => {
+      if (!focusDnd && !muted) fn();
+    },
+    [focusDnd, muted],
+  );
+
+  // Track last collapsed mode ('pill' | 'micro')
+  useEffect(() => {
+    if (windowMode === 'pill' || windowMode === 'micro') {
+      lastNonExpandedModeRef.current = windowMode;
+    }
+  }, [windowMode]);
 
   // Track viewport width for mobile PWA full-screen mode (< 640px)
   useEffect(() => {
@@ -164,23 +250,25 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  // Sync Tauri window expanded state
+  // Sync Tauri window mode
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    void setTauriPanelExpanded(expanded, dockSide);
-  }, [expanded, dockSide]);
+    void setTauriWindowMode(windowMode, dockSide);
+  }, [windowMode, dockSide]);
 
-  // Listen to Tauri global shortcut 'toggle-panel', tray 'dock-side-changed' + browser Ctrl+K
+  // Listen to Tauri events + browser Ctrl+K
   useEffect(() => {
     let cancelled = false;
     let cleanupToggle = () => {};
     let cleanupDock = () => {};
+    let cleanupWinMode = () => {};
+    let cleanupOpenCaptures = () => {};
 
     void listenTauriTogglePanel(() => {
-      setExpanded((prev) => {
-        const next = !prev;
-        if (next) playOpenChime();
-        else playCloseChime();
+      setWindowMode((prev) => {
+        const next = prev === 'expanded' ? lastNonExpandedModeRef.current : 'expanded';
+        if (next === 'expanded') playChimeIfAllowed(playOpenChime);
+        else playChimeIfAllowed(playCloseChime);
         return next;
       });
     }).then((fn) => {
@@ -196,15 +284,30 @@ export function App() {
       else cleanupDock = fn;
     });
 
+    void listenTauriWindowModeChanged((mode) => {
+      setWindowMode(mode);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else cleanupWinMode = fn;
+    });
+
+    void listenTauriOpenCaptures(() => {
+      void openTauriCapturesFolder();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else cleanupOpenCaptures = fn;
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setExpanded(true);
+        setWindowMode('expanded');
         setPaletteOpen((p) => !p);
       } else if (e.key === 'Escape') {
         setPaletteOpen(false);
         setSettingsOpen(false);
         setIdentityOpen(false);
+        setContextMenu((m) => (m.open ? { ...m, open: false } : m));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -212,22 +315,34 @@ export function App() {
       cancelled = true;
       cleanupToggle();
       cleanupDock();
+      cleanupWinMode();
+      cleanupOpenCaptures();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [playChimeIfAllowed]);
 
   // Load initial daemon state
   const refreshAll = useCallback(async () => {
     try {
-      const [health, fetchedItems, selfRes, fetchedContacts, fetchedHandoffs, fetchedDkg] =
-        await Promise.all([
-          daemonApi.getHealth(),
-          daemonApi.getItems(),
-          daemonApi.getSelfIdentity(),
-          daemonApi.getContacts(),
-          daemonApi.getHandoffs(),
-          daemonApi.getDkgStatus().catch(() => null),
-        ]);
+      const [
+        health,
+        fetchedItems,
+        selfRes,
+        fetchedContacts,
+        fetchedHandoffs,
+        fetchedDkg,
+        fetchedStaging,
+        fetchedClipboard,
+      ] = await Promise.all([
+        daemonApi.getHealth(),
+        daemonApi.getItems(),
+        daemonApi.getSelfIdentity(),
+        daemonApi.getContacts(),
+        daemonApi.getHandoffs(),
+        daemonApi.getDkgStatus().catch(() => null),
+        daemonApi.getStaging().catch(() => []),
+        daemonApi.getClipboardHistory().catch(() => []),
+      ]);
 
       if (health.ok) setDaemonOnline(true);
       setItems(fetchedItems);
@@ -235,6 +350,8 @@ export function App() {
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
       setRuns(fetchedHandoffs.runs);
+      setStagedAttachments(fetchedStaging);
+      setClipboardHistory(fetchedClipboard.slice(0, 20));
       const normalizedLogs: Record<string, HandoffLogLine[]> = {};
       for (const [runId, lines] of Object.entries(fetchedHandoffs.logsByRun)) {
         normalizedLogs[runId] = lines.map((l) => ({
@@ -261,7 +378,7 @@ export function App() {
         switch (event.type) {
           case 'bot_mood':
             flashMood(event.mood, event.mood === 'alert' ? 0 : 2400);
-            if (event.mood === 'error') playErrorChime();
+            if (event.mood === 'error') playChimeIfAllowed(playErrorChime);
             break;
           case 'item_created':
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
@@ -276,14 +393,19 @@ export function App() {
             setRuns((prev) => [event.run, ...prev.filter((r) => r.runId !== event.run.runId)]);
             if (event.run.status === 'awaiting_approval') {
               flashMood('alert', 0);
-              playAlertChime();
-              void notifyUser('Handoff Approval Needed', `Agent ${event.run.targetHandle} paused for HITL confirmation.`);
+              playChimeIfAllowed(playAlertChime);
+              if (!focusDnd) {
+                void notifyUser(
+                  'Handoff Approval Needed',
+                  `Agent ${event.run.targetHandle} paused for HITL confirmation.`,
+                );
+              }
             } else if (event.run.status === 'completed') {
               flashMood('happy', 2200);
-              playSuccessChime();
+              playChimeIfAllowed(playSuccessChime);
             } else if (event.run.status === 'circuit_broken' || event.run.status === 'failed') {
               flashMood('error', 3000);
-              playErrorChime();
+              playChimeIfAllowed(playErrorChime);
             }
             break;
           case 'handoff_log':
@@ -307,20 +429,58 @@ export function App() {
           case 'inbox_delivery':
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
             flashMood('happy', 2200);
-            playAlertChime();
-            void notifyUser(`New ${event.item.mode} from ${event.item.senderHandle}`, event.item.title);
+            playChimeIfAllowed(playAlertChime);
+            if (!focusDnd) {
+              void notifyUser(
+                `New ${event.item.mode} from ${event.item.senderHandle}`,
+                event.item.title,
+              );
+            }
             break;
           case 'reminder_alert':
             setActiveAlerts((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
             flashMood('alert', 0);
-            playAlertChime();
+            playChimeIfAllowed(playAlertChime);
             setActiveMode('reminder');
-            setExpanded(true);
-            void notifyUser('Pocket Bot Reminder', event.item.title);
+            setWindowMode('expanded');
+            if (!focusDnd) {
+              void notifyUser('Pocket Bot Reminder', event.item.title);
+            }
             break;
           case 'identity_updated':
             if (event.self) setSelfIdentity(event.self);
             break;
+          case 'history_cleared':
+            void refreshAll();
+            showBanner(`Cleared ${event.deletedCount} item(s)`);
+            break;
+          case 'staging_updated':
+            setStagedAttachments(event.attachments);
+            break;
+          case 'clipboard_updated':
+            setClipboardHistory((prev) =>
+              [
+                event.entry,
+                ...prev.filter((e) => e.id !== event.entry.id && e.text !== event.entry.text),
+              ].slice(0, 20),
+            );
+            break;
+          case 'peek_notification': {
+            const toast: PeekNotificationData = {
+              id: event.id,
+              mode: event.mode,
+              title: event.title,
+              body: event.body,
+              itemId: event.itemId,
+              actionLabel: event.actionLabel,
+              timestamp: event.timestamp,
+            };
+            setPeekToasts((prev) => [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3));
+            if (!focusDnd) {
+              playChimeIfAllowed(playAlertChime);
+            }
+            break;
+          }
         }
       },
       (connected) => {
@@ -332,9 +492,51 @@ export function App() {
     );
 
     return disconnect;
-  }, [wsNonce, refreshAll, flashMood]);
+  }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner]);
 
-  // Mode counts & reactive CSS variables
+  // Hover leave-intent auto-collapse guard
+  const canHoverCollapse =
+    customization.hoverExpandEnabled &&
+    expanded &&
+    !pinned &&
+    !isTyping &&
+    !voiceActive &&
+    !draggingFileOver &&
+    !dropShelfOpen &&
+    !identityOpen &&
+    !paletteOpen &&
+    !settingsOpen &&
+    !contextMenu.open &&
+    !isFullScreenMobile;
+
+  const clearLeaveCollapseTimer = useCallback(() => {
+    if (leaveCollapseTimerRef.current) {
+      clearTimeout(leaveCollapseTimerRef.current);
+      leaveCollapseTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!canHoverCollapse) {
+      clearLeaveCollapseTimer();
+    }
+    return () => clearLeaveCollapseTimer();
+  }, [canHoverCollapse, clearLeaveCollapseTimer]);
+
+  const handlePanelMouseEnter = () => {
+    clearLeaveCollapseTimer();
+  };
+
+  const handlePanelMouseLeave = () => {
+    if (!canHoverCollapse) return;
+    clearLeaveCollapseTimer();
+    const delay = customization.hoverCollapseDelayMs ?? 420;
+    leaveCollapseTimerRef.current = setTimeout(() => {
+      setWindowMode(lastNonExpandedModeRef.current);
+    }, delay);
+  };
+
+  // Mode counts, running status & reactive CSS variables
   const counts = useMemo(() => {
     const map = {
       note: 0,
@@ -357,25 +559,68 @@ export function App() {
     return activeAlerts.length + pendingMsgs;
   }, [items, activeAlerts.length]);
 
-  const modeTheme = MODE_THEMES[activeMode];
-  const modeCssVars = useMemo(() => getModeStyleVars(activeMode), [activeMode]);
+  const hasRunningHandoff = useMemo(
+    () => runs.some((r) => r.status === 'running'),
+    [runs],
+  );
 
-  const toggleExpand = () => {
-    setExpanded((prev) => {
+  const modeTheme = useMemo(
+    () => resolveModeTheme(activeMode, customization),
+    [activeMode, customization],
+  );
+  const modeCssVars = useMemo(
+    () => getModeStyleVars(activeMode, customization),
+    [activeMode, customization],
+  );
+
+  const attachedFiles = useMemo(
+    () => stagedAttachments.filter((a) => attachedIds.includes(a.id)),
+    [stagedAttachments, attachedIds],
+  );
+
+  const expandPanel = useCallback(() => {
+    clearLeaveCollapseTimer();
+    setWindowMode('expanded');
+    playChimeIfAllowed(playOpenChime);
+  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+
+  const collapseToPill = useCallback(() => {
+    clearLeaveCollapseTimer();
+    setWindowMode('pill');
+    playChimeIfAllowed(playCloseChime);
+  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+
+  const minimizeToMicro = useCallback(() => {
+    clearLeaveCollapseTimer();
+    setWindowMode('micro');
+    playChimeIfAllowed(playCloseChime);
+  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+
+  const handleHideToTray = useCallback(() => {
+    clearLeaveCollapseTimer();
+    if (isTauriRuntime()) {
+      void hideTauriToTray();
+      setWindowMode('hidden');
+    } else {
+      setWindowMode(lastNonExpandedModeRef.current);
+      showBanner('Hidden to tray (in desktop mode)');
+    }
+  }, [clearLeaveCollapseTimer, showBanner]);
+
+  const handleTogglePin = useCallback(() => {
+    setPinned((prev) => {
       const next = !prev;
-      if (next) playOpenChime();
-      else playCloseChime();
+      window.localStorage.setItem(PINNED_STORAGE_KEY, String(next));
       return next;
     });
-  };
+  }, []);
 
-  const handleToggleTheme = () => {
-    setThemeVariant((prev) => {
-      const next = prev === 'dark' ? 'light' : 'dark';
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-      return next;
+  const handleToggleFocusDnd = useCallback(() => {
+    updateCustomization({
+      ...customization,
+      focusDndMode: !customization.focusDndMode,
     });
-  };
+  }, [customization, updateCustomization]);
 
   const handleToggleMute = () => {
     setMuted((prev) => {
@@ -391,34 +636,143 @@ export function App() {
     void setTauriDockSide(side);
   };
 
-  // Magic Input Submit -> Parse Intent or local preview creation
+  const handleOpenCaptures = useCallback(async () => {
+    const p = await openTauriCapturesFolder();
+    if (p) {
+      showBanner(`Opened ${p}`);
+      return;
+    }
+    if (daemonOnline) {
+      const res = await daemonApi.openCaptures(true).catch(() => null);
+      if (res?.path) {
+        showBanner(`Opened ${res.path}`);
+        return;
+      }
+    }
+    showBanner('Captures folder available in desktop/daemon runtime.');
+  }, [daemonOnline, showBanner]);
+
+  const handleClearHistory = useCallback(
+    async (target: string): Promise<number> => {
+      if (daemonOnline) {
+        const res = await daemonApi.clearHistory(target);
+        setItems((prev) =>
+          target === 'all'
+            ? prev.filter((i) => i.mode !== 'message' && i.mode !== 'handoff')
+            : prev.filter(
+                (i) =>
+                  (i.mode !== 'message' && i.mode !== 'handoff') ||
+                  (i.recipient?.handle !== target &&
+                    i.recipient?.actorId !== target &&
+                    i.senderHandle !== target &&
+                    i.senderId !== target),
+              ),
+        );
+        return res.deletedCount;
+      }
+      let removed = 0;
+      setItems((prev) => {
+        const kept = prev.filter((i) => {
+          const isChat = i.mode === 'message' || i.mode === 'handoff';
+          if (!isChat) return true;
+          const matches =
+            target === 'all' ||
+            i.recipient?.handle === target ||
+            i.recipient?.actorId === target ||
+            i.senderHandle === target ||
+            i.senderId === target;
+          if (matches) removed += 1;
+          return !matches;
+        });
+        return kept;
+      });
+      return removed;
+    },
+    [daemonOnline],
+  );
+
+  // Micro-tool slash command executor
+  const handleExecuteMicroCommand = async (result: MicroToolResult) => {
+    if (!result.command) return;
+    switch (result.command) {
+      case 'open_captures':
+        await handleOpenCaptures();
+        break;
+      case 'clear_history': {
+        const target = result.commandArg || selectedRecipient.handle || 'all';
+        const count = await handleClearHistory(target);
+        showBanner(`Cleared ${count} item(s) for ${target}`);
+        break;
+      }
+      case 'hide_tray':
+        handleHideToTray();
+        break;
+      case 'mini_dot':
+        minimizeToMicro();
+        break;
+      case 'toggle_focus':
+        handleToggleFocusDnd();
+        break;
+    }
+  };
+
+  // Magic Input Submit -> Parse Intent + optional Staged Attachments
   const handleMagicSubmit = async (text: string) => {
     setSubmitting(true);
     setBotMood('thinking');
+    const attachmentsToSend = attachedFiles.length > 0 ? attachedFiles : undefined;
     try {
       if (daemonOnline) {
-        const res = await daemonApi.parseIntent({
-          text,
-          preferredMode: activeMode,
-          recipient: selectedRecipient,
-          visibility,
-          autoSave: true,
-        });
-        setBotMood('sending');
-        playSendChime();
-        if (res.item) {
-          const createdItem = res.item;
+        if (attachmentsToSend) {
+          const parsedRes = await daemonApi.parseIntent({
+            text,
+            preferredMode: activeMode,
+            recipient: selectedRecipient,
+            visibility,
+            autoSave: false,
+          });
+          const createdItem = await daemonApi.createItem({
+            mode: parsedRes.parsed.mode,
+            title: parsedRes.parsed.title,
+            body: parsedRes.parsed.body,
+            dueAt: parsedRes.parsed.dueAt,
+            recipient: selectedRecipient,
+            targetAgent: parsedRes.parsed.targetAgent,
+            checklist: parsedRes.parsed.checklist,
+            sticky: parsedRes.parsed.stickyColor
+              ? { color: parsedRes.parsed.stickyColor, pinned: false }
+              : undefined,
+            attachments: attachmentsToSend,
+            visibility,
+          });
+          setBotMood('sending');
+          playChimeIfAllowed(playSendChime);
           setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
           setActiveMode(createdItem.mode);
+          setAttachedIds([]);
         } else {
-          setActiveMode(res.parsed.mode);
+          const res = await daemonApi.parseIntent({
+            text,
+            preferredMode: activeMode,
+            recipient: selectedRecipient,
+            visibility,
+            autoSave: true,
+          });
+          setBotMood('sending');
+          playChimeIfAllowed(playSendChime);
+          if (res.item) {
+            const createdItem = res.item;
+            setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
+            setActiveMode(createdItem.mode);
+          } else {
+            setActiveMode(res.parsed.mode);
+          }
         }
         setTimeout(() => {
           flashMood('happy', 1800);
-          playSuccessChime();
+          playChimeIfAllowed(playSuccessChime);
         }, 420);
       } else {
-        // Offline local preview mode so UI works immediately even before daemon starts
         const now = new Date().toISOString();
         const localItem: WorkspaceItem = {
           id: `local_${Date.now().toString(36)}`,
@@ -429,6 +783,7 @@ export function App() {
           senderHandle: selfIdentity.handle,
           senderKind: 'human',
           recipient: selectedRecipient,
+          attachments: attachmentsToSend,
           status: 'active',
           visibility,
           ...(activeMode === 'sticky' ? { sticky: { color: 'sun', pinned: false } } : {}),
@@ -445,22 +800,22 @@ export function App() {
           updatedAt: now,
         };
         setBotMood('sending');
-        playSendChime();
+        playChimeIfAllowed(playSendChime);
         setItems((prev) => [localItem, ...prev]);
+        setAttachedIds([]);
         setTimeout(() => {
           flashMood('happy', 1600);
-          playSuccessChime();
+          playChimeIfAllowed(playSuccessChime);
         }, 380);
       }
     } catch {
       flashMood('error', 2600);
-      playErrorChime();
+      playChimeIfAllowed(playErrorChime);
     } finally {
       setSubmitting(false);
     }
   };
 
-  // Workspace mutation helpers with clean daemon + local fallback
   const createLocalOrDaemonItem = async (
     mode: WorkspaceMode,
     partial: Partial<WorkspaceItem> & { title: string; body?: string },
@@ -475,6 +830,7 @@ export function App() {
         checklist: partial.checklist,
         sticky: partial.sticky,
         handoff: partial.handoff,
+        attachments: partial.attachments,
         visibility: partial.visibility ?? visibility,
       });
       setItems((prev) => [created, ...prev.filter((i) => i.id !== created.id)]);
@@ -495,6 +851,7 @@ export function App() {
       checklist: partial.checklist,
       sticky: partial.sticky,
       handoff: partial.handoff,
+      attachments: partial.attachments,
       status: 'active',
       visibility: partial.visibility ?? visibility,
       createdAt: now,
@@ -521,7 +878,7 @@ export function App() {
         ),
       );
       flashMood('happy', 1800);
-      playSuccessChime();
+      playChimeIfAllowed(playSuccessChime);
       return;
     }
     const res = await daemonApi.anchorItemVm(id);
@@ -533,7 +890,7 @@ export function App() {
       );
     }
     flashMood('happy', 1800);
-    playSuccessChime();
+    playChimeIfAllowed(playSuccessChime);
   };
 
   const handleUpdateSticky = async (id: string, sticky: StickyMeta) => {
@@ -545,7 +902,7 @@ export function App() {
   };
 
   const handleQuickSticky = async (color: StickyColor) => {
-    playSendChime();
+    playChimeIfAllowed(playSendChime);
     await createLocalOrDaemonItem('sticky', {
       title: 'Quick Sticky',
       body: 'Pinned to Cozy Board',
@@ -563,22 +920,20 @@ export function App() {
   };
 
   const handleCreateReminder = async (title: string, dueAt: string) => {
-    playSendChime();
+    playChimeIfAllowed(playSendChime);
     await createLocalOrDaemonItem('reminder', { title, body: title, dueAt });
     flashMood('happy', 1600);
-    playSuccessChime();
+    playChimeIfAllowed(playSuccessChime);
   };
 
   const handleDismissAlert = async (itemId: string) => {
     setActiveAlerts((prev) => prev.filter((a) => a.id !== itemId));
-    setItems((prev) =>
-      prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)),
-    );
+    setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)));
     if (daemonOnline && !itemId.startsWith('local_')) {
       await daemonApi.updateItem(itemId, { status: 'done' });
     }
     flashMood('happy', 1600);
-    playSuccessChime();
+    playChimeIfAllowed(playSuccessChime);
   };
 
   const handleToggleReminderDone = async (item: WorkspaceItem) => {
@@ -638,34 +993,115 @@ export function App() {
       const { run } = await daemonApi.runHandoff(item.id);
       setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
     }
-    playSendChime();
+    playChimeIfAllowed(playSendChime);
     flashMood('sending', 1500);
   };
 
-  const modeItems = useMemo(
-    () => items.filter((i) => i.mode === activeMode),
-    [items, activeMode],
-  );
+  const handleClipboardAction = async (
+    action: 'summarize' | 'translate' | 'sticky' | 'send',
+    clipText: string,
+  ) => {
+    if (action === 'send') {
+      setInjectedDraft({ nonce: Date.now(), text: clipText });
+      return;
+    }
+    if (action === 'sticky') {
+      setActiveMode('sticky');
+      await createLocalOrDaemonItem('sticky', {
+        title: clipText.slice(0, 64),
+        body: clipText,
+        sticky: { color: 'sky', pinned: false },
+      });
+      flashMood('happy', 1500);
+      return;
+    }
+    if (action === 'summarize') {
+      setActiveMode('note');
+      await handleMagicSubmit(`Summarize:\n${clipText}`);
+      return;
+    }
+    if (action === 'translate') {
+      setActiveMode('note');
+      await handleMagicSubmit(`Translate to English:\n${clipText}`);
+    }
+  };
 
-  // Determine layout framing:
-  // - Inside Tauri: root fills the 72x124 or 450x660 transparent window directly
-  // - In Browser desktop (>= 640px): floating edge-dock preview along screen edge
-  // - On Mobile PWA (< 640px): full-screen responsive app with thumb bottom-bar
+  const handleContextMenu = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ open: true, x: e.clientX, y: e.clientY });
+  };
+
+  const handleHeaderDragPointerDown = (e: PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || isFullScreenMobile) return;
+    if ((e.target as HTMLElement).closest('button, input, select, textarea')) return;
+    if (isTauriRuntime()) {
+      void startTauriWindowDrag();
+      return;
+    }
+    panelDragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleHeaderDragPointerMove = (e: PointerEvent<HTMLElement>) => {
+    if (!panelDragRef.current.active || isTauriRuntime()) return;
+    const dx = e.clientX - panelDragRef.current.lastX;
+    const dy = e.clientY - panelDragRef.current.lastY;
+    panelDragRef.current.lastX = e.clientX;
+    panelDragRef.current.lastY = e.clientY;
+    setPreviewOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+  };
+
+  const handleHeaderDragPointerUp = (e: PointerEvent<HTMLElement>) => {
+    panelDragRef.current.active = false;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handlePanelDragOver = (e: DragEvent<HTMLElement>) => {
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      setDraggingFileOver(true);
+      setDropShelfOpen(true);
+    }
+  };
+
+  const handlePanelDrop = (e: DragEvent<HTMLElement>) => {
+    if (e.dataTransfer?.files?.length) {
+      e.preventDefault();
+      setDraggingFileOver(false);
+      setDropShelfOpen(true);
+      setIncomingDropFiles(Array.from(e.dataTransfer.files).slice(0, 5));
+    }
+  };
+
+  const modeItems = useMemo(() => {
+    const filtered = items.filter((i) => i.mode === activeMode);
+    if (!focusedItemId) return filtered;
+    const target = filtered.find((i) => i.id === focusedItemId);
+    if (!target) return filtered;
+    return [target, ...filtered.filter((i) => i.id !== focusedItemId)];
+  }, [items, activeMode, focusedItemId]);
+
   const inTauri = isTauriRuntime();
-  const isFullScreenMobile = isMobileViewport && !inTauri;
 
-  const panelSurfaceBackground =
-    themeVariant === 'dark'
-      ? `radial-gradient(circle at 85% 0%, ${modeTheme.glowRgba}, transparent 58%), radial-gradient(circle at 10% 100%, ${modeTheme.softTintRgba}, transparent 55%), var(--surface-panel)`
-      : `radial-gradient(circle at 85% 0%, ${modeTheme.glowRgba}, transparent 55%), radial-gradient(circle at 10% 100%, ${modeTheme.softTintRgba}, transparent 52%), var(--surface-panel)`;
+  // Deep Glass Dark 2027 interior with frame-reactive outer accent aura only
+  const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 42%), rgba(10, 12, 22, 0.94)`;
 
   return (
     <div
-      className={cn(
-        'relative h-full w-full overflow-hidden',
-        themeVariant === 'dark' ? 'theme-dark' : 'theme-light',
-      )}
+      className="theme-dark relative h-full w-full overflow-hidden"
       style={modeCssVars as React.CSSProperties}
+      onContextMenu={handleContextMenu}
     >
       {/* Subtle ambient stage ONLY in non-Tauri browser desktop preview */}
       {!inTauri && !isFullScreenMobile && (
@@ -673,13 +1109,30 @@ export function App() {
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 cozy-morph"
           style={{
-            background:
-              themeVariant === 'dark'
-                ? `radial-gradient(circle at ${dockSide === 'right' ? '85%' : '15%'} 50%, ${modeTheme.glowRgba}, rgba(7, 9, 18, 0.98) 65%)`
-                : `radial-gradient(circle at ${dockSide === 'right' ? '85%' : '15%'} 50%, ${modeTheme.glowRgba}, rgba(242, 240, 234, 0.98) 65%)`,
+            background: `radial-gradient(circle at ${dockSide === 'right' ? '85%' : '15%'} 50%, ${modeTheme.glowRgba}, rgba(6, 8, 16, 0.99) 65%)`,
           }}
         />
       )}
+
+      {/* Peek Notification Toasts */}
+      <AnimatePresence>
+        {peekToasts.slice(0, 1).map((toast) => (
+          <PeekToast
+            key={toast.id}
+            notification={toast}
+            dockSide={dockSide}
+            expanded={expanded}
+            customization={customization}
+            onFocusItem={(n) => {
+              setActiveMode(n.mode);
+              if (n.itemId) setFocusedItemId(n.itemId);
+              setWindowMode('expanded');
+              setPeekToasts((prev) => prev.filter((p) => p.id !== n.id));
+            }}
+            onDismiss={(id) => setPeekToasts((prev) => prev.filter((p) => p.id !== id))}
+          />
+        ))}
+      </AnimatePresence>
 
       {/* Edge-anchored container */}
       <div
@@ -695,500 +1148,687 @@ export function App() {
                 ),
         )}
       >
-        <AnimatePresence mode="wait">
-          {!expanded && !isFullScreenMobile ? (
-            <EdgePill
-              key="edge-pill"
-              mood={botMood}
-              mode={activeMode}
-              dockSide={dockSide}
-              unreadCount={unreadCount}
-              dkgConnected={Boolean(dkgStatus?.connected)}
-              themeVariant={themeVariant}
-              onExpand={toggleExpand}
-            />
-          ) : (
-            <motion.main
-              key="sidecar-panel"
-              initial={
-                isFullScreenMobile
-                  ? { opacity: 0 }
-                  : { opacity: 0, scale: 0.88, x: dockSide === 'right' ? 32 : -32 }
-              }
-              animate={{ opacity: 1, scale: 1, x: 0 }}
-              exit={
-                isFullScreenMobile
-                  ? { opacity: 0 }
-                  : { opacity: 0, scale: 0.88, x: dockSide === 'right' ? 32 : -32 }
-              }
-              transition={SPRING_COZY}
-              className={cn(
-                'axiom-grid-bg relative flex flex-col overflow-hidden backdrop-blur-2xl cozy-morph',
-                isFullScreenMobile
-                  ? 'h-full w-full rounded-none'
-                  : 'h-[640px] max-h-[calc(100vh-16px)] w-[430px] max-w-[calc(100vw-16px)] rounded-[26px]',
-              )}
-              style={{
-                background: panelSurfaceBackground,
-                border: isFullScreenMobile
-                  ? 'none'
-                  : `1px solid ${modeTheme.accentHex}55`,
-                boxShadow: isFullScreenMobile
-                  ? 'none'
-                  : `0 24px 60px -15px rgba(0,0,0,0.62), 0 0 36px -10px ${modeTheme.glowRgba}`,
-              }}
-            >
-              {/* Top 1px specular shimmer line */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute top-0 right-4 left-4 h-[1.5px] cozy-morph"
-                style={{
-                  background: `linear-gradient(90deg, transparent, ${modeTheme.accentHex}, ${modeTheme.secondaryHex}, transparent)`,
-                }}
-              />
-
-              {/* Axiom geometric corner emblems */}
-              <svg
-                aria-hidden="true"
-                className="pointer-events-none absolute top-2.5 left-2.5 opacity-35"
-                width="14"
-                height="14"
-                viewBox="0 0 14 14"
-                fill="none"
-              >
-                <path d="M1 10V1H10" stroke={modeTheme.accentHex} strokeWidth="1.3" strokeLinecap="round" />
-              </svg>
-              <svg
-                aria-hidden="true"
-                className="pointer-events-none absolute top-2.5 right-2.5 opacity-35"
-                width="14"
-                height="14"
-                viewBox="0 0 14 14"
-                fill="none"
-              >
-                <path d="M13 10V1H4" stroke={modeTheme.accentHex} strokeWidth="1.3" strokeLinecap="round" />
-              </svg>
-
-              {/* Header */}
-              <header className="pt-safe relative z-10 flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <PocketBot mood={botMood} mode={activeMode} size="md" dockSide={dockSide} />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className="font-mono-axiom truncate text-[9px] font-bold uppercase tracking-[0.18em] cozy-morph"
-                        style={{ color: modeTheme.accentHex }}
-                      >
-                        {modeTheme.eyebrow}
-                      </span>
-                      <span
-                        title={
-                          daemonOnline
-                            ? dkgStatus?.connected
-                              ? 'DKG V10 SWM Connected'
-                              : 'Daemon Online · DKG Offline Queue'
-                            : 'Local Preview Mode'
-                        }
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: dkgStatus?.connected
-                            ? '#34d399'
-                            : daemonOnline
-                              ? '#38bdf8'
-                              : '#fbbf24',
-                          boxShadow: dkgStatus?.connected
-                            ? '0 0 8px #34d399'
-                            : daemonOnline
-                              ? '0 0 8px #38bdf8'
-                              : '0 0 6px #fbbf24',
-                        }}
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <h1 className="truncate text-sm font-extrabold tracking-tight text-[var(--text-primary)]">
-                        {modeTheme.label}
-                      </h1>
-                      <button
-                        type="button"
-                        onClick={() => setIdentityOpen(true)}
-                        className="font-mono-axiom cursor-pointer rounded-full bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      >
-                        {selfIdentity.handle}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Action cluster */}
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    title="Command Palette (Ctrl+K)"
-                    onClick={() => setPaletteOpen(true)}
-                    className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                  >
-                    <Search size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    title="Identity & Invite Cards"
-                    onClick={() => setIdentityOpen(true)}
-                    className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                  >
-                    <Users size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    title={themeVariant === 'dark' ? 'Switch to Soft Cloud' : 'Switch to Twilight Cozy'}
-                    onClick={handleToggleTheme}
-                    className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                  >
-                    {themeVariant === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    title={muted ? 'Unmute chimes' : 'Mute chimes'}
-                    onClick={handleToggleMute}
-                    className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                  >
-                    {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    title="Daemon & PWA Settings"
-                    onClick={() => setSettingsOpen(true)}
-                    className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                  >
-                    <Settings size={14} />
-                  </button>
-                  {!isFullScreenMobile && (
-                    <>
-                      <button
-                        type="button"
-                        title={dockSide === 'right' ? 'Dock Left' : 'Dock Right'}
-                        onClick={() => handleChangeDockSide(dockSide === 'right' ? 'left' : 'right')}
-                        className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                      >
-                        {dockSide === 'right' ? <PanelLeft size={14} /> : <PanelRight size={14} />}
-                      </button>
-                      <button
-                        type="button"
-                        title="Collapse to Edge Pill"
-                        onClick={toggleExpand}
-                        className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                      >
-                        <Minimize2 size={14} />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </header>
-
-              {/* Desktop / Tablet Top 6-Mode Bar */}
-              {!isFullScreenMobile && (
-                <div className="relative z-10 px-3 pb-2">
-                  <ModeBar
-                    activeMode={activeMode}
-                    counts={counts}
-                    themeVariant={themeVariant}
-                    onSelectMode={setActiveMode}
-                  />
-                </div>
-              )}
-
-              {/* Magic Input Composer */}
-              <div className="relative z-20 px-3 pb-2.5">
-                <MagicInput
-                  activeMode={activeMode}
-                  selfIdentity={selfIdentity}
-                  localAgents={localAgents}
-                  contacts={contacts}
-                  selectedRecipient={selectedRecipient}
-                  visibility={visibility}
-                  submitting={submitting}
-                  themeVariant={themeVariant}
-                  onChangeRecipient={setSelectedRecipient}
-                  onChangeVisibility={setVisibility}
-                  onTypingChange={(typing) => {
-                    if (!submitting && botMood !== 'alert' && botMood !== 'error') {
-                      setBotMood(typing ? 'listening' : 'idle');
+        <div
+          style={
+            !inTauri && !isFullScreenMobile
+              ? { transform: `translate(${previewOffset.x}px, ${previewOffset.y}px)` }
+              : undefined
+          }
+        >
+          <AnimatePresence mode="wait">
+            {!expanded && !isFullScreenMobile ? (
+              windowMode === 'hidden' && !inTauri ? (
+                <motion.button
+                  key="hidden-restore-pill"
+                  type="button"
+                  onClick={expandPanel}
+                  className="font-mono-axiom cursor-pointer rounded-full px-3 py-1.5 text-[11px] font-bold text-[var(--text-primary)] backdrop-blur-2xl"
+                  style={{
+                    background: 'rgba(10, 12, 22, 0.94)',
+                    border: `1px solid ${modeTheme.accentHex}75`,
+                    boxShadow: `0 0 18px ${modeTheme.glowRgba}`,
+                  }}
+                >
+                  Restore Pocket Bot
+                </motion.button>
+              ) : (
+                <EdgePill
+                  key={windowMode === 'micro' ? 'edge-micro' : 'edge-pill'}
+                  mood={botMood}
+                  mode={activeMode}
+                  displayMode={windowMode === 'micro' ? 'micro' : 'pill'}
+                  dockSide={dockSide}
+                  unreadCount={unreadCount}
+                  dkgConnected={Boolean(dkgStatus?.connected)}
+                  hasRunningHandoff={hasRunningHandoff}
+                  customization={customization}
+                  onExpand={expandPanel}
+                  onDragExpand={(files) => {
+                    expandPanel();
+                    setDropShelfOpen(true);
+                    if (files && files.length > 0) {
+                      setIncomingDropFiles(files);
                     }
                   }}
-                  onSubmit={handleMagicSubmit}
+                  onPreviewDragDelta={(dx, dy) =>
+                    setPreviewOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }))
+                  }
+                  onContextMenu={handleContextMenu}
                 />
-              </div>
+              )
+            ) : (
+              <motion.main
+                key="sidecar-panel"
+                initial={
+                  isFullScreenMobile
+                    ? { opacity: 0 }
+                    : { opacity: 0, scale: 0.9, x: dockSide === 'right' ? 32 : -32 }
+                }
+                animate={{ opacity: 1, scale: 1, x: 0 }}
+                exit={
+                  isFullScreenMobile
+                    ? { opacity: 0 }
+                    : { opacity: 0, scale: 0.9, x: dockSide === 'right' ? 32 : -32 }
+                }
+                transition={SPRING_COZY}
+                onMouseEnter={handlePanelMouseEnter}
+                onMouseLeave={handlePanelMouseLeave}
+                onDragOver={handlePanelDragOver}
+                onDragLeave={() => setDraggingFileOver(false)}
+                onDrop={handlePanelDrop}
+                className={cn(
+                  'axiom-grid-bg relative flex flex-col overflow-hidden backdrop-blur-2xl cozy-morph',
+                  isFullScreenMobile
+                    ? 'h-full w-full rounded-none'
+                    : 'h-[640px] max-h-[calc(100vh-16px)] w-[430px] max-w-[calc(100vw-16px)] rounded-[26px]',
+                )}
+                style={{
+                  background: panelSurfaceBackground,
+                  border: isFullScreenMobile
+                    ? 'none'
+                    : `1.5px solid ${draggingFileOver ? modeTheme.accentHex : `${modeTheme.accentHex}70`}`,
+                  boxShadow: isFullScreenMobile
+                    ? 'none'
+                    : `0 24px 64px -15px rgba(0,0,0,0.78), 0 0 42px -10px ${modeTheme.glowRgba}, inset 0 0 0 1px rgba(255,255,255,0.04)`,
+                }}
+              >
+                {/* Top specular accent shimmer bar */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 right-4 left-4 h-[2px] cozy-morph"
+                  style={{
+                    background: `linear-gradient(90deg, transparent, ${modeTheme.accentHex}, ${modeTheme.secondaryHex}, transparent)`,
+                    boxShadow: `0 0 12px ${modeTheme.accentHex}`,
+                  }}
+                />
 
-              {/* Scrollable Interactive Mode Workspace */}
-              <div className="cozy-scroll relative z-10 flex-1 overflow-y-auto px-3 pb-3">
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={activeMode}
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={SPRING_COZY}
-                  >
-                    {activeMode === 'note' && (
-                      <NoteWorkspace
-                        items={modeItems}
-                        onAnchorVm={handleAnchorVm}
-                        onDelete={handleDeleteItem}
-                      />
-                    )}
-                    {activeMode === 'sticky' && (
-                      <StickyWorkspace
-                        items={modeItems}
-                        themeVariant={themeVariant}
-                        onUpdateSticky={handleUpdateSticky}
-                        onQuickCreate={handleQuickSticky}
-                        onDelete={handleDeleteItem}
-                      />
-                    )}
-                    {activeMode === 'reminder' && (
-                      <ReminderWorkspace
-                        items={modeItems}
-                        activeAlerts={activeAlerts}
-                        onCreateReminder={handleCreateReminder}
-                        onDismissAlert={handleDismissAlert}
-                        onToggleDone={handleToggleReminderDone}
-                        onDelete={handleDeleteItem}
-                      />
-                    )}
-                    {activeMode === 'plan' && (
-                      <PlanWorkspace
-                        items={modeItems}
-                        onUpdateChecklist={handleUpdateChecklist}
-                        onAnchorVm={handleAnchorVm}
-                        onDelete={handleDeleteItem}
-                      />
-                    )}
-                    {activeMode === 'message' && (
-                      <MessageWorkspace
-                        items={modeItems}
-                        selfIdentity={selfIdentity}
-                        onAckItem={handleAckInbox}
-                        onReplyTo={(recipient) => {
-                          setSelectedRecipient(recipient);
-                          setVisibility('team_swm');
-                        }}
-                        onDelete={handleDeleteItem}
-                      />
-                    )}
-                    {activeMode === 'handoff' && (
-                      <HandoffWorkspace
-                        items={modeItems}
-                        runs={runs}
-                        logsByRun={logsByRun}
-                        agents={[
-                          ...localAgents,
-                          ...contacts.filter((c) => c.kind === 'agent'),
-                        ]}
-                        onCreateHandoff={handleCreateHandoff}
-                        onRunHandoff={async (itemId) => {
-                          if (daemonOnline) {
-                            const { run } = await daemonApi.runHandoff(itemId);
-                            setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                {/* Axiom geometric corner emblems */}
+                <svg
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-2.5 left-2.5 opacity-45"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                >
+                  <path d="M1 10V1H10" stroke={modeTheme.accentHex} strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+                <svg
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-2.5 right-2.5 opacity-45"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                >
+                  <path d="M13 10V1H4" stroke={modeTheme.accentHex} strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+
+                {/* Header (supports Free Drag on non-button area) */}
+                <header
+                  onPointerDown={handleHeaderDragPointerDown}
+                  onPointerMove={handleHeaderDragPointerMove}
+                  onPointerUp={handleHeaderDragPointerUp}
+                  className="pt-safe relative z-10 flex cursor-grab items-center justify-between gap-1.5 px-3.5 pt-3 pb-2 active:cursor-grabbing"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <PocketBot
+                      mood={voiceActive ? 'listening' : botMood}
+                      mode={activeMode}
+                      size="md"
+                      dockSide={dockSide}
+                      focusDnd={focusDnd}
+                      accentHex={modeTheme.accentHex}
+                      secondaryHex={modeTheme.secondaryHex}
+                      glowRgba={modeTheme.glowRgba}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <GripHorizontal size={11} className="shrink-0 opacity-40" />
+                        <span
+                          className="font-mono-axiom truncate text-[9px] font-bold uppercase tracking-[0.18em] cozy-morph"
+                          style={{ color: modeTheme.accentHex }}
+                        >
+                          {modeTheme.eyebrow}
+                        </span>
+                        <span
+                          title={
+                            daemonOnline
+                              ? dkgStatus?.connected
+                                ? 'DKG V10 SWM Connected'
+                                : 'Daemon Online · DKG Offline Queue'
+                              : 'Local Preview Mode'
                           }
-                        }}
-                        onApproveRun={async (runId) => {
-                          if (daemonOnline) {
-                            const { run } = await daemonApi.approveHandoff(runId);
-                            setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-                          }
-                          flashMood('happy', 1600);
-                        }}
-                        onRejectRun={async (runId) => {
-                          if (daemonOnline) {
-                            const { run } = await daemonApi.rejectHandoff(runId);
-                            setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-                          }
-                          flashMood('idle', 0);
-                        }}
-                        onDeleteItem={handleDeleteItem}
-                      />
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: dkgStatus?.connected
+                              ? '#34d399'
+                              : daemonOnline
+                                ? '#38bdf8'
+                                : '#fbbf24',
+                            boxShadow: dkgStatus?.connected
+                              ? '0 0 8px #34d399'
+                              : daemonOnline
+                                ? '0 0 8px #38bdf8'
+                                : '0 0 6px #fbbf24',
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <h1 className="truncate text-sm font-extrabold tracking-tight text-[var(--text-primary)]">
+                          {modeTheme.label}
+                        </h1>
+                        <button
+                          type="button"
+                          onClick={() => setIdentityOpen(true)}
+                          className="font-mono-axiom cursor-pointer rounded-full bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          {selfIdentity.handle}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Action cluster: Pin, Focus/DND, Search, Identity, Mute, Settings, Dock, Micro-Dot, Tray, Collapse */}
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title={pinned ? 'Unpin (allow hover auto-collapse)' : 'Pin open'}
+                      onClick={handleTogglePin}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                      style={pinned ? { color: modeTheme.accentHex } : undefined}
+                    >
+                      {pinned ? <Pin size={13} /> : <PinOff size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      title={focusDnd ? 'Disable Focus / DND Mode' : 'Focus / DND Mode'}
+                      onClick={handleToggleFocusDnd}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                      style={focusDnd ? { color: modeTheme.accentHex, background: modeTheme.softTintRgba } : undefined}
+                    >
+                      <Headphones size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Command Palette (Ctrl+K)"
+                      onClick={() => setPaletteOpen(true)}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                    >
+                      <Search size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      title="Identity & Invite Cards"
+                      onClick={() => setIdentityOpen(true)}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                    >
+                      <Users size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      title={muted ? 'Unmute chimes' : 'Mute chimes'}
+                      onClick={handleToggleMute}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                    >
+                      {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      title="Appearance, Sandbox & OpenDKG Settings"
+                      onClick={() => setSettingsOpen(true)}
+                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                    >
+                      <Settings size={13} />
+                    </button>
+                    {!isFullScreenMobile && (
+                      <>
+                        <button
+                          type="button"
+                          title={dockSide === 'right' ? 'Dock Left' : 'Dock Right'}
+                          onClick={() => handleChangeDockSide(dockSide === 'right' ? 'left' : 'right')}
+                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                        >
+                          {dockSide === 'right' ? <PanelLeft size={13} /> : <PanelRight size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          title="Minimize to Micro-Dot"
+                          onClick={minimizeToMicro}
+                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                        >
+                          <CircleDot size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Hide to System Tray"
+                          onClick={handleHideToTray}
+                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                        >
+                          <EyeOff size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          title="Collapse to Edge Pill"
+                          onClick={collapseToPill}
+                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                        >
+                          <Minimize2 size={13} />
+                        </button>
+                      </>
                     )}
-                  </motion.div>
+                  </div>
+                </header>
+
+                {/* Status Banner */}
+                <AnimatePresence>
+                  {toastBanner && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      className="font-mono-axiom mx-3 mb-1.5 rounded-xl px-2.5 py-1 text-[10px] font-semibold"
+                      style={{
+                        background: modeTheme.softTintRgba,
+                        border: `1px solid ${modeTheme.accentHex}55`,
+                        color: modeTheme.accentHex,
+                      }}
+                    >
+                      {toastBanner}
+                    </motion.div>
+                  )}
                 </AnimatePresence>
-              </div>
 
-              {/* Mobile PWA Thumb Bottom Bar (< 640px) */}
-              {isFullScreenMobile && (
-                <div className="pb-safe relative z-20 border-t border-[var(--border-subtle)] px-2.5 pt-2">
-                  <ModeBar
+                {/* Desktop / Tablet Top 6-Mode Bar */}
+                {!isFullScreenMobile && (
+                  <div className="relative z-10 px-3 pb-2">
+                    <ModeBar
+                      activeMode={activeMode}
+                      counts={counts}
+                      customization={customization}
+                      hasRunningHandoff={hasRunningHandoff}
+                      onSelectMode={(m) => {
+                        setFocusedItemId(null);
+                        setActiveMode(m);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* Smart Clipboard Zero-Paste Chip */}
+                <div className="relative z-30 px-3 pb-1.5">
+                  <ClipboardChip
+                    expanded={expanded}
                     activeMode={activeMode}
-                    counts={counts}
-                    themeVariant={themeVariant}
-                    variant="mobile-bottom"
-                    onSelectMode={setActiveMode}
+                    daemonOnline={daemonOnline}
+                    customization={customization}
+                    history={clipboardHistory}
+                    onHistoryChange={setClipboardHistory}
+                    onQuickAction={(action, text) => void handleClipboardAction(action, text)}
                   />
                 </div>
-              )}
 
-              {/* Overlays: Identity Drawer, Command Palette, Settings Modal */}
-              <AnimatePresence>
-                {identityOpen && (
-                  <IdentityDrawer
-                    open={identityOpen}
+                {/* Drop Shelf */}
+                <AnimatePresence>
+                  {dropShelfOpen && (
+                    <div className="relative z-20 px-3 pb-2">
+                      <DropShelf
+                        open={dropShelfOpen}
+                        activeMode={activeMode}
+                        daemonOnline={daemonOnline}
+                        customization={customization}
+                        stagedAttachments={stagedAttachments}
+                        attachedIds={attachedIds}
+                        incomingFiles={incomingDropFiles}
+                        onClearIncomingFiles={() => setIncomingDropFiles([])}
+                        onStagedChange={setStagedAttachments}
+                        onToggleAttach={(id) =>
+                          setAttachedIds((prev) =>
+                            prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                          )
+                        }
+                        onClose={() => setDropShelfOpen(false)}
+                      />
+                    </div>
+                  )}
+                </AnimatePresence>
+
+                {/* Magic Input Composer (Voice Mode + Instant Micro-Tools) */}
+                <div className="relative z-20 px-3 pb-2.5">
+                  <MagicInput
                     activeMode={activeMode}
-                    themeVariant={themeVariant}
                     selfIdentity={selfIdentity}
                     localAgents={localAgents}
                     contacts={contacts}
-                    onClose={() => setIdentityOpen(false)}
-                    onUpdateSelf={async (payload) => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.updateSelfIdentity(payload);
-                        setSelfIdentity(res.self);
-                      } else {
-                        setSelfIdentity((prev) => ({ ...prev, ...payload }));
+                    selectedRecipient={selectedRecipient}
+                    visibility={visibility}
+                    submitting={submitting}
+                    customization={customization}
+                    attachedFiles={attachedFiles}
+                    dropShelfOpen={dropShelfOpen}
+                    injectedText={injectedDraft}
+                    onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
+                    onDetachFile={(id) => setAttachedIds((prev) => prev.filter((x) => x !== id))}
+                    onToggleVoiceTts={() =>
+                      updateCustomization({
+                        ...customization,
+                        voiceTtsEnabled: !customization.voiceTtsEnabled,
+                      })
+                    }
+                    onVoiceActiveChange={(active) => {
+                      setVoiceActive(active);
+                      if (!submitting && botMood !== 'alert' && botMood !== 'error') {
+                        setBotMood(active ? 'listening' : 'idle');
                       }
                     }}
-                    onRegisterAgent={async (payload: RegisterAgentRequest) => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.registerAgent(payload);
-                        setLocalAgents((prev) => [...prev, res.agent]);
-                      } else {
-                        setLocalAgents((prev) => [
-                          ...prev,
-                          {
-                            actorId: `dkgm_a_${Date.now().toString(36)}`,
-                            kind: 'agent',
-                            handle: payload.handle,
-                            displayName: payload.displayName,
-                            agentRuntime: payload.agentRuntime,
-                            capabilities: payload.capabilities,
-                            trustLevel: 'self',
-                            autoAcceptHandoffs: payload.autoAcceptHandoffs,
-                            createdAt: new Date().toISOString(),
-                          },
-                        ]);
+                    onExecuteMicroCommand={handleExecuteMicroCommand}
+                    onChangeRecipient={setSelectedRecipient}
+                    onChangeVisibility={setVisibility}
+                    onTypingChange={(typing) => {
+                      setIsTyping(typing);
+                      if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
+                        setBotMood(typing ? 'listening' : 'idle');
                       }
                     }}
-                    onDeleteAgent={async (actorId) => {
-                      if (daemonOnline) await daemonApi.deleteAgent(actorId);
-                      setLocalAgents((prev) => prev.filter((a) => a.actorId !== actorId));
-                    }}
-                    onAddContact={async (payload: AddContactRequest) => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.addContact(payload);
-                        setContacts((prev) => [...prev, res.contact]);
-                      } else {
-                        setContacts((prev) => [
-                          ...prev,
-                          {
-                            actorId: `dkgm_${payload.kind === 'agent' ? 'a' : 'u'}_${Date.now().toString(36)}`,
-                            kind: payload.kind,
-                            handle: payload.handle,
-                            displayName: payload.displayName,
-                            agentRuntime: payload.agentRuntime,
-                            capabilities: payload.capabilities,
-                            trustLevel: payload.trustLevel,
-                            autoAcceptHandoffs: payload.autoAcceptHandoffs,
-                            createdAt: new Date().toISOString(),
-                          },
-                        ]);
-                      }
-                    }}
-                    onImportInviteCard={async (uri) => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.importInviteCard(uri);
-                        setContacts((prev) => [...prev, res.contact]);
-                      } else {
-                        const payload = decodeInviteCard(uri);
-                        setContacts((prev) => [
-                          ...prev,
-                          {
-                            actorId: payload.actorId,
-                            kind: payload.kind,
-                            handle: payload.handle,
-                            displayName: payload.displayName,
-                            agentRuntime: payload.agentRuntime,
-                            dkgPeerId: payload.dkgPeerId,
-                            capabilities: payload.capabilities,
-                            trustLevel: 'known',
-                            autoAcceptHandoffs: false,
-                            createdAt: new Date().toISOString(),
-                          },
-                        ]);
-                      }
-                    }}
-                    onDeleteContact={async (actorId) => {
-                      if (daemonOnline) await daemonApi.deleteContact(actorId);
-                      setContacts((prev) => prev.filter((c) => c.actorId !== actorId));
-                    }}
-                    onRouteToRecipient={(recipient, mode) => {
-                      setSelectedRecipient(recipient);
-                      setActiveMode(mode);
-                      setVisibility('team_swm');
-                      setIdentityOpen(false);
-                    }}
+                    onSubmit={handleMagicSubmit}
                   />
-                )}
-              </AnimatePresence>
+                </div>
 
-              <AnimatePresence>
-                {paletteOpen && (
-                  <CommandPalette
-                    open={paletteOpen}
-                    activeMode={activeMode}
-                    themeVariant={themeVariant}
-                    muted={muted}
-                    items={items}
-                    contacts={contacts}
-                    localAgents={localAgents}
-                    onClose={() => setPaletteOpen(false)}
-                    onSelectMode={setActiveMode}
-                    onSelectRecipient={(recipient, mode) => {
-                      setSelectedRecipient(recipient);
-                      setActiveMode(mode);
-                      setVisibility('team_swm');
-                    }}
-                    onToggleTheme={handleToggleTheme}
-                    onToggleMute={handleToggleMute}
-                    onSyncDkg={async () => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.syncDkg();
-                        if (res.status) setDkgStatus(res.status);
-                      }
-                      flashMood('happy', 1500);
-                    }}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                    onOpenIdentity={() => setIdentityOpen(true)}
-                  />
-                )}
-              </AnimatePresence>
+                {/* Scrollable Interactive Mode Workspace */}
+                <div className="cozy-scroll relative z-10 flex-1 overflow-y-auto px-3 pb-3">
+                  <AnimatePresence mode="wait">
+                    <motion.div
+                      key={activeMode}
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={SPRING_COZY}
+                    >
+                      {activeMode === 'note' && (
+                        <NoteWorkspace
+                          items={modeItems}
+                          onAnchorVm={handleAnchorVm}
+                          onDelete={handleDeleteItem}
+                        />
+                      )}
+                      {activeMode === 'sticky' && (
+                        <StickyWorkspace
+                          items={modeItems}
+                          onUpdateSticky={handleUpdateSticky}
+                          onQuickCreate={handleQuickSticky}
+                          onDelete={handleDeleteItem}
+                        />
+                      )}
+                      {activeMode === 'reminder' && (
+                        <ReminderWorkspace
+                          items={modeItems}
+                          activeAlerts={activeAlerts}
+                          onCreateReminder={handleCreateReminder}
+                          onDismissAlert={handleDismissAlert}
+                          onToggleDone={handleToggleReminderDone}
+                          onDelete={handleDeleteItem}
+                        />
+                      )}
+                      {activeMode === 'plan' && (
+                        <PlanWorkspace
+                          items={modeItems}
+                          onUpdateChecklist={handleUpdateChecklist}
+                          onAnchorVm={handleAnchorVm}
+                          onDelete={handleDeleteItem}
+                        />
+                      )}
+                      {activeMode === 'message' && (
+                        <MessageWorkspace
+                          items={modeItems}
+                          selfIdentity={selfIdentity}
+                          onAckItem={handleAckInbox}
+                          onReplyTo={(recipient) => {
+                            setSelectedRecipient(recipient);
+                            setVisibility('team_swm');
+                          }}
+                          onDelete={handleDeleteItem}
+                        />
+                      )}
+                      {activeMode === 'handoff' && (
+                        <HandoffWorkspace
+                          items={modeItems}
+                          runs={runs}
+                          logsByRun={logsByRun}
+                          agents={[
+                            ...localAgents,
+                            ...contacts.filter((c) => c.kind === 'agent'),
+                          ]}
+                          onCreateHandoff={handleCreateHandoff}
+                          onRunHandoff={async (itemId) => {
+                            if (daemonOnline) {
+                              const { run } = await daemonApi.runHandoff(itemId);
+                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                            }
+                          }}
+                          onApproveRun={async (runId) => {
+                            if (daemonOnline) {
+                              const { run } = await daemonApi.approveHandoff(runId);
+                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                            }
+                            flashMood('happy', 1600);
+                          }}
+                          onRejectRun={async (runId) => {
+                            if (daemonOnline) {
+                              const { run } = await daemonApi.rejectHandoff(runId);
+                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                            }
+                            flashMood('idle', 0);
+                          }}
+                          onDeleteItem={handleDeleteItem}
+                        />
+                      )}
+                    </motion.div>
+                  </AnimatePresence>
+                </div>
 
-              <AnimatePresence>
-                {settingsOpen && (
-                  <SettingsModal
-                    open={settingsOpen}
-                    activeMode={activeMode}
-                    themeVariant={themeVariant}
-                    dockSide={dockSide}
-                    dkgStatus={dkgStatus}
-                    daemonOnline={daemonOnline}
-                    canInstallPwa={Boolean(installPrompt)}
-                    onClose={() => setSettingsOpen(false)}
-                    onChangeDockSide={handleChangeDockSide}
-                    onSyncDkg={async () => {
-                      if (daemonOnline) {
-                        const res = await daemonApi.syncDkg();
-                        if (res.status) setDkgStatus(res.status);
-                      }
-                    }}
-                    onReconnectDaemon={() => setWsNonce((n) => n + 1)}
-                    onInstallPwa={async () => {
-                      if (!installPrompt) return;
-                      await installPrompt.prompt();
-                      setInstallPrompt(null);
-                    }}
-                  />
+                {/* Mobile PWA Thumb Bottom Bar (< 640px) */}
+                {isFullScreenMobile && (
+                  <div className="pb-safe relative z-20 border-t border-[var(--border-subtle)] px-2.5 pt-2">
+                    <ModeBar
+                      activeMode={activeMode}
+                      counts={counts}
+                      customization={customization}
+                      hasRunningHandoff={hasRunningHandoff}
+                      variant="mobile-bottom"
+                      onSelectMode={setActiveMode}
+                    />
+                  </div>
                 )}
-              </AnimatePresence>
-            </motion.main>
-          )}
-        </AnimatePresence>
+
+                {/* Overlays: Identity Drawer, Command Palette, Settings Modal */}
+                <AnimatePresence>
+                  {identityOpen && (
+                    <IdentityDrawer
+                      open={identityOpen}
+                      activeMode={activeMode}
+                      customization={customization}
+                      selfIdentity={selfIdentity}
+                      localAgents={localAgents}
+                      contacts={contacts}
+                      onClose={() => setIdentityOpen(false)}
+                      onUpdateSelf={async (payload) => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.updateSelfIdentity(payload);
+                          setSelfIdentity(res.self);
+                        } else {
+                          setSelfIdentity((prev) => ({ ...prev, ...payload }));
+                        }
+                      }}
+                      onRegisterAgent={async (payload: RegisterAgentRequest) => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.registerAgent(payload);
+                          setLocalAgents((prev) => [...prev, res.agent]);
+                        } else {
+                          setLocalAgents((prev) => [
+                            ...prev,
+                            {
+                              actorId: `dkgm_a_${Date.now().toString(36)}`,
+                              kind: 'agent',
+                              handle: payload.handle,
+                              displayName: payload.displayName,
+                              agentRuntime: payload.agentRuntime,
+                              capabilities: payload.capabilities,
+                              trustLevel: 'self',
+                              autoAcceptHandoffs: payload.autoAcceptHandoffs,
+                              createdAt: new Date().toISOString(),
+                            },
+                          ]);
+                        }
+                      }}
+                      onDeleteAgent={async (actorId) => {
+                        if (daemonOnline) await daemonApi.deleteAgent(actorId);
+                        setLocalAgents((prev) => prev.filter((a) => a.actorId !== actorId));
+                      }}
+                      onAddContact={async (payload: AddContactRequest) => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.addContact(payload);
+                          setContacts((prev) => [...prev, res.contact]);
+                        } else {
+                          setContacts((prev) => [
+                            ...prev,
+                            {
+                              actorId: `dkgm_${payload.kind === 'agent' ? 'a' : 'u'}_${Date.now().toString(36)}`,
+                              kind: payload.kind,
+                              handle: payload.handle,
+                              displayName: payload.displayName,
+                              agentRuntime: payload.agentRuntime,
+                              capabilities: payload.capabilities,
+                              trustLevel: payload.trustLevel,
+                              autoAcceptHandoffs: payload.autoAcceptHandoffs,
+                              createdAt: new Date().toISOString(),
+                            },
+                          ]);
+                        }
+                      }}
+                      onImportInviteCard={async (uri) => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.importInviteCard(uri);
+                          setContacts((prev) => [...prev, res.contact]);
+                        } else {
+                          const payload = decodeInviteCard(uri);
+                          setContacts((prev) => [
+                            ...prev,
+                            {
+                              actorId: payload.actorId,
+                              kind: payload.kind,
+                              handle: payload.handle,
+                              displayName: payload.displayName,
+                              agentRuntime: payload.agentRuntime,
+                              dkgPeerId: payload.dkgPeerId,
+                              capabilities: payload.capabilities,
+                              trustLevel: 'known',
+                              autoAcceptHandoffs: false,
+                              createdAt: new Date().toISOString(),
+                            },
+                          ]);
+                        }
+                      }}
+                      onDeleteContact={async (actorId) => {
+                        if (daemonOnline) await daemonApi.deleteContact(actorId);
+                        setContacts((prev) => prev.filter((c) => c.actorId !== actorId));
+                      }}
+                      onRouteToRecipient={(recipient, mode) => {
+                        setSelectedRecipient(recipient);
+                        setActiveMode(mode);
+                        setVisibility('team_swm');
+                        setIdentityOpen(false);
+                      }}
+                    />
+                  )}
+                </AnimatePresence>
+
+                <AnimatePresence>
+                  {paletteOpen && (
+                    <CommandPalette
+                      open={paletteOpen}
+                      activeMode={activeMode}
+                      customization={customization}
+                      muted={muted}
+                      items={items}
+                      contacts={contacts}
+                      localAgents={localAgents}
+                      onClose={() => setPaletteOpen(false)}
+                      onSelectMode={setActiveMode}
+                      onSelectRecipient={(recipient, mode) => {
+                        setSelectedRecipient(recipient);
+                        setActiveMode(mode);
+                        setVisibility('team_swm');
+                      }}
+                      onToggleFocusDnd={handleToggleFocusDnd}
+                      onOpenCaptures={() => void handleOpenCaptures()}
+                      onToggleMute={handleToggleMute}
+                      onSyncDkg={async () => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.syncDkg();
+                          if (res.status) setDkgStatus(res.status);
+                        }
+                        flashMood('happy', 1500);
+                      }}
+                      onOpenSettings={() => setSettingsOpen(true)}
+                      onOpenIdentity={() => setIdentityOpen(true)}
+                    />
+                  )}
+                </AnimatePresence>
+
+                <AnimatePresence>
+                  {settingsOpen && (
+                    <SettingsModal
+                      open={settingsOpen}
+                      activeMode={activeMode}
+                      dockSide={dockSide}
+                      dkgStatus={dkgStatus}
+                      daemonOnline={daemonOnline}
+                      canInstallPwa={Boolean(installPrompt)}
+                      customization={customization}
+                      localAgents={localAgents}
+                      contacts={contacts}
+                      onUpdateCustomization={updateCustomization}
+                      onClearHistory={handleClearHistory}
+                      onClose={() => setSettingsOpen(false)}
+                      onChangeDockSide={handleChangeDockSide}
+                      onSyncDkg={async () => {
+                        if (daemonOnline) {
+                          const res = await daemonApi.syncDkg();
+                          if (res.status) setDkgStatus(res.status);
+                        }
+                      }}
+                      onReconnectDaemon={() => setWsNonce((n) => n + 1)}
+                      onInstallPwa={async () => {
+                        if (!installPrompt) return;
+                        await installPrompt.prompt();
+                        setInstallPrompt(null);
+                      }}
+                    />
+                  )}
+                </AnimatePresence>
+              </motion.main>
+            )}
+          </AnimatePresence>
+        </div>
       </div>
+
+      {/* Right-Click Context Menu */}
+      <AnimatePresence>
+        {contextMenu.open && (
+          <ContextMenu
+            menu={contextMenu}
+            activeMode={activeMode}
+            pinned={pinned}
+            selfIdentity={selfIdentity}
+            customization={customization}
+            onClose={() => setContextMenu((m) => ({ ...m, open: false }))}
+            onTogglePin={handleTogglePin}
+            onMinimizeMicro={minimizeToMicro}
+            onHideToTray={handleHideToTray}
+            onStatusToast={showBanner}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

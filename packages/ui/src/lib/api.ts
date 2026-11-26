@@ -1,6 +1,7 @@
 import type {
   ActorIdentity,
   AddContactRequest,
+  ClipboardEntry,
   CreateItemRequest,
   DaemonWsEvent,
   DkgStatus,
@@ -9,6 +10,8 @@ import type {
   ParseIntentRequest,
   ParseIntentResult,
   RegisterAgentRequest,
+  SandboxPolicy,
+  StagedAttachment,
   UpdateItemRequest,
   WorkspaceItem,
   WorkspaceMode,
@@ -283,6 +286,58 @@ export const daemonApi = {
       method: 'PUT',
       body: JSON.stringify(settings),
     }).then((r) => r.settings ?? r),
+
+  // v0.2 Staging, Clipboard, History, Sandbox Policy & Captures
+  getStaging: (): Promise<StagedAttachment[]> =>
+    apiFetch<{ attachments: StagedAttachment[] } | StagedAttachment[]>('/api/staging').then((r) =>
+      Array.isArray(r) ? r : r.attachments ?? [],
+    ),
+
+  uploadStaging: (payload: {
+    name: string;
+    mimeType: string;
+    base64Data: string;
+    exifStripped?: boolean;
+  }): Promise<StagedAttachment> =>
+    apiFetch<{ attachment: StagedAttachment } | StagedAttachment>('/api/staging/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => ('attachment' in r ? r.attachment : r)),
+
+  deleteStaging: (id: string) =>
+    apiFetch<{ deleted?: boolean }>(`/api/staging/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getClipboardHistory: (): Promise<ClipboardEntry[]> =>
+    apiFetch<{ entries: ClipboardEntry[] } | ClipboardEntry[]>('/api/clipboard/history').then((r) =>
+      Array.isArray(r) ? r : r.entries ?? [],
+    ),
+
+  pushClipboardHistory: (payload: { text: string; source?: string }) =>
+    apiFetch<{ skipped?: boolean; entry?: ClipboardEntry }>('/api/clipboard/history', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearClipboardHistory: () =>
+    apiFetch<{ cleared?: boolean }>('/api/clipboard/history', {
+      method: 'DELETE',
+    }),
+
+  clearHistory: (target: string) =>
+    apiFetch<{ target?: string; deletedCount: number }>(
+      `/api/history/${encodeURIComponent(target)}`,
+      { method: 'DELETE' },
+    ),
+
+  getSandboxPolicy: () => apiFetch<SandboxPolicy>('/api/sandbox/policy'),
+
+  openCaptures: (open = true) =>
+    apiFetch<{ path: string; opened: boolean }>('/api/tools/open-captures', {
+      method: 'POST',
+      body: JSON.stringify({ open }),
+    }),
 };
 
 export function connectDaemonWs(

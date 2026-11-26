@@ -2,17 +2,33 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Check,
+  Copy,
   Download,
+  ExternalLink,
+  Heart,
+  Palette,
   PanelLeft,
   PanelRight,
   RefreshCw,
+  RotateCcw,
   Server,
   Shield,
+  ShieldAlert,
   Smartphone,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
-import { MODE_THEMES, type DkgStatus, type WorkspaceMode } from '@dkg-mini/shared';
+import {
+  ICON_SHAPES,
+  OPENDKG_LINKS,
+  type ActorIdentity,
+  type DkgStatus,
+  type IconShape,
+  type SandboxPolicy,
+  type UiCustomization,
+  type WorkspaceMode,
+} from '@dkg-mini/shared';
 import {
   daemonApi,
   getConfiguredBearerToken,
@@ -20,16 +36,26 @@ import {
   setConfiguredDaemonConfig,
 } from '../../lib/api';
 import type { DockSide } from '../../lib/tauri';
-import { SPRING_COZY, type ThemeVariant } from '../../lib/theme';
+import {
+  ACCENT_PRESETS,
+  DEFAULT_UI_CUSTOMIZATION,
+  getIconShapeStyle,
+  resolveModeTheme,
+  SPRING_COZY,
+} from '../../lib/theme';
 
 interface SettingsModalProps {
   open: boolean;
   activeMode: WorkspaceMode;
-  themeVariant: ThemeVariant;
   dockSide: DockSide;
   dkgStatus: DkgStatus | null;
   daemonOnline: boolean;
   canInstallPwa: boolean;
+  customization: UiCustomization;
+  localAgents: ActorIdentity[];
+  contacts: ActorIdentity[];
+  onUpdateCustomization: (next: UiCustomization) => void;
+  onClearHistory: (target: string) => Promise<number>;
   onClose: () => void;
   onChangeDockSide: (side: DockSide) => void;
   onSyncDkg: () => Promise<void>;
@@ -37,14 +63,25 @@ interface SettingsModalProps {
   onInstallPwa: () => Promise<void>;
 }
 
+const SHAPE_LABELS: Record<IconShape, string> = {
+  squircle: 'Squircle',
+  orb: 'Orb',
+  hex: 'Hex',
+  pebble: 'Pebble',
+};
+
 export function SettingsModal({
   open,
   activeMode,
-  themeVariant,
   dockSide,
   dkgStatus,
   daemonOnline,
   canInstallPwa,
+  customization,
+  localAgents,
+  contacts,
+  onUpdateCustomization,
+  onClearHistory,
   onClose,
   onChangeDockSide,
   onSyncDkg,
@@ -57,6 +94,13 @@ export function SettingsModal({
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
+  const [accentScope, setAccentScope] = useState<'mode' | 'global'>('mode');
+  const [clearTarget, setClearTarget] = useState<string>('all');
+  const [clearConfirming, setClearConfirming] = useState(false);
+  const [clearResultMsg, setClearResultMsg] = useState<string | null>(null);
+  const [sandboxPolicy, setSandboxPolicy] = useState<SandboxPolicy | null>(null);
+  const [copiedEth, setCopiedEth] = useState(false);
+
   useEffect(() => {
     if (!open || !daemonOnline) return;
     void daemonApi
@@ -65,11 +109,15 @@ export function SettingsModal({
         if (s.aiProvider) setAiProvider(s.aiProvider);
       })
       .catch(() => {});
+    void daemonApi
+      .getSandboxPolicy()
+      .then((p) => setSandboxPolicy(p))
+      .catch(() => {});
   }, [open, daemonOnline]);
 
   if (!open) return null;
 
-  const modeTheme = MODE_THEMES[activeMode];
+  const modeTheme = resolveModeTheme(activeMode, customization);
 
   const handleSave = () => {
     setConfiguredDaemonConfig(daemonUrl, bearerToken);
@@ -78,13 +126,64 @@ export function SettingsModal({
     setTimeout(() => setSaved(false), 1600);
   };
 
+  const currentAccent =
+    accentScope === 'global'
+      ? customization.globalAccentOverride ?? modeTheme.accentHex
+      : customization.customModeAccents?.[activeMode] ?? modeTheme.accentHex;
+
+  const applyAccentHex = (hex: string) => {
+    if (accentScope === 'global') {
+      onUpdateCustomization({
+        ...customization,
+        globalAccentOverride: hex,
+      });
+    } else {
+      onUpdateCustomization({
+        ...customization,
+        globalAccentOverride: undefined,
+        customModeAccents: {
+          ...(customization.customModeAccents ?? {}),
+          [activeMode]: hex,
+        },
+      });
+    }
+  };
+
+  const resetAccents = () => {
+    onUpdateCustomization({
+      ...customization,
+      globalAccentOverride: undefined,
+      customModeAccents: {},
+      iconShape: DEFAULT_UI_CUSTOMIZATION.iconShape,
+    });
+  };
+
+  const handleConfirmClear = async () => {
+    const count = await onClearHistory(clearTarget);
+    setClearConfirming(false);
+    setClearResultMsg(`Cleared ${count} item(s) for ${clearTarget === 'all' ? 'All Chats' : clearTarget}.`);
+    setTimeout(() => setClearResultMsg(null), 3000);
+  };
+
+  const handleCopyEth = async () => {
+    await navigator.clipboard?.writeText(OPENDKG_LINKS.ethAddress).catch(() => {});
+    setCopiedEth(true);
+    setTimeout(() => setCopiedEth(false), 1800);
+  };
+
+  const historyTargets: Array<{ value: string; label: string }> = [
+    { value: 'all', label: 'All Chats & Handoffs' },
+    ...localAgents.map((a) => ({ value: a.handle, label: `${a.displayName} (${a.handle})` })),
+    ...contacts.map((c) => ({ value: c.handle, label: `${c.displayName} (${c.handle})` })),
+  ];
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       onClick={onClose}
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-md"
+      className="absolute inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-md"
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 8 }}
@@ -92,11 +191,11 @@ export function SettingsModal({
         exit={{ opacity: 0, scale: 0.94, y: 8 }}
         transition={SPRING_COZY}
         onClick={(e) => e.stopPropagation()}
-        className="cozy-scroll max-h-[88%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl backdrop-blur-2xl"
+        className="cozy-scroll max-h-[90%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl backdrop-blur-2xl"
         style={{
-          background:
-            themeVariant === 'dark' ? 'rgba(13, 16, 29, 0.97)' : 'rgba(255, 255, 255, 0.98)',
-          border: `1px solid ${modeTheme.accentHex}55`,
+          background: 'rgba(10, 12, 22, 0.98)',
+          border: `1px solid ${modeTheme.accentHex}60`,
+          boxShadow: `0 22px 54px -14px rgba(0,0,0,0.85), 0 0 28px -8px ${modeTheme.glowRgba}`,
         }}
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
@@ -105,10 +204,10 @@ export function SettingsModal({
               className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.18em]"
               style={{ color: modeTheme.accentHex }}
             >
-              SIDECAR & PWA CONFIG
+              GLASS DARK 2027 · V0.2.0
             </p>
             <h3 className="text-sm font-bold text-[var(--text-primary)]">
-              Daemon, DKG V10 & Dock Settings
+              Appearance, Daemon, Sandbox & OpenDKG
             </h3>
           </div>
           <button
@@ -121,6 +220,243 @@ export function SettingsModal({
         </div>
 
         <div className="mt-3 space-y-3">
+          {/* Appearance & Ergonomics */}
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <Palette size={13} style={{ color: modeTheme.accentHex }} />
+                <span>Frame-Reactive Appearance</span>
+              </span>
+              <button
+                type="button"
+                onClick={resetAccents}
+                title="Reset shape & custom colors"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-chip)] px-2 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw size={10} />
+                <span>Reset</span>
+              </button>
+            </div>
+
+            {/* 4 Icon Shapes */}
+            <div className="mt-2.5">
+              <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                Mode Icon Shape
+              </span>
+              <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                {ICON_SHAPES.map((shape) => {
+                  const active = customization.iconShape === shape;
+                  return (
+                    <button
+                      key={shape}
+                      type="button"
+                      onClick={() =>
+                        onUpdateCustomization({ ...customization, iconShape: shape })
+                      }
+                      className="flex cursor-pointer flex-col items-center gap-1 rounded-xl px-2 py-1.5 text-[10px] font-semibold transition"
+                      style={{
+                        background: active ? modeTheme.softTintRgba : 'var(--surface-input)',
+                        border: `1px solid ${active ? modeTheme.accentHex : 'var(--border-subtle)'}`,
+                        color: active ? modeTheme.accentHex : 'var(--text-secondary)',
+                      }}
+                    >
+                      <span
+                        className="h-4 w-4"
+                        style={{
+                          ...getIconShapeStyle(shape),
+                          background: active
+                            ? `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`
+                            : 'rgba(148,163,184,0.35)',
+                        }}
+                      />
+                      <span>{SHAPE_LABELS[shape]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Custom Accent Presets + Color Picker */}
+            <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                  Accent Override ({accentScope === 'global' ? 'All Modes' : `${modeTheme.shortLabel} Mode`})
+                </span>
+                <div className="inline-flex rounded-lg bg-[var(--surface-input)] p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setAccentScope('mode')}
+                    className="cursor-pointer rounded-md px-2 py-0.5 font-semibold"
+                    style={
+                      accentScope === 'mode'
+                        ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
+                        : { color: 'var(--text-muted)' }
+                    }
+                  >
+                    This Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAccentScope('global')}
+                    className="cursor-pointer rounded-md px-2 py-0.5 font-semibold"
+                    style={
+                      accentScope === 'global'
+                        ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
+                        : { color: 'var(--text-muted)' }
+                    }
+                  >
+                    Global
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {ACCENT_PRESETS.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    onClick={() => applyAccentHex(hex)}
+                    title={hex}
+                    className="h-5 w-5 cursor-pointer rounded-full border border-white/25 transition hover:scale-110"
+                    style={{
+                      backgroundColor: hex,
+                      boxShadow:
+                        currentAccent.toLowerCase() === hex.toLowerCase()
+                          ? `0 0 0 2px #0a0c16, 0 0 0 3.5px ${hex}`
+                          : 'none',
+                    }}
+                  />
+                ))}
+                <label
+                  title="Pick custom hex accent"
+                  className="ml-1 inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-input)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                  style={{ border: '1px solid var(--border-subtle)' }}
+                >
+                  <input
+                    type="color"
+                    value={currentAccent}
+                    onChange={(e) => applyAccentHex(e.target.value)}
+                    className="h-4 w-4 cursor-pointer border-0 bg-transparent p-0"
+                  />
+                  <span className="font-mono-axiom">{currentAccent}</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Hover-to-Expand toggle */}
+            <label className="mt-2.5 flex cursor-pointer items-center justify-between border-t border-[var(--border-subtle)] pt-2.5 text-xs">
+              <div>
+                <p className="font-semibold text-[var(--text-primary)]">Hover-to-Expand</p>
+                <p className="text-[10px] text-[var(--text-muted)]">
+                  150ms hover opens panel · 420ms leave collapses (unless pinned/typing)
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={customization.hoverExpandEnabled}
+                onChange={(e) =>
+                  onUpdateCustomization({
+                    ...customization,
+                    hoverExpandEnabled: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 cursor-pointer accent-emerald-400"
+              />
+            </label>
+          </div>
+
+          {/* Clear Chat History */}
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <Trash2 size={13} className="text-rose-400" />
+                <span>Clear Chat & Handoff History</span>
+              </span>
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <select
+                value={clearTarget}
+                onChange={(e) => {
+                  setClearTarget(e.target.value);
+                  setClearConfirming(false);
+                }}
+                className="font-mono-axiom flex-1 cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                style={{ border: '1px solid var(--border-subtle)' }}
+              >
+                {historyTargets.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              {!clearConfirming ? (
+                <button
+                  type="button"
+                  onClick={() => setClearConfirming(true)}
+                  className="cursor-pointer rounded-xl bg-rose-500/15 px-3 py-1.5 text-[11px] font-bold text-rose-300 transition hover:bg-rose-500/25"
+                >
+                  Clear…
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmClear()}
+                  className="cursor-pointer rounded-xl bg-rose-500 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-rose-400"
+                >
+                  Confirm Delete
+                </button>
+              )}
+            </div>
+            {clearResultMsg && (
+              <p className="font-mono-axiom mt-1.5 text-[10px] text-emerald-400">
+                {clearResultMsg}
+              </p>
+            )}
+          </div>
+
+          {/* Sandbox Policy Summary */}
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+              <ShieldAlert size={13} style={{ color: modeTheme.accentHex }} />
+              <span>Hard Non-Overridable Sandbox Policy</span>
+            </div>
+            <div className="font-mono-axiom mt-1.5 space-y-1 text-[10px] text-[var(--text-muted)]">
+              <p>
+                Allowed:{' '}
+                <span className="text-emerald-400">
+                  {(sandboxPolicy?.allowedCapabilities ?? ['read_only', 'staging_write', 'captures_open']).join(', ')}
+                </span>
+              </p>
+              <p>
+                Hard-Blocked:{' '}
+                <span className="text-rose-300">
+                  {(sandboxPolicy?.forbiddenOperations ?? ['rm', 'del', 'rmdir', 'mv', 'move', 'Remove-Item', 'git push --force', 'git reset --hard']).join(', ')}
+                </span>
+              </p>
+              {sandboxPolicy?.stagingDir && (
+                <p className="truncate">Staging Dir: {sandboxPolicy.stagingDir}</p>
+              )}
+            </div>
+          </div>
+
           {/* Remote / Local Daemon Connection */}
           <div
             className="rounded-2xl p-3"
@@ -319,6 +655,72 @@ export function SettingsModal({
                   <span>Install</span>
                 </button>
               )}
+            </div>
+          </div>
+
+          {/* Discreet OpenDKG / Donate / GPL-3.0 Footer */}
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: 'rgba(13, 16, 28, 0.88)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Heart size={12} className="text-rose-400" />
+                <span className="text-xs font-bold text-[var(--text-primary)]">
+                  OpenDKG · Free & Open Source
+                </span>
+              </div>
+              <span className="font-mono-axiom rounded-md bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] font-semibold text-emerald-400">
+                {OPENDKG_LINKS.license}
+              </span>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+              <a
+                href={OPENDKG_LINKS.website}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink size={10} />
+                <span>Website</span>
+              </a>
+              <a
+                href={OPENDKG_LINKS.githubRepo}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink size={10} />
+                <span>GitHub</span>
+              </a>
+              <a
+                href={OPENDKG_LINKS.donateUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-semibold"
+                style={{ color: modeTheme.accentHex }}
+              >
+                <Heart size={10} />
+                <span>Donate</span>
+              </a>
+            </div>
+
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5">
+              <span className="font-mono-axiom truncate text-[10px] text-[var(--text-muted)]">
+                ETH: {OPENDKG_LINKS.ethAddress}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyEth()}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-chip)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                {copiedEth ? <Check size={10} className="text-emerald-400" /> : <Copy size={10} />}
+                <span>{copiedEth ? 'Copied' : 'Copy ETH'}</span>
+              </button>
             </div>
           </div>
         </div>
