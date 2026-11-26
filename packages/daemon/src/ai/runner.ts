@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   AgentHandoffPayload,
   DaemonWsEvent,
@@ -6,6 +7,7 @@ import type {
 } from '@dkg-mini/shared';
 import type { DaemonConfig } from '../config.js';
 import type { DaemonStore } from '../db.js';
+import { checkHardSandboxViolation } from '../sandbox.js';
 import type { FetchLike } from './parser.js';
 
 export interface AgentStepInput {
@@ -114,6 +116,36 @@ export class AgentRunner {
   public startRun(item: WorkspaceItem, options?: { bypassApproval?: boolean }): HandoffRun {
     const handoff = buildHandoffFromItem(item, this.store);
     const combinedText = [handoff.instructions, ...handoff.contextNotes].join('\n');
+    const sandboxViolation = checkHardSandboxViolation(combinedText);
+
+    if (sandboxViolation) {
+      const errorMsg = `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`;
+      const run = this.store.createHandoffRun({
+        itemId: item.id,
+        taskId: handoff.taskId,
+        targetActorId: handoff.targetActorId,
+        targetHandle: handoff.targetHandle,
+        status: 'failed',
+        maxSteps: handoff.maxSteps,
+        lastError: errorMsg,
+        finishedAt: new Date().toISOString(),
+      });
+      const failedItem = this.store.updateItem(item.id, { status: 'failed' }) ?? item;
+      this.log(run.runId, item.id, 'error', errorMsg);
+      this.broadcast({ type: 'item_updated', item: failedItem });
+      this.broadcast({ type: 'handoff_status', run });
+      this.broadcast({ type: 'bot_mood', mood: 'error', reason: errorMsg });
+      this.emitPeekNotification({
+        mode: 'handoff',
+        title: `Sandbox blocked: ${item.title}`,
+        body: errorMsg,
+        itemId: item.id,
+        actionLabel: 'Inspect',
+      });
+      void this.notifyStatusChange(run, failedItem);
+      return run;
+    }
+
     const destructive = detectDestructiveCommand(combinedText);
 
     const needsApproval =
@@ -137,6 +169,13 @@ export class AgentRunner {
       this.log(run.runId, item.id, 'warn', reason);
       this.broadcast({ type: 'handoff_status', run });
       this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+      this.emitPeekNotification({
+        mode: 'handoff',
+        title: `Approval needed: ${item.title}`,
+        body: reason,
+        itemId: item.id,
+        actionLabel: 'Approve',
+      });
       void this.notifyStatusChange(run, item);
       return run;
     }
@@ -179,6 +218,12 @@ export class AgentRunner {
     }
 
     const handoff = buildHandoffFromItem(item, this.store);
+    const combinedText = [handoff.instructions, ...handoff.contextNotes].join('\n');
+    const sandboxViolation = checkHardSandboxViolation(combinedText);
+    if (sandboxViolation) {
+      throw new Error(`SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`);
+    }
+
     const pausedStep = this.pausedStepByRun.get(runId);
     this.pausedStepByRun.delete(runId);
 
@@ -272,6 +317,34 @@ export class AgentRunner {
         };
       }
 
+      if (stepResult.proposedCommand) {
+        const sandboxViolation = checkHardSandboxViolation(stepResult.proposedCommand);
+        if (sandboxViolation) {
+          const errorMsg = `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`;
+          this.pausedStepByRun.delete(run.runId);
+          run = this.store.updateHandoffRun(run.runId, {
+            status: 'failed',
+            stepsUsed: step,
+            lastError: errorMsg,
+            finishedAt: new Date().toISOString(),
+          })!;
+          const failedItem = this.store.updateItem(item.id, { status: 'failed' }) ?? item;
+          this.log(run.runId, item.id, 'error', errorMsg);
+          this.broadcast({ type: 'item_updated', item: failedItem });
+          this.broadcast({ type: 'handoff_status', run });
+          this.broadcast({ type: 'bot_mood', mood: 'error', reason: errorMsg });
+          this.emitPeekNotification({
+            mode: 'handoff',
+            title: `Sandbox blocked: ${item.title}`,
+            body: errorMsg,
+            itemId: item.id,
+            actionLabel: 'Inspect',
+          });
+          await this.notifyStatusChange(run, failedItem);
+          return run;
+        }
+      }
+
       if (stepResult.proposedCommand && step !== loopOptions.approvedStep) {
         const hit = detectDestructiveCommand(stepResult.proposedCommand);
         if (hit) {
@@ -285,6 +358,13 @@ export class AgentRunner {
           this.log(run.runId, item.id, 'warn', reason);
           this.broadcast({ type: 'handoff_status', run });
           this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+          this.emitPeekNotification({
+            mode: 'handoff',
+            title: `Approval needed: ${item.title}`,
+            body: reason,
+            itemId: item.id,
+            actionLabel: 'Approve',
+          });
           await this.notifyStatusChange(run, item);
           return run;
         }
@@ -326,6 +406,13 @@ export class AgentRunner {
           this.broadcast({ type: 'item_updated', item: failedItem });
           this.broadcast({ type: 'handoff_status', run });
           this.broadcast({ type: 'bot_mood', mood: 'error', reason: cbReason });
+          this.emitPeekNotification({
+            mode: 'handoff',
+            title: `Handoff failed: ${item.title}`,
+            body: cbReason,
+            itemId: item.id,
+            actionLabel: 'Inspect',
+          });
           await this.notifyStatusChange(run, failedItem);
           return run;
         }
@@ -357,6 +444,13 @@ export class AgentRunner {
         this.broadcast({ type: 'item_updated', item: doneItem });
         this.broadcast({ type: 'handoff_status', run });
         this.broadcast({ type: 'bot_mood', mood: 'happy', reason: `Handoff ${handoff.targetHandle} completed` });
+        this.emitPeekNotification({
+          mode: 'handoff',
+          title: `Handoff done: ${item.title}`,
+          body: stepResult.output ?? `Completed by ${handoff.targetHandle}`,
+          itemId: item.id,
+          actionLabel: 'View',
+        });
         await this.notifyStatusChange(run, doneItem);
         return run;
       }
@@ -374,6 +468,13 @@ export class AgentRunner {
     this.broadcast({ type: 'item_updated', item: failedItem });
     this.broadcast({ type: 'handoff_status', run });
     this.broadcast({ type: 'bot_mood', mood: 'error', reason: maxErr });
+    this.emitPeekNotification({
+      mode: 'handoff',
+      title: `Handoff failed: ${item.title}`,
+      body: maxErr,
+      itemId: item.id,
+      actionLabel: 'Inspect',
+    });
     await this.notifyStatusChange(run, failedItem);
     return run;
   }
@@ -476,6 +577,25 @@ export class AgentRunner {
       level,
       line,
       timestamp: entry.timestamp,
+    });
+  }
+
+  private emitPeekNotification(input: {
+    mode: 'note' | 'sticky' | 'reminder' | 'plan' | 'message' | 'handoff';
+    title: string;
+    body: string;
+    itemId?: string;
+    actionLabel?: string;
+  }): void {
+    this.broadcast({
+      type: 'peek_notification',
+      id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      mode: input.mode,
+      title: input.title,
+      body: input.body,
+      itemId: input.itemId,
+      actionLabel: input.actionLabel,
+      timestamp: new Date().toISOString(),
     });
   }
 

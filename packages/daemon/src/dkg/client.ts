@@ -374,6 +374,24 @@ export class DkgBridge {
         item: persisted.item,
       });
 
+      if (
+        persisted.created &&
+        (persisted.item.mode === 'message' || persisted.item.mode === 'handoff')
+      ) {
+        this.broadcast({
+          type: 'peek_notification',
+          id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          mode: persisted.item.mode,
+          title: persisted.item.title,
+          body:
+            persisted.item.body ||
+            `Incoming ${persisted.item.mode} from ${persisted.item.senderHandle}`,
+          itemId: persisted.item.id,
+          actionLabel: persisted.item.mode === 'handoff' ? 'Inspect' : 'Open',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
       if (persisted.created && persisted.item.mode === 'handoff') {
         this.maybeAutoAcceptHandoff(persisted.item);
       }
