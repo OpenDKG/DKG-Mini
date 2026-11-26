@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171b30" />
+      <stop offset="100%" stop-color="#0b0d18" />
+    </linearGradient>
+    <radialGradient id="aura" cx="0.5" cy="0.35" r="0.6">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.45" />
+      <stop offset="60%" stop-color="#38bdf8" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#0b0d18" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="shell" x1="34" y1="40" x2="94" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2c3358" />
+      <stop offset="100%" stop-color="#191d36" />
+    </linearGradient>
+    <linearGradient id="visor" x1="38" y1="54" x2="90" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0c1020" />
+      <stop offset="100%" stop-color="#141a33" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#a78bfa" stroke-opacity="0.42" stroke-width="2" />
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#aura)" />
+  <path d="M20 26V18H28M108 26V18H100M20 102V110H28M108 102V110H100" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round" />
+  <line x1="64" y1="42" x2="64" y2="27" stroke="#c4b5fd" stroke-width="4" stroke-linecap="round" />
+  <circle cx="64" cy="23" r="6" fill="#34d399" />
+  <circle cx="64" cy="23" r="10" fill="#34d399" fill-opacity="0.25" />
+  <rect x="26" y="60" width="8" height="20" rx="4" fill="#a78bfa" fill-opacity="0.85" />
+  <rect x="94" y="60" width="8" height="20" rx="4" fill="#a78bfa" fill-opacity="0.85" />
+  <rect x="32" y="42" width="64" height="56" rx="22" fill="url(#shell)" stroke="#e2e8f0" stroke-opacity="0.28" stroke-width="2" />
+  <rect x="40" y="52" width="48" height="32" rx="13" fill="url(#visor)" stroke="#a78bfa" stroke-opacity="0.6" stroke-width="1.5" />
+  <ellipse cx="53" cy="67" rx="4.5" ry="5.5" fill="#38bdf8" />
+  <ellipse cx="75" cy="67" rx="4.5" ry="5.5" fill="#38bdf8" />
+  <circle cx="54.5" cy="65" r="1.5" fill="#ffffff" />
+  <circle cx="76.5" cy="65" r="1.5" fill="#ffffff" />
+  <path d="M58 75C60.5 78 67.5 78 70 75" stroke="#34d399" stroke-width="2.5" stroke-linecap="round" />
+  <circle cx="46" cy="73" r="3" fill="#f472b6" fill-opacity="0.45" />
+  <circle cx="82" cy="73" r="3" fill="#f472b6" fill-opacity="0.45" />
+</svg>

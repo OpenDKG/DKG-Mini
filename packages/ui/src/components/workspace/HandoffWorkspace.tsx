@@ -1,0 +1,389 @@
+import { useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Play,
+  ShieldAlert,
+  Terminal,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import {
+  MODE_THEMES,
+  type ActorIdentity,
+  type AgentRuntime,
+  type HandoffRun,
+  type WorkspaceItem,
+} from '@dkg-mini/shared';
+import { SPRING_COZY } from '../../lib/theme';
+
+export interface HandoffLogLine {
+  runId: string;
+  itemId: string;
+  level: 'info' | 'warn' | 'error';
+  line: string;
+  timestamp: string;
+}
+
+interface HandoffWorkspaceProps {
+  items: WorkspaceItem[];
+  runs: HandoffRun[];
+  logsByRun: Record<string, HandoffLogLine[]>;
+  agents: ActorIdentity[];
+  onCreateHandoff: (input: {
+    targetHandle: string;
+    targetActorId?: string;
+    targetRuntime: AgentRuntime;
+    instructions: string;
+    maxSteps: number;
+    requireApproval: boolean;
+  }) => Promise<void>;
+  onRunHandoff: (itemId: string) => Promise<void>;
+  onApproveRun: (runId: string) => Promise<void>;
+  onRejectRun: (runId: string) => Promise<void>;
+  onDeleteItem: (itemId: string) => Promise<void>;
+}
+
+const STATUS_BADGES: Record<
+  HandoffRun['status'],
+  { label: string; bg: string; fg: string }
+> = {
+  queued: { label: 'Queued', bg: 'rgba(148,163,184,0.18)', fg: '#cbd5e1' },
+  awaiting_approval: { label: 'HITL Approval', bg: 'rgba(251,191,36,0.22)', fg: '#fbbf24' },
+  accepted: { label: 'Accepted', bg: 'rgba(56,189,248,0.20)', fg: '#38bdf8' },
+  running: { label: 'Running', bg: 'rgba(167,139,250,0.24)', fg: '#a78bfa' },
+  completed: { label: 'Completed', bg: 'rgba(52,211,153,0.22)', fg: '#34d399' },
+  failed: { label: 'Failed', bg: 'rgba(251,113,133,0.22)', fg: '#fb7185' },
+  circuit_broken: { label: 'Circuit Broken', bg: 'rgba(251,113,133,0.26)', fg: '#fb7185' },
+  rejected: { label: 'Rejected', bg: 'rgba(148,163,184,0.16)', fg: '#94a3b8' },
+};
+
+export function HandoffWorkspace({
+  items,
+  runs,
+  logsByRun,
+  agents,
+  onCreateHandoff,
+  onRunHandoff,
+  onApproveRun,
+  onRejectRun,
+  onDeleteItem,
+}: HandoffWorkspaceProps) {
+  const [targetHandle, setTargetHandle] = useState(
+    agents[0]?.handle ?? '@owner/opencode',
+  );
+  const [instructions, setInstructions] = useState('');
+  const [maxSteps, setMaxSteps] = useState(15);
+  const [requireApproval, setRequireApproval] = useState(true);
+  const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  const theme = MODE_THEMES.handoff;
+
+  const selectedAgent = agents.find((a) => a.handle === targetHandle);
+
+  const handleDispatch = async () => {
+    if (!instructions.trim()) return;
+    setSubmitting(true);
+    try {
+      await onCreateHandoff({
+        targetHandle,
+        targetActorId: selectedAgent?.actorId,
+        targetRuntime: selectedAgent?.agentRuntime ?? 'opencode',
+        instructions: instructions.trim(),
+        maxSteps,
+        requireApproval,
+      });
+      setInstructions('');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      {/* Quick Delegation Composer */}
+      <div
+        className="rounded-2xl p-3"
+        style={{
+          background: 'var(--surface-card)',
+          border: '1px solid var(--border-subtle)',
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Bot size={14} style={{ color: theme.accentHex }} />
+            <select
+              value={targetHandle}
+              onChange={(e) => setTargetHandle(e.target.value)}
+              className="font-mono-axiom cursor-pointer rounded-lg bg-[var(--surface-input)] px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] focus:outline-none"
+              style={{ border: '1px solid var(--border-subtle)' }}
+            >
+              {agents.length > 0 ? (
+                agents.map((a) => (
+                  <option key={a.actorId} value={a.handle}>
+                    {a.handle} ({a.agentRuntime ?? 'agent'})
+                  </option>
+                ))
+              ) : (
+                <>
+                  <option value="@owner/opencode">@owner/opencode</option>
+                  <option value="@owner/antigravity">@owner/antigravity</option>
+                  <option value="@owner/claude-code">@owner/claude-code</option>
+                </>
+              )}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label className="font-mono-axiom flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+              <span>maxSteps:</span>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={maxSteps}
+                onChange={(e) => setMaxSteps(Math.max(1, Math.min(50, Number(e.target.value) || 15)))}
+                className="w-11 rounded-md bg-[var(--surface-input)] px-1.5 py-0.5 text-center text-[var(--text-primary)] focus:outline-none"
+                style={{ border: '1px solid var(--border-subtle)' }}
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setRequireApproval((v) => !v)}
+              className="font-mono-axiom cursor-pointer rounded-full px-2 py-0.5 text-[10px] font-semibold"
+              style={{
+                background: requireApproval ? theme.softTintRgba : 'var(--surface-chip)',
+                color: requireApproval ? theme.accentHex : 'var(--text-muted)',
+                border: `1px solid ${requireApproval ? `${theme.accentHex}55` : 'var(--border-subtle)'}`,
+              }}
+            >
+              {requireApproval ? 'HITL Guard' : 'Auto Run'}
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          rows={2}
+          value={instructions}
+          onChange={(e) => setInstructions(e.target.value)}
+          placeholder="Delegate instructions (e.g. Run unit tests & summarize failures)…"
+          className="mt-2 w-full resize-none rounded-xl bg-[var(--surface-input)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          style={{ border: '1px solid var(--border-subtle)' }}
+        />
+
+        <div className="mt-2 flex items-center justify-between">
+          <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+            Circuit-breaker: 3 identical errors
+          </span>
+          <button
+            type="button"
+            disabled={!instructions.trim() || submitting}
+            onClick={() => void handleDispatch()}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-3 py-1 text-[11px] font-bold text-slate-950 transition disabled:opacity-45"
+            style={{
+              background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
+            }}
+          >
+            <Play size={11} />
+            <span>{submitting ? 'Dispatching…' : 'Dispatch'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Handoff Feed */}
+      {items.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-7 text-center">
+          <p className="text-xs font-semibold text-[var(--text-primary)]">
+            No agent handoffs yet
+          </p>
+          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+            Dispatch a guarded task above to stream live agent execution logs & HITL approvals.
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {items.map((item) => {
+            const run = runs.find((r) => r.itemId === item.id);
+            const logs = run ? (logsByRun[run.runId] ?? []) : [];
+            const isExpanded = run ? Boolean(expandedLogs[run.runId]) : false;
+            const badge = run ? STATUS_BADGES[run.status] : null;
+            const target = item.handoff?.targetHandle ?? item.recipient?.handle ?? '@agent';
+            const stepCap = run?.maxSteps ?? item.handoff?.maxSteps ?? 15;
+
+            return (
+              <motion.div
+                key={item.id}
+                layout
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={SPRING_COZY}
+                className="group rounded-2xl p-3"
+                style={{
+                  background: 'var(--surface-card)',
+                  border: `1px solid ${run?.status === 'awaiting_approval' ? 'rgba(251,191,36,0.55)' : 'var(--border-subtle)'}`,
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="font-mono-axiom inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                        style={{ background: theme.softTintRgba, color: theme.accentHex }}
+                      >
+                        <Bot size={10} />
+                        <span>{target}</span>
+                      </span>
+                      {badge && (
+                        <span
+                          className="font-mono-axiom rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider"
+                          style={{ background: badge.bg, color: badge.fg }}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                      <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                        {run?.stepsUsed ?? 0}/{stepCap} steps
+                      </span>
+                    </div>
+
+                    <h4 className="mt-1.5 text-xs font-bold text-[var(--text-primary)]">
+                      {item.title}
+                    </h4>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {item.handoff?.instructions ?? item.body}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteItem(item.id)}
+                    className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+
+                {/* HITL Approval Prompt */}
+                {run?.status === 'awaiting_approval' && (
+                  <div className="mt-2.5 rounded-xl border border-amber-400/40 bg-amber-400/10 p-2.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
+                      <ShieldAlert size={13} />
+                      <span>Human Approval Required</span>
+                    </div>
+                    {run.requiresApprovalReason && (
+                      <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                        {run.requiresApprovalReason}
+                      </p>
+                    )}
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void onApproveRun(run.runId)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300"
+                      >
+                        <CheckCircle2 size={12} />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onRejectRun(run.runId)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-300 transition hover:bg-rose-500/30"
+                      >
+                        <XCircle size={12} />
+                        <span>Reject</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {run?.lastError && (
+                  <div className="mt-2 flex items-start gap-1.5 rounded-xl bg-rose-500/15 p-2 text-[11px] text-rose-300">
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                    <span>{run.lastError}</span>
+                  </div>
+                )}
+
+                {/* Run / Logs footer */}
+                <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+                  {(!run || run.status === 'queued') ? (
+                    <button
+                      type="button"
+                      onClick={() => void onRunHandoff(item.id)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950"
+                      style={{
+                        background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
+                      }}
+                    >
+                      <Play size={10} />
+                      <span>Run Agent</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedLogs((prev) => ({
+                          ...prev,
+                          [run.runId]: !prev[run.runId],
+                        }))
+                      }
+                      className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <Terminal size={11} style={{ color: theme.accentHex }} />
+                      <span>Logs ({logs.length})</span>
+                      {isExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                    </button>
+                  )}
+
+                  {run?.output && (
+                    <span className="font-mono-axiom max-w-[170px] truncate text-[10px] text-emerald-400">
+                      {run.output}
+                    </span>
+                  )}
+                </div>
+
+                {/* Live streamed logs */}
+                {run && isExpanded && (
+                  <div
+                    className="cozy-scroll mt-2 max-h-32 overflow-y-auto rounded-xl p-2 font-mono-axiom text-[10px] leading-relaxed"
+                    style={{
+                      background: 'rgba(8, 10, 18, 0.85)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    {logs.length === 0 ? (
+                      <span className="text-slate-400">Waiting for agent log stream…</span>
+                    ) : (
+                      logs.map((entry, i) => (
+                        <div
+                          key={`${entry.timestamp}-${i}`}
+                          className={
+                            entry.level === 'error'
+                              ? 'text-rose-400'
+                              : entry.level === 'warn'
+                                ? 'text-amber-300'
+                                : 'text-slate-300'
+                          }
+                        >
+                          <span className="opacity-50">
+                            [{new Date(entry.timestamp).toLocaleTimeString([], { hour12: false })}]
+                          </span>{' '}
+                          {entry.line}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </motion.div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

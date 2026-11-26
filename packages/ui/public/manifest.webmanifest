@@ -1,0 +1,19 @@
+{
+  "name": "DKG Mini — Pocket Bot",
+  "short_name": "Pocket Bot",
+  "description": "Cozy AI Sidecar & OriginTrail DKG V10 SWM Companion",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0d18",
+  "theme_color": "#a78bfa",
+  "icons": [
+    {
+      "src": "/pocketbot-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
