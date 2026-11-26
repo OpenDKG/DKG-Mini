@@ -1,0 +1,633 @@
+import crypto from 'node:crypto';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { URL } from 'node:url';
+import {
+  AddContactRequestSchema,
+  AgentHandoffPayloadSchema,
+  CreateItemRequestSchema,
+  InboxAckRequestSchema,
+  ItemStatusSchema,
+  ParseIntentRequestSchema,
+  RegisterAgentRequestSchema,
+  TrustLevelSchema,
+  UpdateItemRequestSchema,
+  WorkspaceModeSchema,
+  encodeInviteCard,
+  type CreateItemRequest,
+  type DaemonWsEvent,
+  type RecipientRef,
+} from '@dkg-mini/shared';
+import { z } from 'zod';
+import { parseIntent, type FetchLike } from './ai/parser.js';
+import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
+import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
+import { DaemonStore } from './db.js';
+import { DkgBridge } from './dkg/client.js';
+import { ReminderScheduler } from './scheduler.js';
+import { WsHub } from './ws.js';
+
+const UpdateSelfSchema = z.object({
+  handle: z.string().min(2).optional(),
+  displayName: z.string().min(1).max(64).optional(),
+  dkgPeerId: z.string().optional(),
+  capabilities: z.array(z.string()).optional(),
+});
+
+const ImportCardSchema = z.object({
+  uri: z.string().min(1),
+  trustLevel: TrustLevelSchema.exclude(['self']).optional(),
+  autoAcceptHandoffs: z.boolean().optional(),
+});
+
+const UpdateSettingsSchema = z.object({
+  aiProvider: z
+    .enum(['auto', 'opencode', 'openrouter', 'anthropic', 'gemini', 'ollama', 'heuristic'])
+    .optional(),
+  opencodeUrl: z.string().url().optional(),
+  ollamaHost: z.string().url().optional(),
+  ollamaModel: z.string().min(1).optional(),
+  dkgApiUrl: z.string().url().optional(),
+  dkgContextGraphId: z.string().min(1).optional(),
+  autoSyncDkg: z.boolean().optional(),
+});
+
+const RejectRunSchema = z.object({
+  reason: z.string().optional(),
+});
+
+export interface CreateDaemonAppOptions {
+  config?: DaemonConfig;
+  dataDir?: string;
+  fetchFn?: FetchLike;
+  agentExecutor?: AgentStepExecutor;
+  startSchedulers?: boolean;
+}
+
+export interface DaemonApp {
+  config: DaemonConfig;
+  store: DaemonStore;
+  wsHub: WsHub;
+  dkg: DkgBridge;
+  runner: AgentRunner;
+  scheduler: ReminderScheduler;
+  server: http.Server;
+  listen: () => Promise<{ host: string; port: number }>;
+  close: () => Promise<void>;
+}
+
+class HttpError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function constantTimeTokenMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const json = JSON.stringify(body);
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(json);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let totalSize = 0;
+  const maxBytes = 2 * 1024 * 1024;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalSize += buf.length;
+    if (totalSize > maxBytes) {
+      throw new HttpError(413, 'Request payload too large');
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'Invalid JSON request body');
+  }
+}
+
+export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp {
+  const config = options.config ?? loadConfig();
+  const store = new DaemonStore(options.dataDir ?? config.dataDir);
+  const wsHub = new WsHub();
+  const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
+  const startedAtMs = Date.now();
+
+  let runnerRef: AgentRunner;
+
+  const dkg = new DkgBridge({
+    store,
+    config,
+    broadcast,
+    fetchFn: options.fetchFn,
+    onAutoAcceptHandoff: (item) => {
+      runnerRef.startRun(item, { bypassApproval: false });
+    },
+  });
+
+  runnerRef = new AgentRunner({
+    store,
+    config,
+    broadcast,
+    executor: options.agentExecutor,
+    fetchFn: options.fetchFn,
+    onRunStatusChange: async (run, item) => {
+      await dkg.publishHandoffStatusToSwm(run, item);
+    },
+  });
+
+  const scheduler = new ReminderScheduler({
+    store,
+    broadcast,
+    intervalMs: config.reminderPollMs,
+  });
+
+  const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
+    const expected = config.deviceBearerToken;
+    if (!expected) return true;
+
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      if (constantTimeTokenMatch(token, expected)) return true;
+    }
+
+    if (allowQueryToken) {
+      const queryToken = url.searchParams.get('token')?.trim();
+      if (queryToken && constantTimeTokenMatch(queryToken, expected)) return true;
+    }
+
+    return false;
+  };
+
+  const server = http.createServer(async (req, res) => {
+    setCorsHeaders(req, res);
+
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    const pathname = url.pathname;
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    try {
+      if (method === 'GET' && pathname === '/api/health') {
+        const dkgStatus = dkg.getCachedStatus();
+        sendJson(res, 200, {
+          ok: true,
+          service: '@dkg-mini/daemon',
+          version: '0.1.0',
+          uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+          dkgConnected: dkgStatus.connected,
+          authRequired: Boolean(config.deviceBearerToken),
+          host: config.host,
+          port: config.port,
+        });
+        return;
+      }
+
+      if (pathname.startsWith('/api/') && !isAuthorized(req, url, false)) {
+        sendJson(res, 401, { error: 'Unauthorized: missing or invalid bearer token' });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Items CRUD & VM Anchoring
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/items') {
+        const modeRaw = url.searchParams.get('mode');
+        const statusRaw = url.searchParams.get('status');
+        const q = url.searchParams.get('q') ?? undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const mode = modeRaw ? WorkspaceModeSchema.parse(modeRaw) : undefined;
+        const status = statusRaw ? ItemStatusSchema.parse(statusRaw) : undefined;
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+        const items = store.listItems({ mode, status, q, limit });
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/items') {
+        const rawBody = await readJsonBody(req);
+        const input = CreateItemRequestSchema.parse(rawBody);
+        const item = store.createItem(input);
+        broadcast({ type: 'item_created', item });
+        if (item.recipient?.handle) {
+          broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
+        }
+        void dkg.publishItem(item);
+        sendJson(res, 201, { item });
+        return;
+      }
+
+      const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
+      if (itemMatch) {
+        const id = decodeURIComponent(itemMatch[1]);
+        if (method === 'PATCH') {
+          const rawBody = await readJsonBody(req);
+          const patch = UpdateItemRequestSchema.parse(rawBody);
+          const item = store.updateItem(id, patch);
+          if (!item) throw new HttpError(404, `Item ${id} not found`);
+          broadcast({ type: 'item_updated', item });
+          sendJson(res, 200, { item });
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = store.deleteItem(id);
+          if (!deleted) throw new HttpError(404, `Item ${id} not found`);
+          broadcast({ type: 'item_deleted', itemId: id });
+          sendJson(res, 200, { deleted: true, id });
+          return;
+        }
+      }
+
+      const anchorMatch = pathname.match(/^\/api\/items\/([^/]+)\/anchor-vm$/);
+      if (method === 'POST' && anchorMatch) {
+        const id = decodeURIComponent(anchorMatch[1]);
+        const existing = store.getItemById(id);
+        if (!existing) throw new HttpError(404, `Item ${id} not found`);
+        try {
+          const result = await dkg.anchorToVm(id);
+          sendJson(res, 200, result);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new HttpError(502, message);
+        }
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // AI Intent Parser
+      // -----------------------------------------------------------------------
+      if (method === 'POST' && pathname === '/api/parse') {
+        const rawBody = await readJsonBody(req);
+        const parseReq = ParseIntentRequestSchema.parse(rawBody);
+        broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Parsing workspace intent' });
+
+        const settings = store.getRuntimeSettings(config);
+        const parsed = await parseIntent(parseReq, {
+          config,
+          aiProviderOverride: settings.aiProvider as AiProviderKind,
+          opencodeUrlOverride: settings.opencodeUrl,
+          ollamaHostOverride: settings.ollamaHost,
+          ollamaModelOverride: settings.ollamaModel,
+          fetchFn: options.fetchFn,
+        });
+
+        if (!parseReq.autoSave) {
+          broadcast({ type: 'bot_mood', mood: 'idle' });
+          sendJson(res, 200, { parsed });
+          return;
+        }
+
+        let recipient: RecipientRef | undefined = parseReq.recipient;
+        if (!recipient && parsed.recipientHandle) {
+          const matchedActor = store.findActorByHandleOrId(parsed.recipientHandle);
+          recipient = {
+            kind:
+              parsed.recipientKind ??
+              matchedActor?.kind ??
+              (parsed.recipientHandle.toLowerCase() === '@team' ? 'team' : 'human'),
+            actorId: matchedActor?.actorId,
+            handle: matchedActor?.handle ?? parsed.recipientHandle,
+            displayName: matchedActor?.displayName,
+          };
+        }
+
+        const self = store.getSelfIdentity();
+        const createPayload: CreateItemRequest = {
+          mode: parsed.mode,
+          title: parsed.title,
+          body: parsed.body,
+          dueAt: parsed.dueAt,
+          recipient,
+          targetAgent: parsed.targetAgent,
+          checklist: parsed.checklist,
+          sticky:
+            parsed.mode === 'sticky'
+              ? { color: parsed.stickyColor ?? 'sun', pinned: false }
+              : undefined,
+          handoff:
+            parsed.mode === 'handoff'
+              ? AgentHandoffPayloadSchema.parse({
+                  taskId: `task_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+                  sourceActorId: self.actorId,
+                  sourceHandle: self.handle,
+                  targetActorId: recipient?.actorId,
+                  targetHandle:
+                    recipient?.handle ?? `${self.handle}/${parsed.targetAgent ?? 'opencode'}`,
+                  targetAgentRuntime: parsed.targetAgent ?? 'opencode',
+                  instructions: parsed.handoffInstructions ?? parsed.body,
+                  contextNotes: [],
+                  maxSteps: 15,
+                  stepTimeoutMs: 60_000,
+                  requireApproval: true,
+                })
+              : undefined,
+          visibility: parseReq.visibility,
+        };
+
+        if (parseReq.visibility !== 'private') {
+          broadcast({ type: 'bot_mood', mood: 'sending', reason: 'Syncing via DKG SWM' });
+        }
+
+        const item = store.createItem(createPayload);
+        broadcast({ type: 'item_created', item });
+        if (item.recipient?.handle) {
+          broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
+        }
+        void dkg.publishItem(item);
+        broadcast({ type: 'bot_mood', mood: 'happy', reason: `Saved ${item.mode}` });
+
+        sendJson(res, 200, { parsed, item });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Identity & Local Agents
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/identity/self') {
+        const self = store.getSelfIdentity();
+        const agents = store.listLocalAgents();
+        sendJson(res, 200, {
+          self,
+          agents,
+          inviteCard: encodeInviteCard(self),
+        });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/identity/self') {
+        const rawBody = await readJsonBody(req);
+        const input = UpdateSelfSchema.parse(rawBody);
+        const self = store.updateSelfIdentity(input);
+        const agents = store.listLocalAgents();
+        broadcast({ type: 'identity_updated', self });
+        sendJson(res, 200, {
+          self,
+          agents,
+          inviteCard: encodeInviteCard(self),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/identity/agents') {
+        const rawBody = await readJsonBody(req);
+        const input = RegisterAgentRequestSchema.parse(rawBody);
+        const agent = store.registerLocalAgent(input);
+        broadcast({ type: 'identity_updated', self: store.getSelfIdentity() });
+        sendJson(res, 201, {
+          agent,
+          inviteCard: encodeInviteCard(agent),
+        });
+        return;
+      }
+
+      const localAgentMatch = pathname.match(/^\/api\/identity\/agents\/([^/]+)$/);
+      if (method === 'DELETE' && localAgentMatch) {
+        const actorId = decodeURIComponent(localAgentMatch[1]);
+        const deleted = store.deleteLocalAgent(actorId);
+        if (!deleted) throw new HttpError(404, `Local agent ${actorId} not found`);
+        broadcast({ type: 'identity_updated', self: store.getSelfIdentity() });
+        sendJson(res, 200, { deleted: true, actorId });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Contacts & Invite Cards
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/contacts') {
+        sendJson(res, 200, { contacts: store.listContacts() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/contacts') {
+        const rawBody = await readJsonBody(req);
+        const input = AddContactRequestSchema.parse(rawBody);
+        const contact = store.addContact(input);
+        sendJson(res, 201, {
+          contact,
+          inviteCard: encodeInviteCard(contact),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/contacts/import-card') {
+        const rawBody = await readJsonBody(req);
+        const input = ImportCardSchema.parse(rawBody);
+        const contact = store.importContactCard(input.uri, {
+          trustLevel: input.trustLevel,
+          autoAcceptHandoffs: input.autoAcceptHandoffs,
+        });
+        sendJson(res, 201, { contact });
+        return;
+      }
+
+      const contactMatch = pathname.match(/^\/api\/contacts\/([^/]+)$/);
+      if (method === 'DELETE' && contactMatch) {
+        const actorId = decodeURIComponent(contactMatch[1]);
+        const deleted = store.deleteContact(actorId);
+        if (!deleted) throw new HttpError(404, `Contact ${actorId} not found`);
+        sendJson(res, 200, { deleted: true, actorId });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Inbox & Acknowledgements
+      // -----------------------------------------------------------------------
+      const inboxMatch = pathname.match(/^\/api\/inbox\/([^/]+)$/);
+      if (method === 'GET' && inboxMatch) {
+        const handleOrId = inboxMatch[1];
+        const statusRaw = url.searchParams.get('status');
+        const modeRaw = url.searchParams.get('mode');
+        const status = statusRaw ? ItemStatusSchema.parse(statusRaw) : undefined;
+        const mode = modeRaw ? WorkspaceModeSchema.parse(modeRaw) : undefined;
+        const result = store.getInboxForActor(handleOrId, { status, mode });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const ackMatch = pathname.match(/^\/api\/inbox\/([^/]+)\/ack$/);
+      if (method === 'POST' && ackMatch) {
+        const itemId = decodeURIComponent(ackMatch[1]);
+        const rawBody = await readJsonBody(req);
+        const ackInput = InboxAckRequestSchema.parse(rawBody);
+        const result = store.ackInboxItem(itemId, ackInput);
+        if (!result) throw new HttpError(404, `Item ${itemId} not found`);
+        broadcast({ type: 'item_updated', item: result.item });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Handoffs & HITL Approval
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/handoffs') {
+        const itemId = url.searchParams.get('itemId') ?? undefined;
+        const runs = store.listHandoffRuns(itemId);
+        const logsByRun: Record<string, ReturnType<typeof store.listAgentLogs>> = {};
+        for (const run of runs) {
+          logsByRun[run.runId] = store.listAgentLogs(run.runId);
+        }
+        sendJson(res, 200, { runs, logsByRun });
+        return;
+      }
+
+      const handoffRunMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/run$/);
+      if (method === 'POST' && handoffRunMatch) {
+        const itemId = decodeURIComponent(handoffRunMatch[1]);
+        const item = store.getItemById(itemId);
+        if (!item) throw new HttpError(404, `Item ${itemId} not found`);
+        const run = runnerRef.startRun(item);
+        sendJson(res, 202, { run });
+        return;
+      }
+
+      const approveMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/approve$/);
+      if (method === 'POST' && approveMatch) {
+        const runId = decodeURIComponent(approveMatch[1]);
+        const run = runnerRef.approveRun(runId);
+        sendJson(res, 200, { run });
+        return;
+      }
+
+      const rejectMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/reject$/);
+      if (method === 'POST' && rejectMatch) {
+        const runId = decodeURIComponent(rejectMatch[1]);
+        const rawBody = await readJsonBody(req);
+        const parsed = RejectRunSchema.parse(rawBody);
+        const run = runnerRef.rejectRun(runId, parsed.reason);
+        sendJson(res, 200, { run });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // DKG V10 Bridge & Settings
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/dkg/status') {
+        const status = await dkg.checkStatus();
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/sync') {
+        const summary = await dkg.syncNow();
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/settings') {
+        sendJson(res, 200, { settings: store.getRuntimeSettings(config) });
+        return;
+      }
+
+      if (method === 'PUT' && pathname === '/api/settings') {
+        const rawBody = await readJsonBody(req);
+        const patch = UpdateSettingsSchema.parse(rawBody);
+        const settings = store.updateRuntimeSettings(patch, config);
+        sendJson(res, 200, { settings });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err instanceof z.ZodError) {
+        sendJson(res, 400, { error: 'Validation error', issues: err.issues });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const status =
+        message.includes('not found') ? 404 : message.includes('Invalid') ? 400 : 500;
+      sendJson(res, status, { error: message });
+    }
+  });
+
+  server.on('upgrade', (req, socket) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    if (url.pathname !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (!isAuthorized(req, url, true)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wsHub.handleUpgrade(req, socket);
+  });
+
+  const listen = async (): Promise<{ host: string; port: number }> => {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(config.port, config.host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    if (options.startSchedulers !== false) {
+      scheduler.start();
+      dkg.startPolling();
+      void dkg.checkStatus();
+    }
+
+    const addr = server.address();
+    if (addr && typeof addr === 'object') {
+      return { host: addr.address, port: addr.port };
+    }
+    return { host: config.host, port: config.port };
+  };
+
+  const close = async (): Promise<void> => {
+    scheduler.stop();
+    dkg.stopPolling();
+    wsHub.closeAll();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    store.close();
+  };
+
+  return {
+    config,
+    store,
+    wsHub,
+    dkg,
+    runner: runnerRef,
+    scheduler,
+    server,
+    listen,
+    close,
+  };
+}
