@@ -1,3 +1,5 @@
+import type { WindowDisplayMode } from '@dkg-mini/shared';
+
 export type DockSide = 'right' | 'left';
 
 export function isTauriRuntime(): boolean {
@@ -11,6 +13,91 @@ export async function setTauriPanelExpanded(expanded: boolean, dockSide: DockSid
     await invoke('set_panel_expanded', { expanded, dockSide });
   } catch (err) {
     console.warn('[tauri] set_panel_expanded failed:', err);
+  }
+}
+
+export async function setTauriWindowMode(
+  mode: WindowDisplayMode,
+  dockSide?: DockSide,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_window_mode', { mode, dockSide: dockSide ?? null });
+  } catch (err) {
+    console.warn('[tauri] set_window_mode failed:', err);
+  }
+}
+
+export async function startTauriWindowDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('start_window_drag');
+  } catch (err) {
+    console.warn('[tauri] start_window_drag failed:', err);
+  }
+}
+
+export async function getTauriWindowPosition(): Promise<[number, number] | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<[number, number]>('get_window_position');
+  } catch (err) {
+    console.warn('[tauri] get_window_position failed:', err);
+    return null;
+  }
+}
+
+export async function setTauriWindowPosition(x: number, y: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_window_position', { x: Math.round(x), y: Math.round(y) });
+  } catch (err) {
+    console.warn('[tauri] set_window_position failed:', err);
+  }
+}
+
+export async function hideTauriToTray(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('hide_to_tray');
+  } catch (err) {
+    console.warn('[tauri] hide_to_tray failed:', err);
+  }
+}
+
+export async function readTauriClipboardText(): Promise<string> {
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<string>('read_clipboard_text');
+    } catch (err) {
+      console.warn('[tauri] read_clipboard_text failed:', err);
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export async function openTauriCapturesFolder(path?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<string>('open_captures_folder', { path: path ?? null });
+  } catch (err) {
+    console.warn('[tauri] open_captures_folder failed:', err);
+    return null;
   }
 }
 
@@ -75,6 +162,39 @@ export async function listenTauriDockSideChanged(
     return unlisten;
   } catch (err) {
     console.warn('[tauri] listen(dock-side-changed) failed:', err);
+    return () => {};
+  }
+}
+
+export async function listenTauriWindowModeChanged(
+  handler: (mode: WindowDisplayMode) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<string>('window-mode-changed', (event) => {
+      const p = event.payload;
+      if (p === 'expanded' || p === 'pill' || p === 'micro' || p === 'hidden') {
+        handler(p);
+      }
+    });
+    return unlisten;
+  } catch (err) {
+    console.warn('[tauri] listen(window-mode-changed) failed:', err);
+    return () => {};
+  }
+}
+
+export async function listenTauriOpenCaptures(handler: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen('open-captures', () => {
+      handler();
+    });
+    return unlisten;
+  } catch (err) {
+    console.warn('[tauri] listen(open-captures) failed:', err);
     return () => {};
   }
 }
