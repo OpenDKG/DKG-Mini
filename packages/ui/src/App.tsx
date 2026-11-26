@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BellRing,
   CircleDot,
   EyeOff,
   GripHorizontal,
@@ -58,6 +59,8 @@ import {
   playSendChime,
   playSuccessChime,
   setSoundMuted,
+  startReminderAlarmLoop,
+  stopReminderAlarmLoop,
 } from './lib/sound';
 import {
   hideTauriToTray,
@@ -167,6 +170,7 @@ export function App() {
 
   const [isTyping, setIsTyping] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
+  const [anyPopoverOpen, setAnyPopoverOpen] = useState(false);
   const [draggingFileOver, setDraggingFileOver] = useState(false);
   const [previewOffset, setPreviewOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({ open: false, x: 0, y: 0 });
@@ -187,6 +191,7 @@ export function App() {
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
+  const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
   const panelDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
     lastX: 0,
@@ -225,6 +230,73 @@ export function App() {
     },
     [focusDnd, muted],
   );
+
+  const triggerReminderAlarm = useCallback(
+    (item: WorkspaceItem) => {
+      if (triggeredReminderIdsRef.current.has(item.id)) return;
+      triggeredReminderIdsRef.current.add(item.id);
+
+      setActiveAlerts((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
+      flashMood('alert', 0);
+      startReminderAlarmLoop();
+
+      const dueStr = item.dueAt
+        ? new Date(item.dueAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : 'Now';
+      const detail =
+        item.body && item.body !== item.title
+          ? `${item.body} (${dueStr})`
+          : `Scheduled for ${dueStr}`;
+
+      const toast: PeekNotificationData = {
+        id: `alarm_${item.id}`,
+        mode: 'reminder',
+        title: `Reminder: ${item.title}`,
+        body: detail,
+        itemId: item.id,
+        actionLabel: 'Open',
+        timestamp: new Date().toISOString(),
+      };
+
+      setPeekToasts((prev) =>
+        [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
+      );
+
+      setActiveMode('reminder');
+      setWindowMode('expanded');
+      void notifyUser(`⏰ Reminder: ${item.title}`, detail);
+
+      if (
+        customization.voiceTtsEnabled &&
+        !muted &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window
+      ) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(`Reminder: ${item.title}`);
+          utter.rate = 1.02;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // Ignore speechSynthesis errors
+        }
+      }
+    },
+    [customization.voiceTtsEnabled, flashMood, muted],
+  );
+
+  useEffect(() => {
+    if (activeAlerts.length === 0) {
+      stopReminderAlarmLoop();
+    }
+    return () => {};
+  }, [activeAlerts.length]);
+
+  useEffect(() => {
+    return () => {
+      stopReminderAlarmLoop();
+    };
+  }, []);
 
   // Track last collapsed mode ('pill' | 'micro')
   useEffect(() => {
@@ -438,14 +510,7 @@ export function App() {
             }
             break;
           case 'reminder_alert':
-            setActiveAlerts((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
-            flashMood('alert', 0);
-            playChimeIfAllowed(playAlertChime);
-            setActiveMode('reminder');
-            setWindowMode('expanded');
-            if (!focusDnd) {
-              void notifyUser('Pocket Bot Reminder', event.item.title);
-            }
+            triggerReminderAlarm(event.item);
             break;
           case 'identity_updated':
             if (event.self) setSelfIdentity(event.self);
@@ -492,7 +557,24 @@ export function App() {
     );
 
     return disconnect;
-  }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner]);
+  }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner, triggerReminderAlarm]);
+
+  // 2-second client backup alarm watcher (fires even offline or between WS polls)
+  useEffect(() => {
+    const checkLocalReminders = () => {
+      const nowMs = Date.now();
+      for (const item of items) {
+        if (item.mode !== 'reminder' || item.status !== 'active' || !item.dueAt) continue;
+        const dueMs = Date.parse(item.dueAt);
+        if (!Number.isNaN(dueMs) && dueMs <= nowMs && !triggeredReminderIdsRef.current.has(item.id)) {
+          triggerReminderAlarm(item);
+        }
+      }
+    };
+    checkLocalReminders();
+    const timer = setInterval(checkLocalReminders, 2000);
+    return () => clearInterval(timer);
+  }, [items, triggerReminderAlarm]);
 
   // Hover leave-intent auto-collapse guard
   const canHoverCollapse =
@@ -501,6 +583,7 @@ export function App() {
     !pinned &&
     !isTyping &&
     !voiceActive &&
+    !anyPopoverOpen &&
     !draggingFileOver &&
     !dropShelfOpen &&
     !identityOpen &&
@@ -927,13 +1010,35 @@ export function App() {
   };
 
   const handleDismissAlert = async (itemId: string) => {
-    setActiveAlerts((prev) => prev.filter((a) => a.id !== itemId));
+    setActiveAlerts((prev) => {
+      const next = prev.filter((a) => a.id !== itemId);
+      if (next.length === 0) stopReminderAlarmLoop();
+      return next;
+    });
     setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)));
     if (daemonOnline && !itemId.startsWith('local_')) {
       await daemonApi.updateItem(itemId, { status: 'done' });
     }
     flashMood('happy', 1600);
     playChimeIfAllowed(playSuccessChime);
+  };
+
+  const handleSnoozeAlert = async (itemId: string, minutes = 5) => {
+    const nextDue = new Date(Date.now() + minutes * 60_000).toISOString();
+    triggeredReminderIdsRef.current.delete(itemId);
+    setActiveAlerts((prev) => {
+      const next = prev.filter((a) => a.id !== itemId);
+      if (next.length === 0) stopReminderAlarmLoop();
+      return next;
+    });
+    setItems((prev) =>
+      prev.map((i) => (i.id === itemId ? { ...i, dueAt: nextDue, status: 'active' } : i)),
+    );
+    if (daemonOnline && !itemId.startsWith('local_')) {
+      await daemonApi.updateItem(itemId, { dueAt: nextDue, status: 'active' });
+    }
+    flashMood('idle', 0);
+    showBanner(`Snoozed reminder for ${minutes}m`);
   };
 
   const handleToggleReminderDone = async (item: WorkspaceItem) => {
@@ -1220,7 +1325,7 @@ export function App() {
                   'axiom-grid-bg relative flex flex-col overflow-hidden backdrop-blur-2xl cozy-morph',
                   isFullScreenMobile
                     ? 'h-full w-full rounded-none'
-                    : 'h-[640px] max-h-[calc(100vh-16px)] w-[430px] max-w-[calc(100vw-16px)] rounded-[26px]',
+                    : 'h-[668px] max-h-[calc(100vh-14px)] w-[448px] max-w-[calc(100vw-14px)] rounded-[26px]',
                 )}
                 style={{
                   background: panelSurfaceBackground,
@@ -1420,6 +1525,66 @@ export function App() {
                   </div>
                 </header>
 
+                {/* Global Reminder Alarm Banner (visible on ALL mode tabs) */}
+                <AnimatePresence>
+                  {activeAlerts.length > 0 && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -8, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -8, scale: 0.97 }}
+                      transition={SPRING_COZY}
+                      className="mx-3 mb-2 rounded-2xl p-2.5"
+                      style={{
+                        background:
+                          'linear-gradient(135deg, rgba(251, 191, 36, 0.28), rgba(249, 115, 22, 0.20))',
+                        border: '1px solid rgba(251, 191, 36, 0.72)',
+                        boxShadow: '0 0 24px -4px rgba(251, 191, 36, 0.5)',
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-start gap-2">
+                          <BellRing size={16} className="mt-0.5 shrink-0 animate-bounce text-amber-300" />
+                          <div className="min-w-0">
+                            <p className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em] text-amber-200">
+                              Alarm · {activeAlerts[0].dueAt
+                                ? new Date(activeAlerts[0].dueAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })
+                                : 'Due Now'}
+                            </p>
+                            <p className="truncate text-xs font-extrabold text-white">
+                              {activeAlerts[0].title}
+                            </p>
+                            {activeAlerts[0].body && activeAlerts[0].body !== activeAlerts[0].title && (
+                              <p className="line-clamp-2 text-[11px] text-amber-100/85">
+                                {activeAlerts[0].body}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleSnoozeAlert(activeAlerts[0].id, 5)}
+                            className="cursor-pointer rounded-lg bg-black/40 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-black/60"
+                          >
+                            +5m
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissAlert(activeAlerts[0].id)}
+                            className="cursor-pointer rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-amber-300"
+                          >
+                            Stop
+                          </button>
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
                 {/* Status Banner */}
                 <AnimatePresence>
                   {toastBanner && (
@@ -1456,7 +1621,7 @@ export function App() {
                 )}
 
                 {/* Smart Clipboard Zero-Paste Chip */}
-                <div className="relative z-30 px-3 pb-1.5">
+                <div className="relative z-20 px-3 pb-1.5">
                   <ClipboardChip
                     expanded={expanded}
                     activeMode={activeMode}
@@ -1465,6 +1630,7 @@ export function App() {
                     history={clipboardHistory}
                     onHistoryChange={setClipboardHistory}
                     onQuickAction={(action, text) => void handleClipboardAction(action, text)}
+                    onPopoverOpenChange={setAnyPopoverOpen}
                   />
                 </div>
 
@@ -1524,6 +1690,7 @@ export function App() {
                     onExecuteMicroCommand={handleExecuteMicroCommand}
                     onChangeRecipient={setSelectedRecipient}
                     onChangeVisibility={setVisibility}
+                    onPopoverOpenChange={setAnyPopoverOpen}
                     onTypingChange={(typing) => {
                       setIsTyping(typing);
                       if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
@@ -1565,6 +1732,7 @@ export function App() {
                           activeAlerts={activeAlerts}
                           onCreateReminder={handleCreateReminder}
                           onDismissAlert={handleDismissAlert}
+                          onSnoozeAlert={handleSnoozeAlert}
                           onToggleDone={handleToggleReminderDone}
                           onDelete={handleDeleteItem}
                         />

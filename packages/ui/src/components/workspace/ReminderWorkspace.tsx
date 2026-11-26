@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlarmClock, BellRing, Check, Clock, Plus, Trash2 } from 'lucide-react';
+import { AlarmClock, BellRing, Check, Clock, Plus, Trash2, Volume2 } from 'lucide-react';
 import { MODE_THEMES, type WorkspaceItem } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 
 interface ReminderWorkspaceProps {
@@ -10,6 +11,7 @@ interface ReminderWorkspaceProps {
   activeAlerts: WorkspaceItem[];
   onCreateReminder: (title: string, dueAt: string) => Promise<void>;
   onDismissAlert: (itemId: string) => Promise<void>;
+  onSnoozeAlert: (itemId: string, minutes?: number) => Promise<void>;
   onToggleDone: (item: WorkspaceItem) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }
@@ -19,8 +21,10 @@ function toLocalDatetimeInputValue(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function getQuickDate(kind: '15m' | '1h' | 'tomorrow10'): Date {
+function getQuickDate(kind: '1m' | '5m' | '15m' | '1h' | 'tomorrow10'): Date {
   const now = new Date();
+  if (kind === '1m') return new Date(now.getTime() + 60_000);
+  if (kind === '5m') return new Date(now.getTime() + 5 * 60_000);
   if (kind === '15m') return new Date(now.getTime() + 15 * 60_000);
   if (kind === '1h') return new Date(now.getTime() + 60 * 60_000);
   const t = new Date(now);
@@ -29,18 +33,37 @@ function getQuickDate(kind: '15m' | '1h' | 'tomorrow10'): Date {
   return t;
 }
 
+function formatCountdown(targetMs: number, nowMs: number): string {
+  const diffSec = Math.round((targetMs - nowMs) / 1000);
+  if (diffSec <= 0) return 'Due now!';
+  if (diffSec < 60) return `in ${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `in ${hrs}h ${remMins}m` : `in ${hrs}h`;
+  return `in ${Math.floor(hrs / 24)}d`;
+}
+
 export function ReminderWorkspace({
   items,
   activeAlerts,
   onCreateReminder,
   onDismissAlert,
+  onSnoozeAlert,
   onToggleDone,
   onDelete,
 }: ReminderWorkspaceProps) {
   const [title, setTitle] = useState('');
-  const [dueLocal, setDueLocal] = useState(() => toLocalDatetimeInputValue(getQuickDate('1h')));
+  const [dueLocal, setDueLocal] = useState(() => toLocalDatetimeInputValue(getQuickDate('5m')));
   const [submitting, setSubmitting] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const theme = MODE_THEMES.reminder;
+
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, []);
 
   const sorted = [...items].sort((a, b) => {
     if (a.status === 'done' && b.status !== 'done') return 1;
@@ -50,7 +73,7 @@ export function ReminderWorkspace({
 
   const handleSchedule = async (overrideDate?: Date) => {
     const cleanTitle = title.trim() || 'Quick Reminder';
-    const targetDate = overrideDate ?? (dueLocal ? new Date(dueLocal) : getQuickDate('1h'));
+    const targetDate = overrideDate ?? (dueLocal ? new Date(dueLocal) : getQuickDate('5m'));
     setSubmitting(true);
     try {
       await onCreateReminder(cleanTitle, targetDate.toISOString());
@@ -71,31 +94,47 @@ export function ReminderWorkspace({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -8, scale: 0.95 }}
             transition={SPRING_COZY}
-            className="flex items-center justify-between gap-2 rounded-2xl p-3"
+            className="flex flex-col gap-2 rounded-2xl p-3"
             style={{
               background: 'linear-gradient(135deg, rgba(251, 191, 36, 0.24), rgba(249, 115, 22, 0.16))',
-              border: '1px solid rgba(251, 191, 36, 0.6)',
+              border: '1px solid rgba(251, 191, 36, 0.65)',
               boxShadow: '0 0 22px -6px rgba(251, 191, 36, 0.45)',
             }}
           >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <BellRing size={17} className="shrink-0 animate-bounce text-amber-400" />
-              <div className="min-w-0">
-                <p className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em] text-amber-300">
-                  Reminder Triggered
-                </p>
-                <p className="truncate text-xs font-bold text-[var(--text-primary)]">
-                  {alertItem.title}
-                </p>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <BellRing size={17} className="mt-0.5 shrink-0 animate-bounce text-amber-400" />
+                <div className="min-w-0">
+                  <p className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em] text-amber-300">
+                    Reminder Alarm Triggered
+                  </p>
+                  <p className="text-xs font-bold text-[var(--text-primary)]">{alertItem.title}</p>
+                  {alertItem.body && alertItem.body !== alertItem.title && (
+                    <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {alertItem.body}
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void onDismissAlert(alertItem.id)}
-              className="shrink-0 cursor-pointer rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-amber-300"
-            >
-              Acknowledge
-            </button>
+
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => void onSnoozeAlert(alertItem.id, 5)}
+                className="cursor-pointer rounded-xl bg-black/35 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-black/55"
+                style={{ border: '1px solid rgba(251, 191, 36, 0.35)' }}
+              >
+                Snooze 5m
+              </button>
+              <button
+                type="button"
+                onClick={() => void onDismissAlert(alertItem.id)}
+                className="cursor-pointer rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-amber-300"
+              >
+                Acknowledge
+              </button>
+            </div>
           </motion.div>
         ))}
       </AnimatePresence>
@@ -108,20 +147,41 @@ export function ReminderWorkspace({
           border: '1px solid var(--border-subtle)',
         }}
       >
-        <div className="flex items-center gap-2">
-          <AlarmClock size={14} style={{ color: theme.accentHex }} />
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Reminder title…"
-            className="w-full bg-transparent text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-          />
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <AlarmClock size={14} style={{ color: theme.accentHex }} className="shrink-0" />
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSchedule();
+                }
+              }}
+              placeholder="Reminder title…"
+              className="w-full bg-transparent text-xs font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => playReminderAlarm()}
+            title="Test reminder alarm sound"
+            className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-chip)] px-2 py-1 text-[9px] font-semibold text-[var(--text-secondary)] hover:text-white"
+            style={{ border: '1px solid var(--border-subtle)' }}
+          >
+            <Volume2 size={10} style={{ color: theme.accentHex }} />
+            <span>Test Sound</span>
+          </button>
         </div>
 
         {/* Quick Time Chips */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {[
+            { id: '1m' as const, label: 'In 1m' },
+            { id: '5m' as const, label: 'In 5m' },
             { id: '15m' as const, label: 'In 15m' },
             { id: '1h' as const, label: 'In 1h' },
             { id: 'tomorrow10' as const, label: 'Tomorrow 10:00' },
@@ -133,7 +193,7 @@ export function ReminderWorkspace({
                 const d = getQuickDate(chip.id);
                 setDueLocal(toLocalDatetimeInputValue(d));
               }}
-              className="font-mono-axiom cursor-pointer rounded-full px-2.5 py-1 text-[10px] font-semibold transition hover:opacity-90"
+              className="font-mono-axiom cursor-pointer rounded-full px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-90"
               style={{
                 background: theme.softTintRgba,
                 color: theme.accentHex,
@@ -177,7 +237,7 @@ export function ReminderWorkspace({
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-7 text-center">
           <p className="text-xs font-semibold text-[var(--text-primary)]">No scheduled reminders</p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-            Pick a quick chip above or type “Remind me tomorrow at 10am…”
+            Pick a quick chip above or type “Remind me in 1m to check build…”
           </p>
         </div>
       ) : (
@@ -185,7 +245,7 @@ export function ReminderWorkspace({
           {sorted.map((item) => {
             const done = item.status === 'done';
             const dueDate = item.dueAt ? new Date(item.dueAt) : null;
-            const overdue = Boolean(!done && dueDate && dueDate.getTime() <= Date.now());
+            const overdue = Boolean(!done && dueDate && dueDate.getTime() <= nowMs);
 
             return (
               <motion.div
@@ -197,16 +257,18 @@ export function ReminderWorkspace({
                 className="group flex items-center justify-between gap-2.5 rounded-2xl p-3"
                 style={{
                   background: 'var(--surface-card)',
-                  border: `1px solid ${overdue ? 'rgba(251, 191, 36, 0.5)' : 'var(--border-subtle)'}`,
+                  border: `1px solid ${overdue ? 'rgba(251, 191, 36, 0.55)' : 'var(--border-subtle)'}`,
                 }}
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex min-w-0 items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => void onToggleDone(item)}
                     className={cn(
                       'flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition',
-                      done ? 'border-emerald-400 bg-emerald-400 text-slate-950' : 'border-amber-400/60 hover:border-amber-400',
+                      done
+                        ? 'border-emerald-400 bg-emerald-400 text-slate-950'
+                        : 'border-amber-400/60 hover:border-amber-400',
                     )}
                   >
                     {done && <Check size={12} strokeWidth={3} />}
@@ -233,7 +295,7 @@ export function ReminderWorkspace({
                             hour: '2-digit',
                             minute: '2-digit',
                           })}
-                          {overdue ? ' · Due!' : ''}
+                          {!done ? ` · ${formatCountdown(dueDate.getTime(), nowMs)}` : ''}
                         </span>
                       </div>
                     )}
