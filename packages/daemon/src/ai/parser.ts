@@ -44,7 +44,7 @@ const AGENT_MENTION_RE = /@(?:[a-z0-9][a-z0-9._-]{1,31}\/[a-z0-9][a-z0-9._-]{1,3
 const HUMAN_MENTION_RE = /@[a-z0-9][a-z0-9._-]{1,31}/i;
 const STICKY_COLOR_TAG_RE = /#(sun|peach|mint|sky|rose|lavender)\b/i;
 
-function extractJsonObject(rawText: string): unknown {
+export function extractJsonObject(rawText: string): unknown {
   const trimmed = rawText.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : trimmed;
@@ -56,7 +56,7 @@ function extractJsonObject(rawText: string): unknown {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
-function parseRelativeDueAt(text: string, now: Date): string | undefined {
+export function parseRelativeDueAt(text: string, now: Date): string | undefined {
   const isoMatch = text.match(/\b(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?)\b/);
   if (isoMatch) {
     const parsed = new Date(isoMatch[1]);
@@ -486,7 +486,7 @@ async function callOllamaParser(
   }
 }
 
-function inferApiProviderFromKey(apiKey: string): 'openrouter' | 'anthropic' | 'gemini' | undefined {
+export function inferApiProviderFromKey(apiKey: string): 'openrouter' | 'anthropic' | 'gemini' | undefined {
   if (!apiKey) return undefined;
   if (apiKey.startsWith('sk-or-')) return 'openrouter';
   if (apiKey.startsWith('sk-ant-')) return 'anthropic';

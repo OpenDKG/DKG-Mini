@@ -4,6 +4,7 @@ import { URL } from 'node:url';
 import {
   AddContactRequestSchema,
   AgentHandoffPayloadSchema,
+  AiAssistRequestSchema,
   CreateItemRequestSchema,
   InboxAckRequestSchema,
   ItemStatusSchema,
@@ -18,6 +19,7 @@ import {
   type RecipientRef,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
+import { runAiAssist } from './ai/assist.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
 import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
@@ -26,6 +28,7 @@ import { DkgBridge } from './dkg/client.js';
 import {
   ConnectEmailAccountSchema,
   EmailService,
+  LocalSecretVault,
   MailError,
   SendEmailSchema,
   type ImapFactory,
@@ -63,6 +66,7 @@ const UpdateSettingsSchema = z.object({
   opencodeUrl: z.string().url().optional(),
   ollamaHost: z.string().url().optional(),
   ollamaModel: z.string().min(1).optional(),
+  aiProviderApiKey: z.string().max(512).optional(),
   dkgApiUrl: z.string().url().optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
@@ -213,6 +217,29 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     smtpFactory: options.smtpFactory,
   });
 
+  const secretVault = new LocalSecretVault(dataDir);
+
+  const resolveAiApiKey = (): string => {
+    const encrypted = store.getSetting('aiProviderApiKeyEnc');
+    if (encrypted) {
+      try {
+        return secretVault.decrypt(encrypted);
+      } catch {
+        // Fallback to config if encrypted setting cannot be decrypted
+      }
+    }
+    return config.aiProviderApiKey;
+  };
+
+  const getPublicSettings = () => {
+    const base = store.getRuntimeSettings(config);
+    const storedEncryptedKey = store.getSetting('aiProviderApiKeyEnc');
+    return {
+      ...base,
+      hasAiApiKey: Boolean(storedEncryptedKey || config.aiProviderApiKey),
+    };
+  };
+
   const otpService = new OtpService({
     store,
     emailService,
@@ -358,7 +385,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
         const settings = store.getRuntimeSettings(config);
         const parsed = await parseIntent(parseReq, {
-          config,
+          config: { ...config, aiProviderApiKey: resolveAiApiKey() },
           aiProviderOverride: settings.aiProvider as AiProviderKind,
           opencodeUrlOverride: settings.opencodeUrl,
           ollamaHostOverride: settings.ollamaHost,
@@ -445,6 +472,33 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
         sendJson(res, 200, { parsed, item });
         return;
+      }
+
+      // -----------------------------------------------------------------------
+      // AI Writing & Structuring Assist
+      // -----------------------------------------------------------------------
+      if (method === 'POST' && pathname === '/api/ai/assist') {
+        const rawBody = await readJsonBody(req);
+        const assistReq = AiAssistRequestSchema.parse(rawBody);
+        broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Generating AI assist draft' });
+        try {
+          const settings = store.getRuntimeSettings(config);
+          const result = await runAiAssist(assistReq, {
+            config,
+            aiProviderOverride: settings.aiProvider as AiProviderKind,
+            opencodeUrlOverride: settings.opencodeUrl,
+            ollamaHostOverride: settings.ollamaHost,
+            ollamaModelOverride: settings.ollamaModel,
+            apiKeyOverride: resolveAiApiKey(),
+            fetchFn: options.fetchFn,
+          });
+          broadcast({ type: 'bot_mood', mood: 'happy', reason: `AI ${assistReq.action} ready` });
+          sendJson(res, 200, { result });
+          return;
+        } catch (err) {
+          broadcast({ type: 'bot_mood', mood: 'error', reason: 'AI assist failed' });
+          throw err;
+        }
       }
 
       // -----------------------------------------------------------------------
@@ -697,15 +751,23 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'GET' && pathname === '/api/settings') {
-        sendJson(res, 200, { settings: store.getRuntimeSettings(config) });
+        sendJson(res, 200, { settings: getPublicSettings() });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/settings') {
         const rawBody = await readJsonBody(req);
-        const patch = UpdateSettingsSchema.parse(rawBody);
-        const settings = store.updateRuntimeSettings(patch, config);
-        sendJson(res, 200, { settings });
+        const { aiProviderApiKey, ...patch } = UpdateSettingsSchema.parse(rawBody);
+        if (aiProviderApiKey !== undefined) {
+          const trimmed = aiProviderApiKey.trim();
+          if (trimmed.length > 0) {
+            store.setSetting('aiProviderApiKeyEnc', secretVault.encrypt(trimmed));
+          } else {
+            store.deleteSetting('aiProviderApiKeyEnc');
+          }
+        }
+        store.updateRuntimeSettings(patch, config);
+        sendJson(res, 200, { settings: getPublicSettings() });
         return;
       }
 

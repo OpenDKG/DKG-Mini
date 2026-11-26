@@ -5,6 +5,7 @@ export * from './config.js';
 export * from './db.js';
 export * from './ws.js';
 export * from './scheduler.js';
+export * from './ai/assist.js';
 export * from './ai/parser.js';
 export * from './ai/runner.js';
 export * from './dkg/client.js';

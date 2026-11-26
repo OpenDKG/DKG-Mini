@@ -1369,6 +1369,10 @@ export class DaemonStore {
       .run(key, value, nowIso());
   }
 
+  public deleteSetting(key: string): void {
+    this.db.prepare(`DELETE FROM settings WHERE key = ?`).run(key);
+  }
+
   public getRuntimeSettings(config: DaemonConfig): RuntimeSettings {
     return {
       aiProvider: this.getSetting('aiProvider') ?? config.aiProvider,
@@ -1378,7 +1382,7 @@ export class DaemonStore {
       dkgApiUrl: this.getSetting('dkgApiUrl') ?? config.dkgApiUrl,
       dkgContextGraphId: this.getSetting('dkgContextGraphId') ?? config.dkgContextGraphId,
       autoSyncDkg: (this.getSetting('autoSyncDkg') ?? 'true') === 'true',
-      hasAiApiKey: Boolean(config.aiProviderApiKey),
+      hasAiApiKey: Boolean(this.getSetting('aiProviderApiKeyEnc') || config.aiProviderApiKey),
       hasTeamSwmPassphrase: Boolean(config.teamSwmPassphrase),
     };
   }
