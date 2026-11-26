@@ -9,6 +9,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: null,
       manifest: false,
       includeAssets: ['pocketbot-icon.svg', 'manifest.webmanifest'],
       workbox: {
