@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bot,
@@ -93,6 +94,7 @@ interface MagicInputProps {
   onExecuteMicroCommand: (result: MicroToolResult) => Promise<void> | void;
   onChangeRecipient: (r: RecipientRef) => void;
   onChangeVisibility: (v: Visibility) => void;
+  onPopoverOpenChange?: (open: boolean) => void;
   onTypingChange: (isTyping: boolean) => void;
   onSubmit: (text: string) => Promise<void>;
 }
@@ -127,13 +129,30 @@ export function MagicInput({
   onExecuteMicroCommand,
   onChangeRecipient,
   onChangeVisibility,
+  onPopoverOpenChange,
   onTypingChange,
   onSubmit,
 }: MagicInputProps) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
+  const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
   const [copiedMicro, setCopiedMicro] = useState(false);
+
+  const recipientBtnRef = useRef<HTMLButtonElement | null>(null);
+  const recipientMenuRef = useRef<HTMLDivElement | null>(null);
+  const visibilityBtnRef = useRef<HTMLButtonElement | null>(null);
+  const visibilityMenuRef = useRef<HTMLDivElement | null>(null);
+  const [recipientCoords, setRecipientCoords] = useState<{ top: number; left: number; width: number }>({
+    top: 0,
+    left: 12,
+    width: 248,
+  });
+  const [visibilityCoords, setVisibilityCoords] = useState<{ top: number; left: number; width: number }>({
+    top: 0,
+    left: 12,
+    width: 224,
+  });
 
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -170,11 +189,68 @@ export function MagicInput({
   const placeholderByMode: Record<WorkspaceMode, string> = {
     note: 'Type a note, math (24*7), 250 EUR in RSD, time in Tokyo, or /captures…',
     sticky: 'Quick desk sticky — color & pin it to your board…',
-    reminder: 'Remind me tomorrow at 10:00 to review auth PR…',
+    reminder: 'Remind me in 1m (or tomorrow at 10:00) to review auth PR…',
     plan: 'Draft a checklist: 1. Audit endpoints 2. Run tests…',
     message: 'Write encrypted team mail to @human or @agent…',
     handoff: 'Delegate a task to @owner/opencode with guardrails…',
   };
+
+  useEffect(() => {
+    onPopoverOpenChange?.(recipientMenuOpen || visibilityMenuOpen);
+  }, [recipientMenuOpen, visibilityMenuOpen, onPopoverOpenChange]);
+
+  const computeMenuCoords = (btn: HTMLButtonElement | null, width: number, approxHeight: number) => {
+    if (!btn || typeof window === 'undefined') return { top: 80, left: 16, width };
+    const rect = btn.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const openBelow = spaceBelow >= approxHeight || spaceBelow >= rect.top - 10;
+    const rawTop = openBelow ? rect.bottom + 6 : Math.max(8, rect.top - approxHeight - 6);
+    const maxTop = Math.max(8, window.innerHeight - approxHeight - 8);
+    const top = Math.min(rawTop, maxTop);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    return { top, left, width };
+  };
+
+  useLayoutEffect(() => {
+    if (recipientMenuOpen) {
+      setRecipientCoords(computeMenuCoords(recipientBtnRef.current, 256, 210));
+    }
+  }, [recipientMenuOpen]);
+
+  useLayoutEffect(() => {
+    if (visibilityMenuOpen) {
+      setVisibilityCoords(computeMenuCoords(visibilityBtnRef.current, 232, 168));
+    }
+  }, [visibilityMenuOpen]);
+
+  useEffect(() => {
+    if (!recipientMenuOpen && !visibilityMenuOpen) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        recipientMenuRef.current?.contains(target) ||
+        recipientBtnRef.current?.contains(target) ||
+        visibilityMenuRef.current?.contains(target) ||
+        visibilityBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setRecipientMenuOpen(false);
+      setVisibilityMenuOpen(false);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setRecipientMenuOpen(false);
+        setVisibilityMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [recipientMenuOpen, visibilityMenuOpen]);
 
   const speakIfEnabled = (spoken: string) => {
     if (!customization.voiceTtsEnabled || customization.focusDndMode) return;
@@ -288,12 +364,6 @@ export function MagicInput({
       e.preventDefault();
       void handleSend();
     }
-  };
-
-  const cycleVisibility = () => {
-    const idx = VISIBILITY_OPTIONS.findIndex((v) => v.value === visibility);
-    const next = VISIBILITY_OPTIONS[(idx + 1) % VISIBILITY_OPTIONS.length];
-    onChangeVisibility(next.value);
   };
 
   const handleCopyMicro = async () => {
@@ -526,12 +596,16 @@ export function MagicInput({
         <div className="relative flex items-center gap-1">
           {/* Recipient dropdown button */}
           <button
+            ref={recipientBtnRef}
             type="button"
-            onClick={() => setRecipientMenuOpen((o) => !o)}
+            onClick={() => {
+              setVisibilityMenuOpen(false);
+              setRecipientMenuOpen((o) => !o);
+            }}
             className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
             style={{
-              background: 'var(--surface-chip)',
-              border: '1px solid var(--border-subtle)',
+              background: recipientMenuOpen ? modeTheme.softTintRgba : 'var(--surface-chip)',
+              border: `1px solid ${recipientMenuOpen ? `${modeTheme.accentHex}70` : 'var(--border-subtle)'}`,
             }}
           >
             {selectedRecipient.kind === 'self' ? (
@@ -550,26 +624,31 @@ export function MagicInput({
                   ? 'Team SWM'
                   : selectedRecipient.handle}
             </span>
-            <ChevronDown size={11} className="opacity-65" />
+            <ChevronDown size={11} className={cn('opacity-65 transition-transform', recipientMenuOpen && 'rotate-180')} />
           </button>
 
-          {/* Visibility pill */}
+          {/* Visibility dropdown button */}
           <button
+            ref={visibilityBtnRef}
             type="button"
-            onClick={cycleVisibility}
-            title={`${visInfo.label}: ${visInfo.hint} (click to cycle)`}
-            className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition hover:opacity-90"
+            onClick={() => {
+              setRecipientMenuOpen(false);
+              setVisibilityMenuOpen((o) => !o);
+            }}
+            title={`${visInfo.label}: ${visInfo.hint} (click to choose)`}
+            className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition hover:opacity-95"
             style={{
               background:
-                visibility === 'private'
+                visibility === 'private' && !visibilityMenuOpen
                   ? 'var(--surface-chip)'
                   : `${modeTheme.accentHex}22`,
-              border: `1px solid ${visibility === 'private' ? 'var(--border-subtle)' : `${modeTheme.accentHex}55`}`,
-              color: visibility === 'private' ? 'var(--text-muted)' : modeTheme.accentHex,
+              border: `1px solid ${visibility === 'private' && !visibilityMenuOpen ? 'var(--border-subtle)' : `${modeTheme.accentHex}66`}`,
+              color: visibility === 'private' && !visibilityMenuOpen ? 'var(--text-secondary)' : modeTheme.accentHex,
             }}
           >
             {VisIcon ? <VisIcon size={10} /> : <Eye size={10} />}
             <span>{visInfo.label}</span>
+            <ChevronDown size={10} className={cn('opacity-65 transition-transform', visibilityMenuOpen && 'rotate-180')} />
           </button>
 
           {/* DropShelf toggle */}
@@ -592,67 +671,140 @@ export function MagicInput({
             {attachedFiles.length > 0 && <span>{attachedFiles.length}</span>}
           </button>
 
-          {/* Recipient Popover */}
-          <AnimatePresence>
-            {recipientMenuOpen && (
-              <motion.div
-                initial={{ opacity: 0, y: 6, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 6, scale: 0.96 }}
-                transition={SPRING_COZY}
-                className="cozy-scroll absolute bottom-8 left-0 z-50 max-h-52 w-60 overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
-                style={{
-                  background: 'rgba(12, 15, 28, 0.98)',
-                  border: `1px solid ${modeTheme.accentHex}44`,
-                }}
-              >
-                <div className="font-mono-axiom px-2 py-1 text-[9px] uppercase tracking-[0.16em] text-[var(--text-muted)]">
-                  Route To Recipient
-                </div>
-                {recipientOptions.map((opt) => {
-                  const isSelected =
-                    opt.ref.kind === selectedRecipient.kind &&
-                    opt.ref.handle === selectedRecipient.handle;
-                  return (
-                    <button
-                      key={`${opt.ref.kind}:${opt.ref.handle}`}
-                      type="button"
-                      onClick={() => {
-                        onChangeRecipient(opt.ref);
-                        if (opt.ref.kind !== 'self' && visibility === 'private') {
-                          onChangeVisibility('team_swm');
-                        }
-                        setRecipientMenuOpen(false);
-                      }}
-                      className={cn(
-                        'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
-                        isSelected
-                          ? 'font-semibold text-[var(--text-primary)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-chip)]',
-                      )}
-                      style={
-                        isSelected
-                          ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
-                          : undefined
-                      }
-                    >
-                      <span className="truncate">
-                        {opt.ref.displayName || opt.ref.handle}{' '}
-                        {opt.ref.kind !== 'self' && opt.ref.kind !== 'team' && (
-                          <span className="font-mono-axiom text-[10px] opacity-70">
-                            {opt.ref.handle}
+          {/* Portaled Recipient Popover (always above every layer) */}
+          {typeof document !== 'undefined' &&
+            createPortal(
+              <AnimatePresence>
+                {recipientMenuOpen && (
+                  <motion.div
+                    ref={recipientMenuRef}
+                    initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                    transition={SPRING_COZY}
+                    className="cozy-scroll fixed z-[9999] max-h-52 overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                    style={{
+                      top: recipientCoords.top,
+                      left: recipientCoords.left,
+                      width: recipientCoords.width,
+                      background: 'rgba(11, 14, 26, 0.99)',
+                      border: `1px solid ${modeTheme.accentHex}66`,
+                      boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                    }}
+                  >
+                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-[var(--text-muted)]">
+                      Route To Recipient
+                    </div>
+                    {recipientOptions.map((opt) => {
+                      const isSelected =
+                        opt.ref.kind === selectedRecipient.kind &&
+                        opt.ref.handle === selectedRecipient.handle;
+                      return (
+                        <button
+                          key={`${opt.ref.kind}:${opt.ref.handle}`}
+                          type="button"
+                          onClick={() => {
+                            onChangeRecipient(opt.ref);
+                            if (opt.ref.kind !== 'self' && visibility === 'private') {
+                              onChangeVisibility('team_swm');
+                            }
+                            setRecipientMenuOpen(false);
+                          }}
+                          className={cn(
+                            'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
+                            isSelected
+                              ? 'font-semibold text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-chip)] hover:text-white',
+                          )}
+                          style={
+                            isSelected
+                              ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
+                              : undefined
+                          }
+                        >
+                          <span className="truncate">
+                            {opt.ref.displayName || opt.ref.handle}{' '}
+                            {opt.ref.kind !== 'self' && opt.ref.kind !== 'team' && (
+                              <span className="font-mono-axiom text-[10px] opacity-70">
+                                {opt.ref.handle}
+                              </span>
+                            )}
                           </span>
-                        )}
-                      </span>
-                      <span className="font-mono-axiom ml-2 shrink-0 rounded-md bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] opacity-80">
-                        {opt.badge}
-                      </span>
-                    </button>
-                  );
-                })}
-              </motion.div>
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded-md bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] opacity-85">
+                            {opt.badge}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>,
+              document.body,
             )}
-          </AnimatePresence>
+
+          {/* Portaled Visibility / DKG Layer Popover */}
+          {typeof document !== 'undefined' &&
+            createPortal(
+              <AnimatePresence>
+                {visibilityMenuOpen && (
+                  <motion.div
+                    ref={visibilityMenuRef}
+                    initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                    transition={SPRING_COZY}
+                    className="fixed z-[9999] rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                    style={{
+                      top: visibilityCoords.top,
+                      left: visibilityCoords.left,
+                      width: visibilityCoords.width,
+                      background: 'rgba(11, 14, 26, 0.99)',
+                      border: `1px solid ${modeTheme.accentHex}66`,
+                      boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                    }}
+                  >
+                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-[var(--text-muted)]">
+                      DKG Storage & Sync Layer
+                    </div>
+                    {VISIBILITY_OPTIONS.map((opt) => {
+                      const Icon = opt.icon;
+                      const isSelected = opt.value === visibility;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            onChangeVisibility(opt.value);
+                            setVisibilityMenuOpen(false);
+                          }}
+                          className={cn(
+                            'flex w-full cursor-pointer items-start gap-2 rounded-xl px-2.5 py-2 text-left transition',
+                            isSelected
+                              ? 'text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-chip)] hover:text-white',
+                          )}
+                          style={
+                            isSelected
+                              ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
+                              : undefined
+                          }
+                        >
+                          <Icon size={13} className="mt-0.5 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between text-xs font-bold">
+                              <span>{opt.label}</span>
+                              {isSelected && <Check size={11} />}
+                            </div>
+                            <p className="font-mono-axiom text-[9px] opacity-75">{opt.hint}</p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>,
+              document.body,
+            )}
         </div>
 
         <div className="flex items-center gap-1">

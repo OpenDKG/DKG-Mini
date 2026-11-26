@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Clipboard,
@@ -28,6 +29,7 @@ interface ClipboardChipProps {
   history: ClipboardEntry[];
   onHistoryChange: (entries: ClipboardEntry[]) => void;
   onQuickAction: (action: 'summarize' | 'translate' | 'sticky' | 'send', text: string) => void;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 export function ClipboardChip({
@@ -38,11 +40,51 @@ export function ClipboardChip({
   history,
   onHistoryChange,
   onQuickAction,
+  onPopoverOpenChange,
 }: ClipboardChipProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [filteredNotice, setFilteredNotice] = useState(false);
   const lastSeenRef = useRef<string>('');
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [popoverCoords, setPopoverCoords] = useState<{ top: number; left: number; width: number }>({
+    top: 120,
+    left: 16,
+    width: 380,
+  });
   const modeTheme = resolveModeTheme(activeMode, customization);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(popoverOpen);
+  }, [popoverOpen, onPopoverOpenChange]);
+
+  useLayoutEffect(() => {
+    if (!popoverOpen || !barRef.current || typeof window === 'undefined') return;
+    const rect = barRef.current.getBoundingClientRect();
+    const width = Math.min(rect.width, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const top = spaceBelow >= 180 ? rect.bottom + 6 : Math.max(8, rect.top - 220);
+    setPopoverCoords({ top, left, width });
+  }, [popoverOpen]);
+
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (popoverRef.current?.contains(target) || barRef.current?.contains(target)) return;
+      setPopoverOpen(false);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setPopoverOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [popoverOpen]);
 
   const checkClipboard = useCallback(async () => {
     const raw = await readTauriClipboardText();
@@ -96,6 +138,7 @@ export function ClipboardChip({
 
   return (
     <div
+      ref={barRef}
       className="relative"
       onMouseEnter={() => {
         void checkClipboard();
@@ -179,20 +222,27 @@ export function ClipboardChip({
         </div>
       </div>
 
-      {/* 20-item History Popover */}
-      <AnimatePresence>
-        {popoverOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -4, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -4, scale: 0.97 }}
-            transition={SPRING_COZY}
-            className="cozy-scroll absolute right-0 left-0 z-50 mt-1.5 max-h-56 overflow-y-auto rounded-2xl p-2 shadow-2xl backdrop-blur-2xl"
-            style={{
-              background: 'rgba(11, 14, 26, 0.98)',
-              border: `1px solid ${modeTheme.accentHex}55`,
-            }}
-          >
+      {/* 20-item History Popover (portaled above all layers) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {popoverOpen && (
+              <motion.div
+                ref={popoverRef}
+                initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                transition={SPRING_COZY}
+                className="cozy-scroll fixed z-[9999] max-h-56 overflow-y-auto rounded-2xl p-2 shadow-2xl backdrop-blur-2xl"
+                style={{
+                  top: popoverCoords.top,
+                  left: popoverCoords.left,
+                  width: popoverCoords.width,
+                  background: 'rgba(11, 14, 26, 0.99)',
+                  border: `1px solid ${modeTheme.accentHex}66`,
+                  boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                }}
+              >
             <div className="mb-1.5 flex items-center justify-between px-1">
               <span className="font-mono-axiom text-[9px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                 Smart Clipboard History ({history.length}/20 · secrets filtered)
@@ -241,8 +291,10 @@ export function ClipboardChip({
               </div>
             )}
           </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
         )}
-      </AnimatePresence>
     </div>
   );
 }
