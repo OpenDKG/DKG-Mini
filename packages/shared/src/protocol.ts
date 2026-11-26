@@ -159,6 +159,53 @@ export const ParseIntentResultSchema = z.object({
 });
 export type ParseIntentResult = z.infer<typeof ParseIntentResultSchema>;
 
+export const AiAssistActionSchema = z.enum([
+  'draft',
+  'improve',
+  'shorten',
+  'expand',
+  'translate',
+  'checklist',
+  'reply',
+  'sticky',
+  'reminder',
+  'handoff',
+  'custom',
+]);
+export type AiAssistAction = z.infer<typeof AiAssistActionSchema>;
+
+export const AiAssistToneSchema = z.enum([
+  'concise',
+  'professional',
+  'friendly',
+  'technical',
+  'casual',
+]);
+export type AiAssistTone = z.infer<typeof AiAssistToneSchema>;
+
+export const AiAssistRequestSchema = z.object({
+  mode: WorkspaceModeSchema,
+  action: AiAssistActionSchema.default('draft'),
+  prompt: z.string().min(1).max(4000),
+  currentTitle: z.string().max(300).optional(),
+  currentBody: z.string().max(8000).optional(),
+  context: z.string().max(4000).optional(),
+  tone: AiAssistToneSchema.default('concise'),
+  targetLanguage: z.string().max(48).optional(),
+});
+export type AiAssistRequest = z.infer<typeof AiAssistRequestSchema>;
+
+export const AiAssistResponseSchema = z.object({
+  title: z.string().optional(),
+  subject: z.string().optional(),
+  text: z.string().min(1),
+  checklist: z.array(ChecklistStepSchema).optional(),
+  stickyColor: StickyMetaSchema.shape.color.optional(),
+  dueAt: z.string().optional(),
+  providerUsed: z.string(),
+});
+export type AiAssistResponse = z.infer<typeof AiAssistResponseSchema>;
+
 export const InboxAckRequestSchema = z.object({
   actorId: z.string().min(1),
   status: z.enum(['accepted', 'running', 'done', 'failed']),
