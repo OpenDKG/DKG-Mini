@@ -3,6 +3,7 @@ import type {
   AddContactRequest,
   AiAssistRequest,
   AiAssistResponse,
+  BlackboxStatus,
   ClipboardEntry,
   CreateItemRequest,
   DaemonWsEvent,
@@ -10,6 +11,9 @@ import type {
   EmailAccountStatus,
   EmailMessage,
   EmailProviderPreset,
+  GuardMode,
+  GuardScanResult,
+  GuardSource,
   HandoffRun,
   InboxAckRequest,
   OtpRequestResponse,
@@ -17,6 +21,7 @@ import type {
   ParseIntentResult,
   RegisterAgentRequest,
   SandboxPolicy,
+  SecurityEvent,
   StagedAttachment,
   UpdateItemRequest,
   WorkspaceItem,
@@ -54,6 +59,7 @@ export interface DaemonSettings {
   dkgApiUrl?: string;
   dkgContextGraphId?: string;
   autoAcceptTrustedHandoffs?: boolean;
+  guardMode?: GuardMode;
   [key: string]: unknown;
 }
 
@@ -429,6 +435,35 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }).then((r) => (r.message ?? r) as EmailMessage),
+
+  // v0.5 Umanitek Blackbox Guard
+  getSecurityStatus: (): Promise<BlackboxStatus> =>
+    apiFetch<{ status: BlackboxStatus } | BlackboxStatus>('/api/security/status').then((r) =>
+      'status' in r ? r.status : r,
+    ),
+
+  getSecurityEvents: (limit = 30): Promise<SecurityEvent[]> =>
+    apiFetch<{ events: SecurityEvent[] } | SecurityEvent[]>(
+      `/api/security/events?limit=${encodeURIComponent(String(limit))}`,
+    ).then((r) => (Array.isArray(r) ? r : r.events ?? [])),
+
+  scanWithBlackbox: (payload: {
+    text: string;
+    source?: GuardSource;
+    trustLevel?: string;
+  }): Promise<GuardScanResult> =>
+    apiFetch<{ scan: GuardScanResult } | { result: GuardScanResult } | GuardScanResult>(
+      '/api/security/scan',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ).then((r) => ('scan' in r ? r.scan : 'result' in r ? r.result : r)),
+
+  clearSecurityEvents: () =>
+    apiFetch<{ cleared?: boolean; deletedCount?: number }>('/api/security/events', {
+      method: 'DELETE',
+    }),
 };
 
 export function connectDaemonWs(

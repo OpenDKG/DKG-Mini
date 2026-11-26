@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Reply,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -146,6 +147,7 @@ export function MessageWorkspace({
   const [composeAiProvider, setComposeAiProvider] = useState<string | null>(null);
   const [composeAiLoading, setComposeAiLoading] = useState(false);
   const [composeAiError, setComposeAiError] = useState<string | null>(null);
+  const [composeGuardWarning, setComposeGuardWarning] = useState<string | null>(null);
   const [swmAiReplyingId, setSwmAiReplyingId] = useState<string | null>(null);
 
   const theme = MODE_THEMES.message;
@@ -245,6 +247,7 @@ export function MessageWorkspace({
       onMailAccountChange?.(next);
       setEmails([]);
       setComposeOpen(false);
+      setComposeGuardWarning(null);
       setMailNotice('Disconnected email account.');
     } catch (err) {
       setMailError(err instanceof Error ? err.message : 'Failed to disconnect account');
@@ -270,6 +273,7 @@ export function MessageWorkspace({
       setReplyContext(undefined);
       setComposeAiProvider(null);
       setComposeAiError(null);
+      setComposeGuardWarning(null);
       setMailNotice(`Sent email to ${sent.to}`);
       setTimeout(() => setMailNotice(null), 2800);
     } catch (err) {
@@ -292,6 +296,7 @@ export function MessageWorkspace({
       ),
     );
     setComposeAiError(null);
+    setComposeGuardWarning(null);
     setComposeOpen(true);
   };
 
@@ -310,6 +315,7 @@ export function MessageWorkspace({
     setComposeBody('');
     setReplyContext(ctx);
     setComposeAiError(null);
+    setComposeGuardWarning(null);
     setComposeAiLoading(true);
     setComposeOpen(true);
 
@@ -333,6 +339,7 @@ export function MessageWorkspace({
       }
       setComposeBody(res.text);
       setComposeAiProvider(res.providerUsed);
+      setComposeGuardWarning(res.guardWarning ?? null);
     } catch (err) {
       setComposeAiError(err instanceof Error ? err.message : 'AI Reply failed');
     } finally {
@@ -643,6 +650,7 @@ export function MessageWorkspace({
                         setReplyContext(undefined);
                         setComposeAiError(null);
                       }
+                      setComposeGuardWarning(null);
                       setComposeOpen((o) => !o);
                     }}
                     className={cn(
@@ -691,6 +699,7 @@ export function MessageWorkspace({
                           setComposeOpen(false);
                           setReplyContext(undefined);
                           setComposeAiError(null);
+                          setComposeGuardWarning(null);
                         }}
                         className="cursor-pointer text-[10px] text-slate-400 hover:text-white"
                       >
@@ -714,8 +723,20 @@ export function MessageWorkspace({
                           setComposeSubject(res.subject || res.title || composeSubject);
                         }
                         setComposeBody(res.text);
+                        setComposeGuardWarning(res.guardWarning ?? null);
                       }}
                     />
+                    {composeGuardWarning && (
+                      <div className="flex items-start gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/12 px-2.5 py-2 text-[10px] text-amber-200">
+                        <ShieldAlert size={13} className="mt-0.5 shrink-0 text-amber-400" />
+                        <div className="min-w-0 flex-1">
+                          <span className="font-mono-axiom mr-1.5 inline-block rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-200">
+                            Guard Warning
+                          </span>
+                          <span>{composeGuardWarning}</span>
+                        </div>
+                      </div>
+                    )}
                     <input
                       type="email"
                       required

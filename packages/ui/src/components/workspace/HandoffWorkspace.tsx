@@ -7,7 +7,9 @@ import {
   ChevronDown,
   ChevronUp,
   Play,
+  ScanSearch,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   Trash2,
   XCircle,
@@ -16,9 +18,13 @@ import {
   MODE_THEMES,
   type ActorIdentity,
   type AgentRuntime,
+  type GuardMode,
+  type GuardScanResult,
+  type GuardVerdictAction,
   type HandoffRun,
   type WorkspaceItem,
 } from '@dkg-mini/shared';
+import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
 import { AiAssistBar } from './AiAssistBar';
 
@@ -35,6 +41,7 @@ interface HandoffWorkspaceProps {
   runs: HandoffRun[];
   logsByRun: Record<string, HandoffLogLine[]>;
   agents: ActorIdentity[];
+  guardMode?: GuardMode;
   daemonOnline?: boolean;
   onCreateHandoff: (input: {
     targetHandle: string;
@@ -49,6 +56,42 @@ interface HandoffWorkspaceProps {
   onRejectRun: (runId: string) => Promise<void>;
   onDeleteItem: (itemId: string) => Promise<void>;
 }
+
+const GUARD_MODE_LABELS: Record<GuardMode, string> = {
+  strict: 'Strict',
+  hitl: 'HITL',
+  audit: 'Audit',
+};
+
+const SCAN_VERDICT_BADGES: Record<
+  GuardVerdictAction,
+  { label: string; bg: string; fg: string; border: string }
+> = {
+  allow: {
+    label: 'ALLOW',
+    bg: 'rgba(52,211,153,0.16)',
+    fg: '#34d399',
+    border: 'rgba(52,211,153,0.40)',
+  },
+  flag: {
+    label: 'FLAG',
+    bg: 'rgba(56,189,248,0.16)',
+    fg: '#38bdf8',
+    border: 'rgba(56,189,248,0.40)',
+  },
+  quarantine: {
+    label: 'QUARANTINE',
+    bg: 'rgba(251,191,36,0.18)',
+    fg: '#fbbf24',
+    border: 'rgba(251,191,36,0.45)',
+  },
+  block: {
+    label: 'BLOCK',
+    bg: 'rgba(251,113,133,0.18)',
+    fg: '#fb7185',
+    border: 'rgba(251,113,133,0.48)',
+  },
+};
 
 const STATUS_BADGES: Record<
   HandoffRun['status'],
@@ -69,6 +112,7 @@ export function HandoffWorkspace({
   runs,
   logsByRun,
   agents,
+  guardMode = 'strict',
   daemonOnline = true,
   onCreateHandoff,
   onRunHandoff,
@@ -84,14 +128,40 @@ export function HandoffWorkspace({
   const [requireApproval, setRequireApproval] = useState(true);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
 
   const theme = MODE_THEMES.handoff;
 
   const selectedAgent = agents.find((a) => a.handle === targetHandle);
 
+  const handleQuickScan = async () => {
+    const trimmed = instructions.trim();
+    if (!trimmed) return;
+    if (!daemonOnline) {
+      setDispatchError('Daemon offline — start the local sidecar daemon to scan with Blackbox Guard.');
+      return;
+    }
+    setScanning(true);
+    setDispatchError(null);
+    try {
+      const result = await daemonApi.scanWithBlackbox({
+        text: trimmed,
+        source: 'handoff_input',
+      });
+      setScanResult(result);
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : 'Blackbox scan failed');
+    } finally {
+      setScanning(false);
+    }
+  };
+
   const handleDispatch = async () => {
     if (!instructions.trim()) return;
     setSubmitting(true);
+    setDispatchError(null);
     try {
       await onCreateHandoff({
         targetHandle,
@@ -102,10 +172,15 @@ export function HandoffWorkspace({
         requireApproval,
       });
       setInstructions('');
+      setScanResult(null);
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : 'Failed to dispatch handoff');
     } finally {
       setSubmitting(false);
     }
   };
+
+  const scanVerdictBadge = scanResult ? SCAN_VERDICT_BADGES[scanResult.action] : null;
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -142,7 +217,27 @@ export function HandoffWorkspace({
             </select>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300"
+              title="Active Umanitek Blackbox Guard mode"
+            >
+              <ShieldCheck size={10} />
+              <span>Blackbox: {GUARD_MODE_LABELS[guardMode]}</span>
+            </span>
+
+            <button
+              type="button"
+              disabled={!instructions.trim() || scanning}
+              onClick={() => void handleQuickScan()}
+              title="Scan instructions with Umanitek Blackbox Guard"
+              className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+              style={{ border: '1px solid var(--border-subtle)' }}
+            >
+              <ScanSearch size={10} />
+              <span>{scanning ? 'Scanning…' : 'Scan'}</span>
+            </button>
+
             <label className="font-mono-axiom flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
               <span>maxSteps:</span>
               <input
@@ -174,11 +269,75 @@ export function HandoffWorkspace({
         <textarea
           rows={2}
           value={instructions}
-          onChange={(e) => setInstructions(e.target.value)}
+          onChange={(e) => {
+            setInstructions(e.target.value);
+            if (dispatchError) setDispatchError(null);
+            if (scanResult) setScanResult(null);
+          }}
           placeholder="Delegate instructions (e.g. Run unit tests & summarize failures)…"
           className="mt-2 w-full resize-none rounded-xl bg-[var(--surface-input)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           style={{ border: '1px solid var(--border-subtle)' }}
         />
+
+        {scanResult && scanVerdictBadge && (
+          <div
+            className="mt-2 rounded-xl p-2"
+            style={{
+              background: '#111216',
+              border: `1px solid ${scanVerdictBadge.border}`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="font-mono-axiom rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider"
+                  style={{ background: scanVerdictBadge.bg, color: scanVerdictBadge.fg }}
+                >
+                  {scanVerdictBadge.label}
+                </span>
+                <span className="font-mono-axiom text-[10px] font-semibold text-slate-300">
+                  Risk {scanResult.riskScore}/100
+                </span>
+              </div>
+              <span className="font-mono-axiom text-[9px] text-slate-400">
+                {scanResult.engineUsed}
+              </span>
+            </div>
+            {scanResult.findings.length === 0 ? (
+              <p className="font-mono-axiom mt-1 text-[10px] text-emerald-400">
+                Blackbox scan passed with no findings.
+              </p>
+            ) : (
+              <div className="mt-1 space-y-1">
+                {scanResult.findings.map((finding, idx) => (
+                  <div
+                    key={`${finding.ruleId}-${idx}`}
+                    className="rounded-lg bg-white/[0.03] px-2 py-1 text-[10px] text-slate-300"
+                  >
+                    <span className="font-mono-axiom font-semibold text-amber-300">
+                      [{finding.severity}] {finding.ruleId}:
+                    </span>{' '}
+                    {finding.message}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {dispatchError && (
+          <div className="mt-2 flex items-start gap-1.5 rounded-xl border border-rose-400/45 bg-rose-500/15 p-2 text-[11px] text-rose-200">
+            <ShieldAlert size={14} className="mt-0.5 shrink-0 text-rose-400" />
+            <div className="min-w-0 flex-1">
+              {dispatchError.includes('BLACKBOX_BLOCKED') && (
+                <span className="font-mono-axiom mr-1.5 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
+                  Blackbox Guard Blocked
+                </span>
+              )}
+              <span>{dispatchError}</span>
+            </div>
+          </div>
+        )}
 
         <div className="mt-2">
           <AiAssistBar
@@ -291,9 +450,14 @@ export function HandoffWorkspace({
                 {/* HITL Approval Prompt */}
                 {run?.status === 'awaiting_approval' && (
                   <div className="mt-2.5 rounded-xl border border-amber-400/40 bg-amber-400/10 p-2.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-amber-300">
                       <ShieldAlert size={13} />
                       <span>Human Approval Required</span>
+                      {run.requiresApprovalReason?.toLowerCase().includes('blackbox guard') && (
+                        <span className="font-mono-axiom rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-200">
+                          Blackbox Guard
+                        </span>
+                      )}
                     </div>
                     {run.requiresApprovalReason && (
                       <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
@@ -321,12 +485,34 @@ export function HandoffWorkspace({
                   </div>
                 )}
 
-                {run?.lastError && (
-                  <div className="mt-2 flex items-start gap-1.5 rounded-xl bg-rose-500/15 p-2 text-[11px] text-rose-300">
-                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                    <span>{run.lastError}</span>
-                  </div>
-                )}
+                {run?.lastError && (() => {
+                  const isBlackboxError =
+                    run.lastError.includes('BLACKBOX_BLOCKED') ||
+                    run.lastError.toLowerCase().includes('blackbox guard');
+                  return (
+                    <div
+                      className={
+                        isBlackboxError
+                          ? 'mt-2 flex items-start gap-1.5 rounded-xl border border-rose-400/45 bg-rose-500/15 p-2 text-[11px] text-rose-200'
+                          : 'mt-2 flex items-start gap-1.5 rounded-xl bg-rose-500/15 p-2 text-[11px] text-rose-300'
+                      }
+                    >
+                      {isBlackboxError ? (
+                        <ShieldAlert size={13} className="mt-0.5 shrink-0 text-rose-400" />
+                      ) : (
+                        <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        {isBlackboxError && (
+                          <span className="font-mono-axiom mr-1.5 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
+                            Blackbox Guard
+                          </span>
+                        )}
+                        <span>{run.lastError}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Run / Logs footer */}
                 <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">

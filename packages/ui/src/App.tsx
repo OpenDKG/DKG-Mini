@@ -38,6 +38,7 @@ import {
   type ChecklistStep,
   type ClipboardEntry,
   type DkgStatus,
+  type GuardMode,
   type HandoffRun,
   type MicroToolResult,
   type RecipientRef,
@@ -157,6 +158,7 @@ export function App() {
   const [localAgents, setLocalAgents] = useState<ActorIdentity[]>([]);
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
   const [dkgStatus, setDkgStatus] = useState<DkgStatus | null>(null);
+  const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
   const [wsNonce, setWsNonce] = useState(0);
 
@@ -448,6 +450,7 @@ export function App() {
         fetchedDkg,
         fetchedStaging,
         fetchedClipboard,
+        fetchedSettings,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
@@ -457,9 +460,13 @@ export function App() {
         daemonApi.getDkgStatus().catch(() => null),
         daemonApi.getStaging().catch(() => []),
         daemonApi.getClipboardHistory().catch(() => []),
+        daemonApi.getSettings().catch(() => null),
       ]);
 
       if (health.ok) setDaemonOnline(true);
+      if (fetchedSettings?.guardMode) {
+        setGuardMode(fetchedSettings.guardMode);
+      }
       setItems(fetchedItems);
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
@@ -591,6 +598,16 @@ export function App() {
           }
           case 'mail_synced':
             setMailSyncNonce((n) => n + 1);
+            break;
+          case 'security_event':
+            if (event.event.action === 'block') {
+              flashMood('error', 3000);
+              playChimeIfAllowed(playErrorChime);
+            } else if (event.event.action === 'quarantine') {
+              flashMood('alert', 3200);
+              playChimeIfAllowed(playAlertChime);
+            }
+            showBanner(`Blackbox Guard ${event.event.action}: ${event.event.summary}`);
             break;
         }
       },
@@ -1933,6 +1950,7 @@ export function App() {
                             ...localAgents,
                             ...contacts.filter((c) => c.kind === 'agent'),
                           ]}
+                          guardMode={guardMode}
                           daemonOnline={daemonOnline}
                           onCreateHandoff={handleCreateHandoff}
                           onRunHandoff={async (itemId) => {
@@ -2226,6 +2244,7 @@ export function App() {
                         await installPrompt.prompt();
                         setInstallPrompt(null);
                       }}
+                      onGuardModeChanged={setGuardMode}
                     />
                   )}
                 </AnimatePresence>

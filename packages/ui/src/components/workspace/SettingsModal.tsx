@@ -24,6 +24,7 @@ import {
   OPENDKG_LINKS,
   type ActorIdentity,
   type DkgStatus,
+  type GuardMode,
   type IconShape,
   type SandboxPolicy,
   type UiCustomization,
@@ -43,6 +44,7 @@ import {
   resolveModeTheme,
   SPRING_COZY,
 } from '../../lib/theme';
+import { SecurityGuardCard } from './SecurityGuardCard';
 
 interface SettingsModalProps {
   open: boolean;
@@ -61,6 +63,7 @@ interface SettingsModalProps {
   onSyncDkg: () => Promise<void>;
   onReconnectDaemon: () => void;
   onInstallPwa: () => Promise<void>;
+  onGuardModeChanged?: (mode: GuardMode) => void;
 }
 
 const SHAPE_LABELS: Record<IconShape, string> = {
@@ -87,6 +90,7 @@ export function SettingsModal({
   onSyncDkg,
   onReconnectDaemon,
   onInstallPwa,
+  onGuardModeChanged,
 }: SettingsModalProps) {
   const [daemonUrl, setDaemonUrl] = useState(() => getConfiguredDaemonUrl());
   const [bearerToken, setBearerToken] = useState(() => getConfiguredBearerToken());
@@ -465,7 +469,13 @@ export function SettingsModal({
             )}
           </div>
 
-          {/* Sandbox Policy Summary */}
+          {/* Umanitek Blackbox Guard + Sandbox Policy Summary */}
+          <SecurityGuardCard
+            daemonOnline={daemonOnline}
+            accentHex={modeTheme.accentHex}
+            onGuardModeChanged={onGuardModeChanged}
+          />
+
           <div
             className="rounded-2xl p-3"
             style={{

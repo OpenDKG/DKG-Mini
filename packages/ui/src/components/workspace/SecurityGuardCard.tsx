@@ -1,0 +1,473 @@
+import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  RefreshCw,
+  ScanSearch,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
+import type {
+  BlackboxStatus,
+  GuardMode,
+  GuardScanResult,
+  GuardVerdictAction,
+  SecurityEvent,
+} from '@dkg-mini/shared';
+import { daemonApi } from '../../lib/api';
+import { cn } from '../../lib/cn';
+
+interface SecurityGuardCardProps {
+  daemonOnline: boolean;
+  accentHex?: string;
+  onGuardModeChanged?: (mode: GuardMode) => void;
+}
+
+const GUARD_MODES: Array<{ value: GuardMode; label: string; hint: string }> = [
+  {
+    value: 'strict',
+    label: 'Strict',
+    hint: 'Blocks high-risk handoffs & drops; quarantines suspicious external context.',
+  },
+  {
+    value: 'hitl',
+    label: 'HITL',
+    hint: 'Quarantines flagged threats for human approval; hard sandbox rules always block.',
+  },
+  {
+    value: 'audit',
+    label: 'Audit',
+    hint: 'Flags & logs findings without blocking; hard sandbox rules always block.',
+  },
+];
+
+const VERDICT_STYLES: Record<
+  GuardVerdictAction,
+  { label: string; bg: string; fg: string; border: string }
+> = {
+  allow: {
+    label: 'ALLOW',
+    bg: 'rgba(52, 211, 153, 0.16)',
+    fg: '#34d399',
+    border: 'rgba(52, 211, 153, 0.40)',
+  },
+  flag: {
+    label: 'FLAG',
+    bg: 'rgba(56, 189, 248, 0.16)',
+    fg: '#38bdf8',
+    border: 'rgba(56, 189, 248, 0.40)',
+  },
+  quarantine: {
+    label: 'QUARANTINE',
+    bg: 'rgba(251, 191, 36, 0.18)',
+    fg: '#fbbf24',
+    border: 'rgba(251, 191, 36, 0.45)',
+  },
+  block: {
+    label: 'BLOCK',
+    bg: 'rgba(251, 113, 133, 0.18)',
+    fg: '#fb7185',
+    border: 'rgba(251, 113, 133, 0.48)',
+  },
+};
+
+export function SecurityGuardCard({
+  daemonOnline,
+  accentHex = '#34d399',
+  onGuardModeChanged,
+}: SecurityGuardCardProps) {
+  const [status, setStatus] = useState<BlackboxStatus | null>(null);
+  const [mode, setMode] = useState<GuardMode>('strict');
+  const [savingMode, setSavingMode] = useState(false);
+  const [events, setEvents] = useState<SecurityEvent[]>([]);
+  const [eventsOpen, setEventsOpen] = useState(false);
+  const [loadingEvents, setLoadingEvents] = useState(false);
+
+  const [scanInput, setScanInput] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadGuardState = useCallback(async () => {
+    if (!daemonOnline) return;
+    setLoadingEvents(true);
+    try {
+      const [nextStatus, nextEvents] = await Promise.all([
+        daemonApi.getSecurityStatus(),
+        daemonApi.getSecurityEvents(30),
+      ]);
+      setStatus(nextStatus);
+      if (nextStatus.mode) {
+        setMode(nextStatus.mode);
+      }
+      setEvents(nextEvents);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Blackbox Guard status');
+    } finally {
+      setLoadingEvents(false);
+    }
+  }, [daemonOnline]);
+
+  useEffect(() => {
+    void loadGuardState();
+  }, [loadGuardState]);
+
+  const handleModeChange = async (nextMode: GuardMode) => {
+    setMode(nextMode);
+    onGuardModeChanged?.(nextMode);
+    if (!daemonOnline) return;
+    setSavingMode(true);
+    setError(null);
+    try {
+      await daemonApi.updateSettings({ guardMode: nextMode });
+      setStatus((prev) => (prev ? { ...prev, mode: nextMode } : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update guard mode');
+    } finally {
+      setSavingMode(false);
+    }
+  };
+
+  const handleScan = async () => {
+    const trimmed = scanInput.trim();
+    if (!trimmed) return;
+    if (!daemonOnline) {
+      setError('Daemon offline — start the local sidecar daemon to run Blackbox scans.');
+      return;
+    }
+    setScanning(true);
+    setError(null);
+    try {
+      const result = await daemonApi.scanWithBlackbox({
+        text: trimmed,
+        source: 'manual_scan',
+      });
+      setScanResult(result);
+      void loadGuardState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Blackbox scan failed');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleScanKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void handleScan();
+    }
+  };
+
+  const handleClearEvents = async () => {
+    if (!daemonOnline) return;
+    setError(null);
+    try {
+      await daemonApi.clearSecurityEvents();
+      setEvents([]);
+      await loadGuardState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear security events');
+    }
+  };
+
+  const activeModeMeta = GUARD_MODES.find((m) => m.value === mode) ?? GUARD_MODES[0];
+  const verdictStyle = scanResult ? VERDICT_STYLES[scanResult.action] : null;
+
+  return (
+    <div
+      className="rounded-2xl p-3"
+      style={{
+        background: '#17181f',
+        border: '1px solid rgba(255, 255, 255, 0.08)',
+      }}
+    >
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-xs font-bold text-white">
+          <ShieldCheck size={14} style={{ color: accentHex }} />
+          <span>Umanitek Blackbox Guard</span>
+        </span>
+
+        <div className="flex items-center gap-1.5">
+          <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span>Local Active</span>
+          </span>
+          {status?.umanitekCliAvailable && (
+            <span className="font-mono-axiom rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[9px] font-bold text-sky-300">
+              CLI Linked
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Segmented Guard Mode Selector */}
+      <div className="mt-2.5">
+        <div
+          className="grid grid-cols-3 gap-1 rounded-xl p-1"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+          }}
+        >
+          {GUARD_MODES.map((opt) => {
+            const active = mode === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                disabled={savingMode}
+                onClick={() => void handleModeChange(opt.value)}
+                className={cn(
+                  'font-mono-axiom cursor-pointer rounded-lg py-1 text-[10px] font-bold transition disabled:opacity-60',
+                  active
+                    ? 'bg-white text-slate-950 shadow-sm'
+                    : 'text-slate-400 hover:text-white',
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+        <p className="font-mono-axiom mt-1.5 text-[10px] text-slate-400">
+          {activeModeMeta.hint}
+        </p>
+      </div>
+
+      {/* Compact 3-stat strip */}
+      <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+        <div
+          className="rounded-xl px-2.5 py-1.5"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(255, 255, 255, 0.06)',
+          }}
+        >
+          <p className="font-mono-axiom text-[9px] uppercase text-slate-400">Blocked</p>
+          <p className="font-mono-axiom text-xs font-bold text-rose-300">
+            {status?.blockedCount ?? 0}
+          </p>
+        </div>
+        <div
+          className="rounded-xl px-2.5 py-1.5"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(255, 255, 255, 0.06)',
+          }}
+        >
+          <p className="font-mono-axiom text-[9px] uppercase text-slate-400">Quarantined</p>
+          <p className="font-mono-axiom text-xs font-bold text-amber-300">
+            {status?.quarantinedCount ?? 0}
+          </p>
+        </div>
+        <div
+          className="rounded-xl px-2.5 py-1.5"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(255, 255, 255, 0.06)',
+          }}
+        >
+          <p className="font-mono-axiom text-[9px] uppercase text-slate-400">Flagged</p>
+          <p className="font-mono-axiom text-xs font-bold text-sky-300">
+            {status?.flaggedCount ?? 0}
+          </p>
+        </div>
+      </div>
+
+      {/* Quick Test Payload Scan */}
+      <div className="mt-2.5">
+        <span className="font-mono-axiom text-[10px] text-slate-400">
+          Test Payload Scan
+        </span>
+        <div className="mt-1 flex items-center gap-1.5">
+          <input
+            type="text"
+            value={scanInput}
+            onChange={(e) => setScanInput(e.target.value)}
+            onKeyDown={handleScanKeyDown}
+            placeholder="Paste text, prompt, or command to inspect…"
+            className="font-mono-axiom flex-1 rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+            style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+          />
+          <button
+            type="button"
+            disabled={!scanInput.trim() || scanning}
+            onClick={() => void handleScan()}
+            className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[10px] font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <ScanSearch size={11} />
+            <span>{scanning ? 'Scanning…' : 'Scan'}</span>
+          </button>
+        </div>
+
+        {!daemonOnline && (
+          <p className="font-mono-axiom mt-1.5 text-[10px] text-amber-300">
+            Daemon offline — live Blackbox scanning & event history require the local daemon.
+          </p>
+        )}
+
+        {error && (
+          <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+            {error}
+          </p>
+        )}
+
+        {scanResult && verdictStyle && (
+          <div
+            className="mt-2 rounded-xl p-2"
+            style={{
+              background: '#111216',
+              border: `1px solid ${verdictStyle.border}`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="font-mono-axiom rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider"
+                  style={{
+                    background: verdictStyle.bg,
+                    color: verdictStyle.fg,
+                  }}
+                >
+                  {verdictStyle.label}
+                </span>
+                <span className="font-mono-axiom text-[10px] font-semibold text-slate-300">
+                  Risk {scanResult.riskScore}/100
+                </span>
+              </div>
+              <span className="font-mono-axiom text-[9px] text-slate-400">
+                {scanResult.engineUsed}
+              </span>
+            </div>
+
+            {scanResult.findings.length === 0 ? (
+              <p className="font-mono-axiom mt-1 text-[10px] text-emerald-400">
+                No threats detected.
+              </p>
+            ) : (
+              <div className="mt-1.5 space-y-1">
+                {scanResult.findings.map((finding, idx) => (
+                  <div
+                    key={`${finding.ruleId}-${idx}`}
+                    className="rounded-lg bg-white/[0.03] px-2 py-1 text-[10px]"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-mono-axiom flex items-center gap-1 font-semibold text-amber-200">
+                        <ShieldAlert size={10} className="shrink-0 text-amber-400" />
+                        <span>{finding.ruleId}</span>
+                      </span>
+                      <span className="font-mono-axiom text-[9px] uppercase text-slate-400">
+                        {finding.severity} · {finding.category}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-slate-300">{finding.message}</p>
+                    {finding.excerpt && (
+                      <p className="font-mono-axiom mt-0.5 truncate text-[9px] text-slate-500">
+                        {finding.excerpt}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Recent Security Events Drawer */}
+      <div className="mt-2.5 border-t border-white/[0.08] pt-2">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setEventsOpen((o) => !o)}
+            className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 text-[10px] font-bold text-slate-200 hover:text-white"
+          >
+            {eventsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            <span>Recent Security Events ({events.length})</span>
+          </button>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={!daemonOnline || loadingEvents}
+              onClick={() => void loadGuardState()}
+              title="Refresh security events"
+              className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-white/[0.12] hover:text-white disabled:opacity-45"
+            >
+              <RefreshCw size={10} className={loadingEvents ? 'animate-spin' : ''} />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              disabled={!daemonOnline || events.length === 0}
+              onClick={() => void handleClearEvents()}
+              title="Clear security events"
+              className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/15 px-2 py-0.5 text-[9px] font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-45"
+            >
+              <Trash2 size={10} />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+
+        {eventsOpen && (
+          <div
+            className="cozy-scroll mt-2 max-h-44 space-y-1.5 overflow-y-auto rounded-xl p-2"
+            style={{
+              background: '#111216',
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+            }}
+          >
+            {events.length === 0 ? (
+              <p className="font-mono-axiom py-2 text-center text-[10px] text-slate-500">
+                No security events recorded.
+              </p>
+            ) : (
+              events.map((ev, idx) => {
+                const evStyle = VERDICT_STYLES[ev.action];
+                return (
+                  <div
+                    key={ev.id ?? `${ev.createdAt}-${idx}`}
+                    className="rounded-lg border border-white/[0.06] bg-[#17181f] px-2 py-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="font-mono-axiom rounded px-1.5 py-0.5 text-[8px] font-bold uppercase"
+                          style={{ background: evStyle.bg, color: evStyle.fg }}
+                        >
+                          {ev.action}
+                        </span>
+                        <span className="font-mono-axiom truncate text-[9px] text-slate-300">
+                          {ev.source}
+                        </span>
+                        <span className="font-mono-axiom text-[9px] uppercase text-slate-500">
+                          {ev.severity}
+                        </span>
+                      </div>
+                      <span className="font-mono-axiom shrink-0 text-[9px] text-slate-500">
+                        {new Date(ev.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                          hour12: false,
+                        })}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[10px] leading-snug text-slate-300">
+                      {ev.summary}
+                    </p>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
