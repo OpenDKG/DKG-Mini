@@ -35,6 +35,7 @@ import {
 } from '@dkg-mini/shared';
 import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { AiAssistBar } from './AiAssistBar';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -78,6 +79,7 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 
 interface MagicInputProps {
   activeMode: WorkspaceMode;
+  daemonOnline?: boolean;
   selfIdentity: ActorIdentity;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
@@ -122,6 +124,7 @@ interface PortalMenuCoords {
 
 export function MagicInput({
   activeMode,
+  daemonOnline = false,
   selfIdentity,
   localAgents,
   contacts,
@@ -147,6 +150,7 @@ export function MagicInput({
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [copiedMicro, setCopiedMicro] = useState(false);
 
   const recipientBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -175,6 +179,7 @@ export function MagicInput({
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pttHeldRef = useRef(false);
   const suppressNextClickRef = useRef(false);
+  const lastInjectedNonceRef = useRef<number | null>(null);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
   const visInfo = VISIBILITY_OPTIONS.find((v) => v.value === visibility) ?? VISIBILITY_OPTIONS[0];
@@ -184,11 +189,13 @@ export function MagicInput({
   const microToolResult = useMemo(() => evaluateMicroTool(text), [text]);
 
   useEffect(() => {
-    if (injectedText?.text) {
+    if (injectedText?.text && injectedText.nonce !== lastInjectedNonceRef.current) {
+      lastInjectedNonceRef.current = injectedText.nonce;
       setText(injectedText.text);
       onTypingChange(true);
     }
-  }, [injectedText, onTypingChange]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [injectedText]);
 
   useEffect(() => {
     return () => {
@@ -211,8 +218,8 @@ export function MagicInput({
   };
 
   useEffect(() => {
-    onPopoverOpenChange?.(recipientMenuOpen || visibilityMenuOpen);
-  }, [recipientMenuOpen, visibilityMenuOpen, onPopoverOpenChange]);
+    onPopoverOpenChange?.(recipientMenuOpen || visibilityMenuOpen || aiPanelOpen);
+  }, [recipientMenuOpen, visibilityMenuOpen, aiPanelOpen, onPopoverOpenChange]);
 
   const computeMenuCoords = (btn: HTMLButtonElement | null, width: number): PortalMenuCoords => {
     if (!btn || typeof window === 'undefined') {
@@ -604,6 +611,38 @@ export function MagicInput({
         </div>
       )}
 
+      {/* Collapsible inline AI Assist mini-panel */}
+      <AnimatePresence>
+        {aiPanelOpen && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            className="mb-2 overflow-hidden"
+          >
+            <AiAssistBar
+              mode={activeMode}
+              daemonOnline={daemonOnline}
+              compact={false}
+              triggerLabel="Magic AI Assist"
+              placeholder="Ask AI to draft, polish, shorten, expand, or translate…"
+              currentBody={text}
+              actions={[
+                { id: 'draft', label: 'Draft', action: 'draft' },
+                { id: 'improve', label: 'Polish', action: 'improve' },
+                { id: 'shorten', label: 'Shorter', action: 'shorten' },
+                { id: 'expand', label: 'Expand', action: 'expand' },
+                { id: 'translate', label: 'Translate', action: 'translate' },
+              ]}
+              onApply={(res) => {
+                setText(res.text);
+                onTypingChange(res.text.trim().length > 0);
+              }}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Textarea */}
       <div className="flex items-start gap-2 px-1">
         <Sparkles
@@ -858,6 +897,21 @@ export function MagicInput({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {/* AI Assist Toggle */}
+          <button
+            type="button"
+            onClick={() => setAiPanelOpen((o) => !o)}
+            title={aiPanelOpen ? 'Hide AI Assist' : 'AI Assist (Draft, Polish, Shorter, Expand, Translate)'}
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition"
+            style={{
+              background: aiPanelOpen ? modeTheme.softTintRgba : 'rgba(255, 255, 255, 0.06)',
+              color: aiPanelOpen ? modeTheme.accentHex : '#cbd5e1',
+              border: `1px solid ${aiPanelOpen ? modeTheme.accentHex : 'rgba(255, 255, 255, 0.08)'}`,
+            }}
+          >
+            <Sparkles size={12} />
+          </button>
+
           {/* Voice TTS Toggle */}
           <button
             type="button"

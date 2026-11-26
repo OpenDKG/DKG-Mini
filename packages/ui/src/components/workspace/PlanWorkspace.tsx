@@ -1,13 +1,16 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
-import { Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { Loader2, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { MODE_THEMES, type ChecklistStep, type WorkspaceItem } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 
 interface PlanWorkspaceProps {
   items: WorkspaceItem[];
+  daemonOnline?: boolean;
+  onCreatePlan?: (title: string, body: string, checklist: ChecklistStep[]) => Promise<void>;
   onUpdateChecklist: (itemId: string, checklist: ChecklistStep[]) => Promise<void>;
   onAnchorVm: (itemId: string) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
@@ -15,12 +18,77 @@ interface PlanWorkspaceProps {
 
 export function PlanWorkspace({
   items,
+  daemonOnline = true,
+  onCreatePlan,
   onUpdateChecklist,
   onAnchorVm,
   onDelete,
 }: PlanWorkspaceProps) {
   const [newSteps, setNewSteps] = useState<Record<string, string>>({});
+  const [generatingStepsId, setGeneratingStepsId] = useState<string | null>(null);
+  const [aiStepsError, setAiStepsError] = useState<string | null>(null);
   const theme = MODE_THEMES.plan;
+
+  const normalizeStepsFromText = (text: string, prefix: string): ChecklistStep[] => {
+    const lines = text
+      .split(/\n|;|•/)
+      .map((s) => s.replace(/^\s*(?:\d+[.)]|[-*])\s*/, '').trim())
+      .filter((s) => s.length > 0);
+    return lines.map((line, idx) => ({
+      id: `${prefix}_${Date.now().toString(36)}_${idx}`,
+      text: line,
+      done: false,
+    }));
+  };
+
+  const handleAiStepsForPlan = async (item: WorkspaceItem) => {
+    if (generatingStepsId) return;
+    setAiStepsError(null);
+    setGeneratingStepsId(item.id);
+    try {
+      const existingSteps = item.checklist ?? [];
+      const customHint = (newSteps[item.id] ?? '').trim();
+      const res = await invokeAiAssist(
+        {
+          mode: 'plan',
+          action: 'checklist',
+          prompt: (
+            customHint ||
+            `Generate 3-5 additional actionable checklist steps for "${item.title}" without repeating existing steps.`
+          ).slice(0, 4000),
+          currentTitle: item.title.slice(0, 300),
+          currentBody: existingSteps
+            .map((s, i) => `${i + 1}. ${s.text}`)
+            .join('\n')
+            .slice(0, 8000),
+          context: item.body?.slice(0, 4000),
+          tone: 'concise',
+        },
+        daemonOnline,
+      );
+
+      const generated: ChecklistStep[] =
+        res.checklist && res.checklist.length > 0
+          ? res.checklist.map((s, idx) => ({
+              id: `step_${Date.now().toString(36)}_${idx}`,
+              text: s.text,
+              done: false,
+            }))
+          : normalizeStepsFromText(res.text, 'step');
+
+      if (generated.length > 0) {
+        const existingLower = new Set(existingSteps.map((s) => s.text.trim().toLowerCase()));
+        const uniqueNew = generated.filter((s) => !existingLower.has(s.text.trim().toLowerCase()));
+        const toAppend = uniqueNew.length > 0 ? uniqueNew : generated;
+        setNewSteps((prev) => ({ ...prev, [item.id]: '' }));
+        await onUpdateChecklist(item.id, [...existingSteps, ...toAppend]);
+      }
+    } catch (err) {
+      setAiStepsError(err instanceof Error ? err.message : 'AI step generation failed');
+    } finally {
+      setGeneratingStepsId(null);
+    }
+  };
 
   const toggleStep = async (item: WorkspaceItem, stepId: string) => {
     playClickTick();
@@ -41,20 +109,45 @@ export function PlanWorkspace({
     await onUpdateChecklist(item.id, next);
   };
 
-  if (items.length === 0) {
-    return (
-      <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
-        <p className="text-xs font-semibold text-[var(--text-primary)]">No active plans yet</p>
-        <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-          Type a multi-step plan in Magic Input to generate interactive checklist cards.
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="flex flex-col gap-2.5">
-      {items.map((item) => {
+      {/* AI Generate Plan bar (always available, even with 0 plans) */}
+      <AiAssistBar
+        mode="plan"
+        daemonOnline={daemonOnline}
+        compact
+        triggerLabel="AI Generate Plan"
+        placeholder="Describe a goal or project to break into checklist steps…"
+        defaultAction="checklist"
+        onApply={async (res) => {
+          if (!onCreatePlan) return;
+          const steps =
+            res.checklist && res.checklist.length > 0
+              ? res.checklist.map((s, idx) => ({
+                  id: s.id || `step_${Date.now().toString(36)}_${idx}`,
+                  text: s.text,
+                  done: Boolean(s.done),
+                }))
+              : normalizeStepsFromText(res.text, 'step');
+          await onCreatePlan(res.title || 'AI Action Plan', res.text, steps);
+        }}
+      />
+
+      {aiStepsError && (
+        <p className="rounded-xl border border-rose-400/35 bg-rose-500/12 px-2.5 py-1.5 text-[11px] text-rose-300">
+          {aiStepsError}
+        </p>
+      )}
+
+      {items.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
+          <p className="text-xs font-semibold text-[var(--text-primary)]">No active plans yet</p>
+          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+            Use AI Generate Plan above or type a multi-step plan in Magic Input.
+          </p>
+        </div>
+      ) : (
+        items.map((item) => {
         const steps = item.checklist ?? [];
         const completedCount = steps.filter((s) => s.done).length;
         const pct = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0;
@@ -185,6 +278,25 @@ export function PlanWorkspace({
               />
               <button
                 type="button"
+                disabled={generatingStepsId === item.id}
+                onClick={() => void handleAiStepsForPlan(item)}
+                title="Generate additional steps with AI"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:opacity-50"
+                style={{
+                  background: 'rgba(255,255,255,0.06)',
+                  color: theme.accentHex,
+                  border: `1px solid ${theme.accentHex}44`,
+                }}
+              >
+                {generatingStepsId === item.id ? (
+                  <Loader2 size={10} className="animate-spin" />
+                ) : (
+                  <Sparkles size={10} />
+                )}
+                <span>AI Steps</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => void addStep(item)}
                 className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg px-2 py-0.5 text-[10px] font-semibold"
                 style={{ background: theme.softTintRgba, color: theme.accentHex }}
@@ -195,7 +307,8 @@ export function PlanWorkspace({
             </div>
           </motion.div>
         );
-      })}
+      })
+      )}
     </div>
   );
 }

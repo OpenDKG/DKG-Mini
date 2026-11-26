@@ -1,6 +1,8 @@
 import type {
   ActorIdentity,
   AddContactRequest,
+  AiAssistRequest,
+  AiAssistResponse,
   ClipboardEntry,
   CreateItemRequest,
   DaemonWsEvent,
@@ -47,6 +49,8 @@ export interface DaemonSettings {
   opencodeUrl?: string;
   ollamaHost?: string;
   ollamaModel?: string;
+  aiProviderApiKey?: string;
+  hasAiApiKey?: boolean;
   dkgApiUrl?: string;
   dkgContextGraphId?: string;
   autoAcceptTrustedHandoffs?: boolean;
@@ -198,6 +202,12 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  aiAssist: (payload: AiAssistRequest): Promise<AiAssistResponse> =>
+    apiFetch<{ result: AiAssistResponse } | AiAssistResponse>('/api/ai/assist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => ('result' in r ? r.result : r)),
 
   getSelfIdentity: () =>
     apiFetch<{ self: ActorIdentity; agents?: ActorIdentity[] }>('/api/identity/self'),

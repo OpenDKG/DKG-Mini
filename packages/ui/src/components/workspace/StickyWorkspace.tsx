@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import { motion } from 'motion/react';
-import { Pin, Plus, Trash2 } from 'lucide-react';
+import { Loader2, Pin, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
   STICKY_COLORS,
   type StickyColor,
@@ -8,11 +9,15 @@ import {
 } from '@dkg-mini/shared';
 import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 
 interface StickyWorkspaceProps {
   items: WorkspaceItem[];
+  daemonOnline?: boolean;
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
+  onUpdateStickyContent?: (id: string, title: string, body: string) => Promise<void>;
   onQuickCreate: (color: StickyColor) => Promise<void>;
+  onCreateAiSticky?: (title: string, body: string, color: StickyColor) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }
 
@@ -20,16 +25,45 @@ const DEFAULT_ROTATIONS = [-2.2, 1.8, -1.2, 2.4, -1.6, 1.4];
 
 export function StickyWorkspace({
   items,
+  daemonOnline = true,
   onUpdateSticky,
+  onUpdateStickyContent,
   onQuickCreate,
+  onCreateAiSticky,
   onDelete,
 }: StickyWorkspaceProps) {
+  const [polishingId, setPolishingId] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
   const sorted = [...items].sort((a, b) => {
     const aPin = a.sticky?.pinned ? 1 : 0;
     const bPin = b.sticky?.pinned ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
     return b.createdAt.localeCompare(a.createdAt);
   });
+
+  const handlePolishSticky = async (item: WorkspaceItem) => {
+    if (!onUpdateStickyContent || polishingId) return;
+    setAiError(null);
+    setPolishingId(item.id);
+    try {
+      const res = await invokeAiAssist(
+        {
+          mode: 'sticky',
+          action: 'improve',
+          prompt: 'Polish and shorten this sticky note so it is punchy and actionable.',
+          currentTitle: item.title.slice(0, 300),
+          currentBody: item.body.slice(0, 8000),
+          tone: 'concise',
+        },
+        daemonOnline,
+      );
+      await onUpdateStickyContent(item.id, res.title || item.title, res.text);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI polish failed');
+    } finally {
+      setPolishingId(null);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -62,6 +96,31 @@ export function StickyWorkspace({
           })}
         </div>
       </div>
+
+      {/* AI Write Sticky bar */}
+      <AiAssistBar
+        mode="sticky"
+        daemonOnline={daemonOnline}
+        compact
+        triggerLabel="AI Write Sticky"
+        placeholder="Describe a quick sticky note (color auto-selected)…"
+        defaultAction="sticky"
+        onApply={async (res) => {
+          if (onCreateAiSticky) {
+            await onCreateAiSticky(
+              res.title || res.text.slice(0, 48),
+              res.text,
+              res.stickyColor ?? 'sun',
+            );
+          }
+        }}
+      />
+
+      {aiError && (
+        <p className="rounded-xl border border-rose-400/35 bg-rose-500/12 px-2.5 py-1.5 text-[11px] text-rose-300">
+          {aiError}
+        </p>
+      )}
 
       {sorted.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
@@ -117,14 +176,32 @@ export function StickyWorkspace({
                     {pinned && <span>Pinned</span>}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void onDelete(item.id)}
-                    title="Remove sticky"
-                    className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:text-rose-500 group-hover:opacity-100"
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    {onUpdateStickyContent && (
+                      <button
+                        type="button"
+                        disabled={polishingId === item.id}
+                        onClick={() => void handlePolishSticky(item)}
+                        title="AI Polish sticky"
+                        className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-75 transition hover:bg-black/20 hover:opacity-100 group-hover:opacity-100 disabled:opacity-50"
+                        style={{ color: palette.accent }}
+                      >
+                        {polishingId === item.id ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={11} />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void onDelete(item.id)}
+                      title="Remove sticky"
+                      className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:text-rose-500 group-hover:opacity-100"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Content */}

@@ -9,6 +9,7 @@ import {
   EyeOff,
   Inbox,
   KeyRound,
+  Loader2,
   LogOut,
   Mail,
   PenSquare,
@@ -16,6 +17,7 @@ import {
   Reply,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User,
 } from 'lucide-react';
@@ -31,6 +33,7 @@ import {
 import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 
 export type MessageWorkspaceTab = 'email' | 'swm';
 
@@ -43,6 +46,7 @@ interface MessageWorkspaceProps {
   onTabChange?: (tab: MessageWorkspaceTab) => void;
   onAckItem: (itemId: string) => Promise<void>;
   onReplyTo: (recipient: RecipientRef) => void;
+  onDraftToMagicInput?: (text: string) => void;
   onDelete: (itemId: string) => Promise<void>;
   onMailAccountChange?: (status: EmailAccountStatus) => void;
 }
@@ -96,6 +100,7 @@ export function MessageWorkspace({
   onTabChange,
   onAckItem,
   onReplyTo,
+  onDraftToMagicInput,
   onDelete,
   onMailAccountChange,
 }: MessageWorkspaceProps) {
@@ -137,6 +142,11 @@ export function MessageWorkspace({
   const [composeSubject, setComposeSubject] = useState('');
   const [composeBody, setComposeBody] = useState('');
   const [sendingMail, setSendingMail] = useState(false);
+  const [replyContext, setReplyContext] = useState<string | undefined>(undefined);
+  const [composeAiProvider, setComposeAiProvider] = useState<string | null>(null);
+  const [composeAiLoading, setComposeAiLoading] = useState(false);
+  const [composeAiError, setComposeAiError] = useState<string | null>(null);
+  const [swmAiReplyingId, setSwmAiReplyingId] = useState<string | null>(null);
 
   const theme = MODE_THEMES.message;
 
@@ -257,6 +267,9 @@ export function MessageWorkspace({
       setComposeTo('');
       setComposeSubject('');
       setComposeBody('');
+      setReplyContext(undefined);
+      setComposeAiProvider(null);
+      setComposeAiError(null);
       setMailNotice(`Sent email to ${sent.to}`);
       setTimeout(() => setMailNotice(null), 2800);
     } catch (err) {
@@ -272,7 +285,85 @@ export function MessageWorkspace({
       msg.subject.toLowerCase().startsWith('re:') ? msg.subject : `Re: ${msg.subject}`,
     );
     setComposeBody('');
+    setReplyContext(
+      `From: ${msg.from}\nTo: ${msg.to}\nSubject: ${msg.subject}\n\n${msg.body || msg.snippet}`.slice(
+        0,
+        4000,
+      ),
+    );
+    setComposeAiError(null);
     setComposeOpen(true);
+  };
+
+  const handleAiReplyEmail = async (msg: EmailMessage) => {
+    const targetTo = msg.folder === 'sent' ? msg.to : msg.from;
+    const nextSubject = msg.subject.toLowerCase().startsWith('re:')
+      ? msg.subject
+      : `Re: ${msg.subject}`;
+    const ctx = `From: ${msg.from}\nTo: ${msg.to}\nSubject: ${msg.subject}\n\n${msg.body || msg.snippet}`.slice(
+      0,
+      4000,
+    );
+
+    setComposeTo(targetTo);
+    setComposeSubject(nextSubject);
+    setComposeBody('');
+    setReplyContext(ctx);
+    setComposeAiError(null);
+    setComposeAiLoading(true);
+    setComposeOpen(true);
+
+    try {
+      const res = await invokeAiAssist(
+        {
+          mode: 'message',
+          action: 'reply',
+          prompt: `Draft a clear, ready-to-send reply to ${targetTo} regarding "${msg.subject || 'their message'}".`.slice(
+            0,
+            4000,
+          ),
+          currentTitle: nextSubject.slice(0, 300),
+          context: ctx,
+          tone: 'professional',
+        },
+        daemonOnline,
+      );
+      if (res.subject || res.title) {
+        setComposeSubject(res.subject || res.title || nextSubject);
+      }
+      setComposeBody(res.text);
+      setComposeAiProvider(res.providerUsed);
+    } catch (err) {
+      setComposeAiError(err instanceof Error ? err.message : 'AI Reply failed');
+    } finally {
+      setComposeAiLoading(false);
+    }
+  };
+
+  const handleAiReplySwm = async (item: WorkspaceItem, replyTarget: RecipientRef) => {
+    onReplyTo(replyTarget);
+    setSwmAiReplyingId(item.id);
+    try {
+      const res = await invokeAiAssist(
+        {
+          mode: 'message',
+          action: 'reply',
+          prompt: `Draft a concise SWM reply to ${replyTarget.handle} regarding "${item.title}".`.slice(
+            0,
+            4000,
+          ),
+          currentTitle: item.title.slice(0, 300),
+          context: `Sender: ${item.senderHandle}\nTitle: ${item.title}\n${item.body}`.slice(0, 4000),
+          tone: 'concise',
+        },
+        daemonOnline,
+      );
+      onDraftToMagicInput?.(res.text);
+    } catch (err) {
+      setMailError(err instanceof Error ? err.message : 'AI SWM Reply failed');
+    } finally {
+      setSwmAiReplyingId(null);
+    }
   };
 
   const filteredSwm = items.filter((item) => {
@@ -547,7 +638,13 @@ export function MessageWorkspace({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setComposeOpen((o) => !o)}
+                    onClick={() => {
+                      if (!composeOpen) {
+                        setReplyContext(undefined);
+                        setComposeAiError(null);
+                      }
+                      setComposeOpen((o) => !o);
+                    }}
                     className={cn(
                       'inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition',
                       composeOpen
@@ -590,12 +687,35 @@ export function MessageWorkspace({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setComposeOpen(false)}
+                        onClick={() => {
+                          setComposeOpen(false);
+                          setReplyContext(undefined);
+                          setComposeAiError(null);
+                        }}
                         className="cursor-pointer text-[10px] text-slate-400 hover:text-white"
                       >
                         Cancel
                       </button>
                     </div>
+                    <AiAssistBar
+                      mode="message"
+                      daemonOnline={daemonOnline}
+                      compact={false}
+                      triggerLabel="AI Compose"
+                      placeholder="Ask AI to draft, reply, polish, or translate this email…"
+                      currentTitle={composeSubject}
+                      currentBody={composeBody}
+                      context={replyContext}
+                      externalProviderUsed={composeAiProvider}
+                      externalLoading={composeAiLoading}
+                      externalError={composeAiError}
+                      onApply={(res) => {
+                        if (res.subject || res.title) {
+                          setComposeSubject(res.subject || res.title || composeSubject);
+                        }
+                        setComposeBody(res.text);
+                      }}
+                    />
                     <input
                       type="email"
                       required
@@ -741,7 +861,20 @@ export function MessageWorkspace({
                               <p className="max-h-56 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-slate-200 cozy-scroll">
                                 {msg.body || msg.snippet}
                               </p>
-                              <div className="mt-2.5 flex items-center justify-end border-t border-white/[0.06] pt-2">
+                              <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleAiReplyEmail(msg)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-semibold transition hover:brightness-110"
+                                  style={{
+                                    background: theme.softTintRgba,
+                                    color: theme.accentHex,
+                                    border: `1px solid ${theme.accentHex}55`,
+                                  }}
+                                >
+                                  <Sparkles size={11} />
+                                  <span>AI Reply</span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => handleQuickReplyEmail(msg)}
@@ -799,6 +932,17 @@ export function MessageWorkspace({
               SWM E2E Encrypted
             </span>
           </div>
+
+          <AiAssistBar
+            mode="message"
+            daemonOnline={daemonOnline}
+            compact
+            triggerLabel="AI Draft SWM"
+            placeholder="Draft an encrypted SWM message to send via Magic Input…"
+            onApply={(res) => {
+              onDraftToMagicInput?.(res.text);
+            }}
+          />
 
           {filteredSwm.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-white/[0.1] px-4 py-8 text-center">
@@ -878,6 +1022,25 @@ export function MessageWorkspace({
                         >
                           <Reply size={11} />
                           <span>Reply</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={swmAiReplyingId === item.id}
+                          onClick={() => void handleAiReplySwm(item, replyTarget)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:opacity-50"
+                          style={{
+                            background: theme.softTintRgba,
+                            color: theme.accentHex,
+                            border: `1px solid ${theme.accentHex}45`,
+                          }}
+                        >
+                          {swmAiReplyingId === item.id ? (
+                            <Loader2 size={10} className="animate-spin" />
+                          ) : (
+                            <Sparkles size={10} />
+                          )}
+                          <span>AI Reply</span>
                         </button>
 
                         {item.status !== 'done' && (

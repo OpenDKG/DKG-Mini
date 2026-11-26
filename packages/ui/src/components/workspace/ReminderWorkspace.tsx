@@ -5,10 +5,12 @@ import { MODE_THEMES, type WorkspaceItem } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { AiAssistBar } from './AiAssistBar';
 
 interface ReminderWorkspaceProps {
   items: WorkspaceItem[];
   activeAlerts: WorkspaceItem[];
+  daemonOnline?: boolean;
   onCreateReminder: (title: string, dueAt: string) => Promise<void>;
   onDismissAlert: (itemId: string) => Promise<void>;
   onSnoozeAlert: (itemId: string, minutes?: number) => Promise<void>;
@@ -48,6 +50,7 @@ function formatCountdown(targetMs: number, nowMs: number): string {
 export function ReminderWorkspace({
   items,
   activeAlerts,
+  daemonOnline = true,
   onCreateReminder,
   onDismissAlert,
   onSnoozeAlert,
@@ -229,6 +232,29 @@ export function ReminderWorkspace({
             <Plus size={12} />
             <span>Set</span>
           </button>
+        </div>
+
+        {/* AI Smart Reminder (EN/SR natural language parser) */}
+        <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2">
+          <AiAssistBar
+            mode="reminder"
+            daemonOnline={daemonOnline}
+            compact
+            showTone={false}
+            triggerLabel="AI Smart Reminder"
+            placeholder="e.g. Remind me tomorrow at 10:00 to review PR (or 'za 15 min proveri mail')…"
+            defaultAction="reminder"
+            currentTitle={title}
+            onApply={(res) => {
+              setTitle(res.title || res.text);
+              if (res.dueAt) {
+                const parsedDate = new Date(res.dueAt);
+                if (!Number.isNaN(parsedDate.getTime())) {
+                  setDueLocal(toLocalDatetimeInputValue(parsedDate));
+                }
+              }
+            }}
+          />
         </div>
       </div>
 

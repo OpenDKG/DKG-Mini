@@ -20,6 +20,7 @@ import {
   type WorkspaceItem,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { AiAssistBar } from './AiAssistBar';
 
 export interface HandoffLogLine {
   runId: string;
@@ -34,6 +35,7 @@ interface HandoffWorkspaceProps {
   runs: HandoffRun[];
   logsByRun: Record<string, HandoffLogLine[]>;
   agents: ActorIdentity[];
+  daemonOnline?: boolean;
   onCreateHandoff: (input: {
     targetHandle: string;
     targetActorId?: string;
@@ -67,6 +69,7 @@ export function HandoffWorkspace({
   runs,
   logsByRun,
   agents,
+  daemonOnline = true,
   onCreateHandoff,
   onRunHandoff,
   onApproveRun,
@@ -176,6 +179,22 @@ export function HandoffWorkspace({
           className="mt-2 w-full resize-none rounded-xl bg-[var(--surface-input)] p-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           style={{ border: '1px solid var(--border-subtle)' }}
         />
+
+        <div className="mt-2">
+          <AiAssistBar
+            mode="handoff"
+            daemonOnline={daemonOnline}
+            compact
+            triggerLabel="AI Write Handoff Spec"
+            placeholder="Describe task goal or ask AI to refine guardrails & acceptance criteria…"
+            defaultAction="handoff"
+            currentBody={instructions}
+            context={`Target agent: ${targetHandle}, maxSteps: ${maxSteps}, requireApproval: ${requireApproval}`}
+            onApply={(res) => {
+              setInstructions(res.text);
+            }}
+          />
+        </div>
 
         <div className="mt-2 flex items-center justify-between">
           <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">

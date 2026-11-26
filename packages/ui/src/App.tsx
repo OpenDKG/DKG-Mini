@@ -1041,6 +1041,58 @@ export function App() {
     flashMood('happy', 1400);
   };
 
+  const handleCreateAiSticky = async (title: string, body: string, color: StickyColor) => {
+    playChimeIfAllowed(playSendChime);
+    await createLocalOrDaemonItem('sticky', {
+      title,
+      body,
+      sticky: { color, pinned: false },
+    });
+    flashMood('happy', 1400);
+    playChimeIfAllowed(playSuccessChime);
+  };
+
+  const handleCreateNote = async (title: string, body: string) => {
+    playChimeIfAllowed(playSendChime);
+    await createLocalOrDaemonItem('note', { title, body });
+    flashMood('happy', 1500);
+    playChimeIfAllowed(playSuccessChime);
+  };
+
+  const handleUpdateItemText = async (
+    id: string,
+    patch: { title?: string; body?: string },
+  ) => {
+    setItems((prev) =>
+      prev.map((i) =>
+        i.id === id
+          ? {
+              ...i,
+              ...(patch.title !== undefined ? { title: patch.title } : {}),
+              ...(patch.body !== undefined ? { body: patch.body } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : i,
+      ),
+    );
+    if (daemonOnline && !id.startsWith('local_')) {
+      const updated = await daemonApi.updateItem(id, patch);
+      setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+    }
+    flashMood('happy', 1400);
+  };
+
+  const handleCreateAiPlan = async (
+    title: string,
+    body: string,
+    checklist: ChecklistStep[],
+  ) => {
+    playChimeIfAllowed(playSendChime);
+    await createLocalOrDaemonItem('plan', { title, body, checklist });
+    flashMood('happy', 1500);
+    playChimeIfAllowed(playSuccessChime);
+  };
+
   const handleUpdateChecklist = async (itemId: string, checklist: ChecklistStep[]) => {
     setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, checklist } : i)));
     if (daemonOnline && !itemId.startsWith('local_')) {
@@ -1811,6 +1863,9 @@ export function App() {
                       {activeMode === 'note' && (
                         <NoteWorkspace
                           items={modeItems}
+                          daemonOnline={daemonOnline}
+                          onCreateNote={handleCreateNote}
+                          onUpdateNote={handleUpdateItemText}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
                         />
@@ -1818,8 +1873,13 @@ export function App() {
                       {activeMode === 'sticky' && (
                         <StickyWorkspace
                           items={modeItems}
+                          daemonOnline={daemonOnline}
                           onUpdateSticky={handleUpdateSticky}
+                          onUpdateStickyContent={(id, title, body) =>
+                            handleUpdateItemText(id, { title, body })
+                          }
                           onQuickCreate={handleQuickSticky}
+                          onCreateAiSticky={handleCreateAiSticky}
                           onDelete={handleDeleteItem}
                         />
                       )}
@@ -1827,6 +1887,7 @@ export function App() {
                         <ReminderWorkspace
                           items={modeItems}
                           activeAlerts={activeAlerts}
+                          daemonOnline={daemonOnline}
                           onCreateReminder={handleCreateReminder}
                           onDismissAlert={handleDismissAlert}
                           onSnoozeAlert={handleSnoozeAlert}
@@ -1837,6 +1898,8 @@ export function App() {
                       {activeMode === 'plan' && (
                         <PlanWorkspace
                           items={modeItems}
+                          daemonOnline={daemonOnline}
+                          onCreatePlan={handleCreateAiPlan}
                           onUpdateChecklist={handleUpdateChecklist}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
@@ -1855,6 +1918,9 @@ export function App() {
                             setSelectedRecipient(recipient);
                             setVisibility('team_swm');
                           }}
+                          onDraftToMagicInput={(text) =>
+                            setInjectedDraft({ nonce: Date.now(), text })
+                          }
                           onDelete={handleDeleteItem}
                         />
                       )}
@@ -1867,6 +1933,7 @@ export function App() {
                             ...localAgents,
                             ...contacts.filter((c) => c.kind === 'agent'),
                           ]}
+                          daemonOnline={daemonOnline}
                           onCreateHandoff={handleCreateHandoff}
                           onRunHandoff={async (itemId) => {
                             if (daemonOnline) {
@@ -1932,6 +1999,7 @@ export function App() {
 
                   <MagicInput
                     activeMode={activeMode}
+                    daemonOnline={daemonOnline}
                     selfIdentity={selfIdentity}
                     localAgents={localAgents}
                     contacts={contacts}

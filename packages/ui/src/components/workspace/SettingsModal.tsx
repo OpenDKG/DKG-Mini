@@ -91,6 +91,13 @@ export function SettingsModal({
   const [daemonUrl, setDaemonUrl] = useState(() => getConfiguredDaemonUrl());
   const [bearerToken, setBearerToken] = useState(() => getConfiguredBearerToken());
   const [aiProvider, setAiProvider] = useState<string>('auto');
+  const [opencodeUrl, setOpencodeUrl] = useState<string>('http://127.0.0.1:4096');
+  const [ollamaModel, setOllamaModel] = useState<string>('llama3.2');
+  const [aiProviderApiKey, setAiProviderApiKey] = useState<string>('');
+  const [hasAiApiKey, setHasAiApiKey] = useState<boolean>(false);
+  const [savingAi, setSavingAi] = useState<boolean>(false);
+  const [savedAi, setSavedAi] = useState<boolean>(false);
+  const [aiSaveError, setAiSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -107,6 +114,9 @@ export function SettingsModal({
       .getSettings()
       .then((s) => {
         if (s.aiProvider) setAiProvider(s.aiProvider);
+        if (typeof s.opencodeUrl === 'string') setOpencodeUrl(s.opencodeUrl);
+        if (typeof s.ollamaModel === 'string') setOllamaModel(s.ollamaModel);
+        setHasAiApiKey(Boolean(s.hasAiApiKey));
       })
       .catch(() => {});
     void daemonApi
@@ -114,6 +124,35 @@ export function SettingsModal({
       .then((p) => setSandboxPolicy(p))
       .catch(() => {});
   }, [open, daemonOnline]);
+
+  const handleSaveAiSettings = async (clearKey = false) => {
+    setSavingAi(true);
+    setAiSaveError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        aiProvider,
+        opencodeUrl: opencodeUrl.trim(),
+        ollamaModel: ollamaModel.trim(),
+      };
+      if (clearKey) {
+        payload.aiProviderApiKey = '';
+      } else if (aiProviderApiKey.trim()) {
+        payload.aiProviderApiKey = aiProviderApiKey.trim();
+      }
+      const updated = await daemonApi.updateSettings(payload);
+      if (updated.aiProvider) setAiProvider(updated.aiProvider);
+      if (typeof updated.opencodeUrl === 'string') setOpencodeUrl(updated.opencodeUrl);
+      if (typeof updated.ollamaModel === 'string') setOllamaModel(updated.ollamaModel);
+      setHasAiApiKey(Boolean(updated.hasAiApiKey));
+      setAiProviderApiKey('');
+      setSavedAi(true);
+      setTimeout(() => setSavedAi(false), 1800);
+    } catch (err) {
+      setAiSaveError(err instanceof Error ? err.message : 'Failed to save AI settings');
+    } finally {
+      setSavingAi(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -557,7 +596,7 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Ban-Safe AI Intent Provider */}
+          {/* Ban-Safe AI Assistant (Writer & Parser) */}
           {daemonOnline && (
             <div
               className="rounded-2xl p-3"
@@ -569,26 +608,116 @@ export function SettingsModal({
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
                   <Sparkles size={13} style={{ color: modeTheme.accentHex }} />
-                  <span>Ban-Safe AI Parser</span>
+                  <span>Ban-Safe AI Assistant (Writer & Parser)</span>
                 </span>
-                <select
-                  value={aiProvider}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setAiProvider(next);
-                    void daemonApi.updateSettings({ aiProvider: next }).catch(() => {});
-                  }}
-                  className="font-mono-axiom cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none"
-                  style={{ border: '1px solid var(--border-subtle)' }}
-                >
-                  <option value="auto">auto (OpenCode → API → Ollama → Heuristic)</option>
-                  <option value="opencode">opencode</option>
-                  <option value="openrouter">openrouter</option>
-                  <option value="anthropic">anthropic</option>
-                  <option value="gemini">gemini</option>
-                  <option value="ollama">ollama</option>
-                  <option value="heuristic">heuristic (offline)</option>
-                </select>
+                {hasAiApiKey && (
+                  <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-400">
+                    <Check size={9} />
+                    <span>API Key Saved</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="mt-2.5 space-y-2">
+                <label className="block">
+                  <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                    Active Provider
+                  </span>
+                  <select
+                    value={aiProvider}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setAiProvider(next);
+                      void daemonApi.updateSettings({ aiProvider: next }).catch(() => {});
+                    }}
+                    className="font-mono-axiom mt-1 w-full cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                    style={{ border: '1px solid var(--border-subtle)' }}
+                  >
+                    <option value="auto">auto (OpenCode → API → Ollama → Heuristic)</option>
+                    <option value="opencode">opencode</option>
+                    <option value="openrouter">openrouter</option>
+                    <option value="anthropic">anthropic</option>
+                    <option value="gemini">gemini</option>
+                    <option value="ollama">ollama</option>
+                    <option value="heuristic">heuristic (offline)</option>
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="block">
+                    <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                      OpenCode URL
+                    </span>
+                    <input
+                      type="url"
+                      value={opencodeUrl}
+                      onChange={(e) => setOpencodeUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:4096"
+                      className="font-mono-axiom mt-1 w-full rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                      style={{ border: '1px solid var(--border-subtle)' }}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                      Ollama Model
+                    </span>
+                    <input
+                      type="text"
+                      value={ollamaModel}
+                      onChange={(e) => setOllamaModel(e.target.value)}
+                      placeholder="llama3.2"
+                      className="font-mono-axiom mt-1 w-full rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                      style={{ border: '1px solid var(--border-subtle)' }}
+                    />
+                  </label>
+                </div>
+
+                <label className="block">
+                  <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                    AI API Key (OpenRouter / Anthropic / Gemini — encrypted on daemon)
+                  </span>
+                  <input
+                    type="password"
+                    value={aiProviderApiKey}
+                    onChange={(e) => setAiProviderApiKey(e.target.value)}
+                    placeholder={
+                      hasAiApiKey
+                        ? '•••••••• (saved encrypted — enter new key to replace)'
+                        : 'Optional official API key (sk-or-... / sk-ant-... / AIza...)'
+                    }
+                    className="font-mono-axiom mt-1 w-full rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                    style={{ border: '1px solid var(--border-subtle)' }}
+                  />
+                </label>
+
+                {aiSaveError && (
+                  <p className="text-[10px] text-rose-400">{aiSaveError}</p>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={savingAi}
+                    onClick={() => void handleSaveAiSettings(false)}
+                    className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition disabled:opacity-50"
+                    style={{
+                      background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                    }}
+                  >
+                    {savedAi ? <Check size={12} /> : <Sparkles size={11} />}
+                    <span>{savingAi ? 'Saving…' : savedAi ? 'AI Config Saved!' : 'Save AI Config'}</span>
+                  </button>
+                  {hasAiApiKey && (
+                    <button
+                      type="button"
+                      disabled={savingAi}
+                      onClick={() => void handleSaveAiSettings(true)}
+                      className="cursor-pointer rounded-xl bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
+                    >
+                      Clear Key
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
