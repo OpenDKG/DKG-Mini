@@ -1,0 +1,23 @@
+{
+  "name": "dkg-mini",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @dkg-mini/daemon --filter @dkg-mini/ui dev",
+    "dev:daemon": "pnpm --filter @dkg-mini/daemon dev",
+    "dev:ui": "pnpm --filter @dkg-mini/ui dev",
+    "dev:tauri": "tauri dev",
+    "build": "pnpm --filter @dkg-mini/shared build && pnpm --filter @dkg-mini/daemon build && pnpm --filter @dkg-mini/ui build",
+    "test": "pnpm --filter @dkg-mini/shared test && pnpm --filter @dkg-mini/daemon test",
+    "typecheck": "pnpm -r typecheck",
+    "tauri:check": "cargo check --manifest-path src-tauri/Cargo.toml",
+    "tauri:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

@@ -1,0 +1,216 @@
+import { z } from 'zod';
+import {
+  ActorKindSchema,
+  AgentHandoffPayloadSchema,
+  AgentRuntimeSchema,
+  BotMoodSchema,
+  ChecklistStepSchema,
+  HandoffRunSchema,
+  ItemStatusSchema,
+  RecipientRefSchema,
+  StickyMetaSchema,
+  VisibilitySchema,
+  WorkspaceItemSchema,
+  WorkspaceModeSchema,
+  type WorkspaceMode,
+} from './schema.js';
+import { ActorIdentitySchema } from './identity.js';
+
+export interface ModeThemeToken {
+  mode: WorkspaceMode;
+  label: string;
+  shortLabel: string;
+  eyebrow: string;
+  accentHex: string;
+  secondaryHex: string;
+  glowRgba: string;
+  softTintRgba: string;
+  description: string;
+}
+
+export const MODE_THEMES: Record<WorkspaceMode, ModeThemeToken> = {
+  note: {
+    mode: 'note',
+    label: 'Notes',
+    shortLabel: 'Note',
+    eyebrow: 'WORKING MEMORY',
+    accentHex: '#34d399',
+    secondaryHex: '#10b981',
+    glowRgba: 'rgba(52, 211, 153, 0.28)',
+    softTintRgba: 'rgba(16, 185, 129, 0.12)',
+    description: 'Quick structured thoughts & GraphRAG memory',
+  },
+  sticky: {
+    mode: 'sticky',
+    label: 'Stickies',
+    shortLabel: 'Sticky',
+    eyebrow: 'PINBOARD',
+    accentHex: '#facc15',
+    secondaryHex: '#fb923c',
+    glowRgba: 'rgba(250, 204, 21, 0.28)',
+    softTintRgba: 'rgba(251, 146, 60, 0.12)',
+    description: 'Playful pinned cards & floating desk reminders',
+  },
+  reminder: {
+    mode: 'reminder',
+    label: 'Reminders',
+    shortLabel: 'Remind',
+    eyebrow: 'TEMPORAL TRIGGER',
+    accentHex: '#fbbf24',
+    secondaryHex: '#f97316',
+    glowRgba: 'rgba(251, 191, 36, 0.30)',
+    softTintRgba: 'rgba(249, 115, 22, 0.12)',
+    description: 'Scheduled alerts & local desktop chimes',
+  },
+  plan: {
+    mode: 'plan',
+    label: 'Plans',
+    shortLabel: 'Plan',
+    eyebrow: 'EXECUTION GRAPH',
+    accentHex: '#38bdf8',
+    secondaryHex: '#06b6d4',
+    glowRgba: 'rgba(56, 189, 248, 0.30)',
+    softTintRgba: 'rgba(6, 182, 212, 0.12)',
+    description: 'Checklists, milestones & verifiable progress',
+  },
+  message: {
+    mode: 'message',
+    label: 'Mail & Chat',
+    shortLabel: 'Mail',
+    eyebrow: 'SWM CORRESPONDENCE',
+    accentHex: '#f472b6',
+    secondaryHex: '#ec4899',
+    glowRgba: 'rgba(244, 114, 182, 0.30)',
+    softTintRgba: 'rgba(236, 72, 153, 0.12)',
+    description: 'Encrypted team mail for humans & agents',
+  },
+  handoff: {
+    mode: 'handoff',
+    label: 'Agent Handoff',
+    shortLabel: 'Handoff',
+    eyebrow: 'AUTONOMOUS DELEGATION',
+    accentHex: '#a78bfa',
+    secondaryHex: '#8b5cf6',
+    glowRgba: 'rgba(167, 139, 250, 0.32)',
+    softTintRgba: 'rgba(139, 92, 246, 0.14)',
+    description: 'Guarded agent-to-agent task dispatch',
+  },
+};
+
+export const CreateItemRequestSchema = z.object({
+  mode: WorkspaceModeSchema,
+  title: z.string().min(1).max(200),
+  body: z.string().default(''),
+  dueAt: z.string().optional(),
+  recipient: RecipientRefSchema.optional(),
+  recipients: z.array(RecipientRefSchema).optional(),
+  targetAgent: AgentRuntimeSchema.optional(),
+  checklist: z.array(ChecklistStepSchema).optional(),
+  sticky: StickyMetaSchema.optional(),
+  handoff: AgentHandoffPayloadSchema.optional(),
+  visibility: VisibilitySchema.default('private'),
+});
+export type CreateItemRequest = z.infer<typeof CreateItemRequestSchema>;
+
+export const UpdateItemRequestSchema = z.object({
+  title: z.string().min(1).max(200).optional(),
+  body: z.string().optional(),
+  dueAt: z.string().nullable().optional(),
+  status: ItemStatusSchema.optional(),
+  checklist: z.array(ChecklistStepSchema).optional(),
+  sticky: StickyMetaSchema.optional(),
+  visibility: VisibilitySchema.optional(),
+});
+export type UpdateItemRequest = z.infer<typeof UpdateItemRequestSchema>;
+
+export const ParseIntentRequestSchema = z.object({
+  text: z.string().min(1).max(4000),
+  preferredMode: WorkspaceModeSchema.optional(),
+  recipient: RecipientRefSchema.optional(),
+  visibility: VisibilitySchema.default('private'),
+  autoSave: z.boolean().default(true),
+});
+export type ParseIntentRequest = z.infer<typeof ParseIntentRequestSchema>;
+
+export const ParseIntentResultSchema = z.object({
+  mode: WorkspaceModeSchema,
+  title: z.string().min(1),
+  body: z.string(),
+  dueAt: z.string().optional(),
+  recipientHandle: z.string().optional(),
+  recipientKind: z.enum(['self', 'team', 'human', 'agent']).optional(),
+  targetAgent: AgentRuntimeSchema.optional(),
+  checklist: z.array(ChecklistStepSchema).optional(),
+  stickyColor: StickyMetaSchema.shape.color.optional(),
+  handoffInstructions: z.string().optional(),
+  providerUsed: z.string(),
+});
+export type ParseIntentResult = z.infer<typeof ParseIntentResultSchema>;
+
+export const InboxAckRequestSchema = z.object({
+  actorId: z.string().min(1),
+  status: z.enum(['accepted', 'running', 'done', 'failed']),
+  message: z.string().optional(),
+  output: z.string().optional(),
+});
+export type InboxAckRequest = z.infer<typeof InboxAckRequestSchema>;
+
+export const RegisterAgentRequestSchema = z.object({
+  handle: z.string().min(3),
+  displayName: z.string().min(1).max(64),
+  agentRuntime: AgentRuntimeSchema.default('opencode'),
+  capabilities: z.array(z.string()).default([]),
+  autoAcceptHandoffs: z.boolean().default(false),
+});
+export type RegisterAgentRequest = z.infer<typeof RegisterAgentRequestSchema>;
+
+export const AddContactRequestSchema = z.object({
+  kind: ActorKindSchema,
+  handle: z.string().min(3),
+  displayName: z.string().min(1).max(64),
+  agentRuntime: AgentRuntimeSchema.optional(),
+  dkgPeerId: z.string().optional(),
+  capabilities: z.array(z.string()).default([]),
+  trustLevel: z.enum(['trusted', 'known', 'external']).default('known'),
+  autoAcceptHandoffs: z.boolean().default(false),
+});
+export type AddContactRequest = z.infer<typeof AddContactRequestSchema>;
+
+export const DkgStatusSchema = z.object({
+  connected: z.boolean(),
+  url: z.string(),
+  peerId: z.string().optional(),
+  contextGraphId: z.string(),
+  queuedSyncCount: z.number().int().min(0).default(0),
+  lastError: z.string().optional(),
+  checkedAt: z.string(),
+});
+export type DkgStatus = z.infer<typeof DkgStatusSchema>;
+
+export const DaemonWsEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('bot_mood'), mood: BotMoodSchema, reason: z.string().optional() }),
+  z.object({ type: z.literal('item_created'), item: WorkspaceItemSchema }),
+  z.object({ type: z.literal('item_updated'), item: WorkspaceItemSchema }),
+  z.object({ type: z.literal('item_deleted'), itemId: z.string() }),
+  z.object({
+    type: z.literal('handoff_log'),
+    runId: z.string(),
+    itemId: z.string(),
+    level: z.enum(['info', 'warn', 'error']),
+    line: z.string(),
+    timestamp: z.string(),
+  }),
+  z.object({ type: z.literal('handoff_status'), run: HandoffRunSchema }),
+  z.object({ type: z.literal('dkg_status'), status: DkgStatusSchema }),
+  z.object({
+    type: z.literal('inbox_delivery'),
+    recipientHandle: z.string(),
+    item: WorkspaceItemSchema,
+  }),
+  z.object({ type: z.literal('reminder_alert'), item: WorkspaceItemSchema }),
+  z.object({
+    type: z.literal('identity_updated'),
+    self: ActorIdentitySchema.optional(),
+  }),
+]);
+export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;

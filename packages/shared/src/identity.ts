@@ -1,0 +1,131 @@
+import { z } from 'zod';
+import {
+  ActorKindSchema,
+  AgentRuntimeSchema,
+  TrustLevelSchema,
+  type ActorKind,
+} from './schema.js';
+
+/**
+ * Valid human handles: `@name` (e.g. `@marko`, `@51-50`)
+ * Valid agent handles: `@owner/agent` or `@agent:name` (e.g. `@marko/opencode`, `@agent:axiom-reviewer`)
+ */
+const HUMAN_HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
+const AGENT_HANDLE_REGEX = /^@(?:[a-z0-9][a-z0-9._-]{1,31}\/[a-z0-9][a-z0-9._-]{1,31}|agent:[a-z0-9][a-z0-9._-]{1,31})$/;
+
+export const ActorIdentitySchema = z.object({
+  actorId: z.string().min(6),
+  kind: ActorKindSchema,
+  handle: z.string().min(3),
+  displayName: z.string().min(1).max(64),
+  ownerActorId: z.string().optional(),
+  agentRuntime: AgentRuntimeSchema.optional(),
+  dkgPeerId: z.string().optional(),
+  capabilities: z.array(z.string()).default([]),
+  trustLevel: TrustLevelSchema.default('known'),
+  autoAcceptHandoffs: z.boolean().default(false),
+  createdAt: z.string(),
+});
+export type ActorIdentity = z.infer<typeof ActorIdentitySchema>;
+
+export const ActorInviteCardPayloadSchema = z.object({
+  v: z.literal(1),
+  actorId: z.string().min(6),
+  kind: ActorKindSchema,
+  handle: z.string().min(3),
+  displayName: z.string().min(1).max(64),
+  agentRuntime: AgentRuntimeSchema.optional(),
+  dkgPeerId: z.string().optional(),
+  capabilities: z.array(z.string()).default([]),
+});
+export type ActorInviteCardPayload = z.infer<typeof ActorInviteCardPayloadSchema>;
+
+export function normalizeHandle(raw: string, kind: ActorKind = 'human'): string {
+  const trimmed = raw.trim().toLowerCase().replace(/\s+/g, '-');
+  const withAt = trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
+  if (kind === 'agent' && !withAt.includes('/') && !withAt.startsWith('@agent:')) {
+    return `@agent:${withAt.slice(1)}`;
+  }
+  return withAt;
+}
+
+export function validateHandle(handle: string, kind?: ActorKind): { valid: boolean; inferredKind?: ActorKind; reason?: string } {
+  const normalized = handle.trim().toLowerCase();
+  if (AGENT_HANDLE_REGEX.test(normalized)) {
+    if (kind && kind !== 'agent') {
+      return { valid: false, reason: 'Handle matches agent syntax (@owner/agent or @agent:name) but kind is human.' };
+    }
+    return { valid: true, inferredKind: 'agent' };
+  }
+  if (HUMAN_HANDLE_REGEX.test(normalized)) {
+    if (kind === 'agent') {
+      return { valid: false, reason: 'Agent handles must use @owner/agent or @agent:name format.' };
+    }
+    return { valid: true, inferredKind: 'human' };
+  }
+  return {
+    valid: false,
+    reason: 'Handle must start with @ and use lowercase letters, digits, ., _, - (agents: @owner/agent or @agent:name).',
+  };
+}
+
+export function generateActorId(kind: ActorKind): string {
+  const prefix = kind === 'human' ? 'dkgm_u_' : 'dkgm_a_';
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}${hex}`;
+}
+
+function toBase64Url(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64Url(encoded: string): string {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((encoded.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+export const INVITE_CARD_PREFIX = 'dkgmini://actor/';
+
+export function encodeInviteCard(actor: ActorIdentity): string {
+  const payload: ActorInviteCardPayload = {
+    v: 1,
+    actorId: actor.actorId,
+    kind: actor.kind,
+    handle: actor.handle,
+    displayName: actor.displayName,
+    ...(actor.agentRuntime ? { agentRuntime: actor.agentRuntime } : {}),
+    ...(actor.dkgPeerId ? { dkgPeerId: actor.dkgPeerId } : {}),
+    capabilities: actor.capabilities,
+  };
+  return `${INVITE_CARD_PREFIX}${toBase64Url(JSON.stringify(payload))}`;
+}
+
+export function decodeInviteCard(uri: string): ActorInviteCardPayload {
+  const trimmed = uri.trim();
+  if (!trimmed.startsWith(INVITE_CARD_PREFIX)) {
+    throw new Error('Invalid invite card URI prefix; expected dkgmini://actor/...');
+  }
+  const encoded = trimmed.slice(INVITE_CARD_PREFIX.length);
+  if (!encoded) {
+    throw new Error('Invite card payload is empty');
+  }
+  const parsedJson = JSON.parse(fromBase64Url(encoded));
+  const payload = ActorInviteCardPayloadSchema.parse(parsedJson);
+  const check = validateHandle(payload.handle, payload.kind);
+  if (!check.valid) {
+    throw new Error(check.reason ?? 'Invalid handle inside invite card');
+  }
+  return payload;
+}
