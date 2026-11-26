@@ -1,0 +1,575 @@
+import crypto from 'node:crypto';
+import {
+  DkgStatusSchema,
+  WorkspaceItemSchema,
+  type DaemonWsEvent,
+  type DkgStatus,
+  type HandoffRun,
+  type WorkspaceItem,
+  type WorkspaceMode,
+} from '@dkg-mini/shared';
+import {
+  SwmWirePacketSchema,
+  decryptSwmPayload,
+  encryptSwmPayload,
+  type SwmSubGraph,
+  type SwmWirePacket,
+} from '@dkg-mini/shared/crypto';
+import type { FetchLike } from '../ai/parser.js';
+import type { DaemonConfig } from '../config.js';
+import type { DaemonStore } from '../db.js';
+
+export function mapModeToSubGraph(mode: WorkspaceMode): SwmSubGraph {
+  switch (mode) {
+    case 'message':
+      return 'chat';
+    case 'plan':
+    case 'handoff':
+      return 'tasks';
+    case 'note':
+    case 'sticky':
+    case 'reminder':
+      return 'decisions';
+  }
+}
+
+export function buildWorkspaceItemJsonLd(item: WorkspaceItem): Record<string, unknown> {
+  const isAction = item.mode === 'plan' || item.mode === 'handoff' || item.mode === 'message';
+  return {
+    '@context': 'https://schema.org/',
+    '@type': isAction ? 'Action' : 'NoteDigitalDocument',
+    '@id': `urn:dkg-mini:item:${item.id}`,
+    identifier: item.id,
+    name: item.title,
+    text: item.body,
+    dateCreated: item.createdAt,
+    dateModified: item.updatedAt,
+    ...(item.dueAt ? { scheduledTime: item.dueAt } : {}),
+    author: {
+      '@type': item.senderKind === 'agent' ? 'SoftwareApplication' : 'Person',
+      identifier: item.senderId,
+      alternateName: item.senderHandle,
+    },
+    ...(item.recipient
+      ? {
+          recipient: {
+            '@type': item.recipient.kind === 'agent' ? 'SoftwareApplication' : 'Person',
+            identifier: item.recipient.actorId ?? item.recipient.handle,
+            alternateName: item.recipient.handle,
+          },
+        }
+      : {}),
+    additionalType: `dkg-mini:${item.mode}`,
+    actionStatus: item.status,
+  };
+}
+
+export interface DkgBridgeOptions {
+  store: DaemonStore;
+  config: DaemonConfig;
+  broadcast: (event: DaemonWsEvent) => void;
+  fetchFn?: FetchLike;
+  onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
+}
+
+export interface DkgSyncSummary {
+  status: DkgStatus;
+  flushed: number;
+  pulled: number;
+}
+
+export class DkgBridge {
+  private readonly store: DaemonStore;
+  private readonly config: DaemonConfig;
+  private readonly broadcast: (event: DaemonWsEvent) => void;
+  private readonly fetchFn: FetchLike;
+  private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
+  private pollTimer: NodeJS.Timeout | undefined;
+  private lastStatus: DkgStatus;
+
+  constructor(options: DkgBridgeOptions) {
+    this.store = options.store;
+    this.config = options.config;
+    this.broadcast = options.broadcast;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
+    this.lastStatus = DkgStatusSchema.parse({
+      connected: false,
+      url: this.getApiUrl(),
+      contextGraphId: this.getContextGraphId(),
+      queuedSyncCount: this.store.countSyncQueue(),
+      checkedAt: new Date().toISOString(),
+    });
+  }
+
+  public startPolling(intervalMs = this.config.dkgPollMs): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      void this.syncNow().catch(() => {});
+    }, intervalMs);
+    this.pollTimer.unref();
+  }
+
+  public stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  public getCachedStatus(): DkgStatus {
+    return {
+      ...this.lastStatus,
+      url: this.getApiUrl(),
+      contextGraphId: this.getContextGraphId(),
+      queuedSyncCount: this.store.countSyncQueue(),
+    };
+  }
+
+  public async checkStatus(): Promise<DkgStatus> {
+    const url = this.getApiUrl();
+    const contextGraphId = this.getContextGraphId();
+    const checkedAt = new Date().toISOString();
+
+    let connected = false;
+    let peerId: string | undefined;
+    let lastError: string | undefined;
+
+    for (const probePath of ['/api/health', '/api/info', '/info']) {
+      try {
+        const res = await this.request(probePath, { method: 'GET' }, 4_000);
+        if (res.ok) {
+          connected = true;
+          try {
+            const data = (await res.json()) as Record<string, unknown>;
+            if (typeof data.peerId === 'string') peerId = data.peerId;
+            else if (typeof data.peer_id === 'string') peerId = data.peer_id;
+          } catch {
+            // Health response may not be JSON
+          }
+          break;
+        }
+        lastError = `DKG node responded with HTTP ${res.status}`;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const next = DkgStatusSchema.parse({
+      connected,
+      url,
+      ...(peerId ? { peerId } : {}),
+      contextGraphId,
+      queuedSyncCount: this.store.countSyncQueue(),
+      ...(connected ? {} : { lastError: lastError ?? 'DKG node unreachable' }),
+      checkedAt,
+    });
+
+    const changed =
+      next.connected !== this.lastStatus.connected ||
+      next.queuedSyncCount !== this.lastStatus.queuedSyncCount;
+    this.lastStatus = next;
+
+    if (changed) {
+      this.broadcast({ type: 'dkg_status', status: next });
+    }
+    return next;
+  }
+
+  public async publishItem(item: WorkspaceItem): Promise<void> {
+    const settings = this.store.getRuntimeSettings(this.config);
+    if (!settings.autoSyncDkg && item.visibility === 'private') {
+      return;
+    }
+
+    // Always mirror to local WM when DKG autoSync is enabled or item is shared
+    if (settings.autoSyncDkg || item.visibility !== 'private') {
+      await this.publishToWm(item);
+    }
+
+    if (item.visibility === 'team_swm' || item.visibility === 'verifiable_vm') {
+      await this.publishToSwm(item);
+    }
+  }
+
+  public async publishToWm(item: WorkspaceItem): Promise<boolean> {
+    const payload = {
+      name: `dkg-mini-${item.id}`,
+      contextGraphId: this.getContextGraphId(),
+      visibility: 'wm',
+      content: buildWorkspaceItemJsonLd(item),
+    };
+
+    try {
+      await this.sendKnowledgeAsset(payload);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.enqueueSync('wm_publish', payload, item.id);
+      this.updateStatusError(msg);
+      return false;
+    }
+  }
+
+  public createEncryptedSwmPacket(item: WorkspaceItem): SwmWirePacket {
+    const subGraph = mapModeToSubGraph(item.mode);
+    const encrypted = encryptSwmPayload(JSON.stringify(item), this.config.teamSwmPassphrase);
+
+    return SwmWirePacketSchema.parse({
+      packetId: `swm_${item.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
+      mode: item.mode,
+      subGraph,
+      senderId: item.senderId,
+      senderHandle: item.senderHandle,
+      senderKind: item.senderKind,
+      recipientId: item.recipient?.actorId,
+      recipientHandle: item.recipient?.handle,
+      recipientKind: item.recipient?.kind,
+      timestamp: item.updatedAt,
+      encrypted,
+    });
+  }
+
+  public async publishToSwm(item: WorkspaceItem): Promise<boolean> {
+    const packet = this.createEncryptedSwmPacket(item);
+    const payload = {
+      name: packet.packetId,
+      contextGraphId: this.getContextGraphId(),
+      subGraph: packet.subGraph,
+      visibility: 'swm',
+      content: packet,
+    };
+
+    try {
+      await this.sendKnowledgeAsset(payload);
+      this.store.setItemSwmSynced(item.id, true);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.enqueueSync('swm_publish', payload, item.id);
+      this.updateStatusError(msg);
+      return false;
+    }
+  }
+
+  public async publishHandoffStatusToSwm(run: HandoffRun, item: WorkspaceItem): Promise<boolean> {
+    if (item.visibility === 'private') return false;
+    const statusItem: WorkspaceItem = {
+      ...item,
+      status:
+        run.status === 'completed'
+          ? 'done'
+          : run.status === 'failed' || run.status === 'circuit_broken' || run.status === 'rejected'
+            ? 'failed'
+            : run.status === 'running'
+              ? 'running'
+              : 'accepted',
+      updatedAt: run.updatedAt,
+    };
+    const packet = this.createEncryptedSwmPacket(statusItem);
+    const payload = {
+      name: `status_${run.runId}_${run.status}_${Date.now()}`,
+      contextGraphId: this.getContextGraphId(),
+      subGraph: 'tasks' as SwmSubGraph,
+      visibility: 'swm',
+      content: packet,
+    };
+
+    try {
+      await this.sendKnowledgeAsset(payload);
+      return true;
+    } catch {
+      this.store.enqueueSync('swm_status', payload, item.id);
+      return false;
+    }
+  }
+
+  public async pollSwm(): Promise<number> {
+    const contextGraphId = this.getContextGraphId();
+    const res = await this.request(
+      '/api/query',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contextGraphId,
+          subGraphs: ['chat', 'tasks', 'decisions'],
+          limit: 50,
+        }),
+      },
+      6_000,
+    );
+
+    if (!res.ok) {
+      throw new Error(`DKG /api/query failed with HTTP ${res.status}`);
+    }
+
+    const body = (await res.json()) as unknown;
+    const rawEntries = this.extractQueryResults(body);
+    let importedCount = 0;
+
+    for (const raw of rawEntries) {
+      const candidate =
+        raw && typeof raw === 'object' && 'content' in raw
+          ? (raw as Record<string, unknown>).content
+          : raw;
+      const parsedPacket = SwmWirePacketSchema.safeParse(candidate);
+      if (!parsedPacket.success) continue;
+
+      const packet = parsedPacket.data;
+      if (this.store.hasSeenSwmPacket(packet.packetId)) continue;
+
+      // Ignore packets originating from our own local actors
+      if (this.store.isSelfOrOwnedActor(packet.senderId)) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        continue;
+      }
+
+      if (!this.isAddressedToLocalWorkspace(packet)) {
+        continue;
+      }
+
+      let decryptedItem: WorkspaceItem;
+      try {
+        const jsonStr = decryptSwmPayload(packet.encrypted, this.config.teamSwmPassphrase);
+        decryptedItem = WorkspaceItemSchema.parse(JSON.parse(jsonStr));
+      } catch {
+        // Cannot decrypt (wrong team passphrase or malformed); skip without crashing loop
+        continue;
+      }
+
+      const persisted = this.store.upsertExternalItem({
+        ...decryptedItem,
+        swmSynced: true,
+      });
+      this.store.markSeenSwmPacket(packet.packetId);
+      importedCount += 1;
+
+      this.broadcast({
+        type: persisted.created ? 'item_created' : 'item_updated',
+        item: persisted.item,
+      });
+
+      const recipientHandle =
+        packet.recipientHandle ??
+        persisted.item.recipient?.handle ??
+        this.store.getSelfIdentity().handle;
+      this.broadcast({
+        type: 'inbox_delivery',
+        recipientHandle,
+        item: persisted.item,
+      });
+
+      if (persisted.created && persisted.item.mode === 'handoff') {
+        this.maybeAutoAcceptHandoff(persisted.item);
+      }
+    }
+
+    return importedCount;
+  }
+
+  public async anchorToVm(
+    itemId: string,
+  ): Promise<{ item: WorkspaceItem; ual: string; jobId?: string }> {
+    const item = this.store.getItemById(itemId);
+    if (!item) {
+      throw new Error(`Item ${itemId} not found`);
+    }
+
+    const assetName = `dkg-mini-${item.id}`;
+    // Ensure asset exists in WM first before anchoring to VM
+    try {
+      await this.sendKnowledgeAsset({
+        name: assetName,
+        contextGraphId: this.getContextGraphId(),
+        visibility: 'wm',
+        content: buildWorkspaceItemJsonLd(item),
+      });
+    } catch {
+      // Proceed to VM publish endpoint in case asset already exists or node handles directly
+    }
+
+    const res = await this.request(
+      `/api/knowledge-assets/${encodeURIComponent(assetName)}/vm/publish-async`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contextGraphId: this.getContextGraphId(),
+          content: buildWorkspaceItemJsonLd(item),
+        }),
+      },
+      10_000,
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`DKG VM anchor failed (HTTP ${res.status}): ${errText || 'unavailable'}`);
+    }
+
+    const data = (await res.json()) as Record<string, unknown>;
+    const jobId = typeof data.jobId === 'string' ? data.jobId : undefined;
+    const ual =
+      (typeof data.ual === 'string' && data.ual) ||
+      (typeof data.UAL === 'string' && data.UAL) ||
+      (typeof data.assertionId === 'string' && data.assertionId) ||
+      `did:dkg:v10:${this.getContextGraphId()}:${assetName}`;
+
+    const updated = this.store.setItemDkgUal(item.id, ual, 'verifiable_vm')!;
+    this.broadcast({ type: 'item_updated', item: updated });
+    this.broadcast({ type: 'bot_mood', mood: 'happy', reason: `Anchored ${ual}` });
+
+    return { item: updated, ual, ...(jobId ? { jobId } : {}) };
+  }
+
+  public async flushSyncQueue(): Promise<number> {
+    const entries = this.store.listSyncQueue(50);
+    let flushed = 0;
+
+    for (const entry of entries) {
+      try {
+        const payload = JSON.parse(entry.payloadJson) as Record<string, unknown>;
+        await this.sendKnowledgeAsset(payload);
+        this.store.deleteSyncQueueEntry(entry.id);
+        if (entry.opType === 'swm_publish' && entry.itemId) {
+          this.store.setItemSwmSynced(entry.itemId, true);
+        }
+        flushed += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.markSyncQueueAttempt(entry.id, msg);
+        // Stop flushing further queued items if node is offline
+        break;
+      }
+    }
+
+    return flushed;
+  }
+
+  public async syncNow(): Promise<DkgSyncSummary> {
+    const statusBefore = await this.checkStatus();
+    if (!statusBefore.connected) {
+      return { status: statusBefore, flushed: 0, pulled: 0 };
+    }
+
+    const flushed = await this.flushSyncQueue();
+    let pulled = 0;
+    try {
+      pulled = await this.pollSwm();
+    } catch (err) {
+      this.updateStatusError(err instanceof Error ? err.message : String(err));
+    }
+
+    const status = await this.checkStatus();
+    return { status, flushed, pulled };
+  }
+
+  private async sendKnowledgeAsset(payload: Record<string, unknown>): Promise<void> {
+    const res = await this.request(
+      '/api/knowledge-assets',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      6_000,
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`DKG /api/knowledge-assets failed HTTP ${res.status}: ${text}`);
+    }
+  }
+
+  private isAddressedToLocalWorkspace(packet: SwmWirePacket): boolean {
+    if (!packet.recipientKind || packet.recipientKind === 'team') {
+      return true;
+    }
+    if (packet.recipientHandle?.toLowerCase() === '@team') {
+      return true;
+    }
+
+    const self = this.store.getSelfIdentity();
+    const localAgents = this.store.listLocalAgents();
+    const localIds = new Set([self.actorId, ...localAgents.map((a) => a.actorId)]);
+    const localHandles = new Set(
+      [self.handle, ...localAgents.map((a) => a.handle)].map((h) => h.toLowerCase()),
+    );
+
+    if (packet.recipientId && localIds.has(packet.recipientId)) return true;
+    if (packet.recipientHandle && localHandles.has(packet.recipientHandle.toLowerCase())) {
+      return true;
+    }
+    return false;
+  }
+
+  private maybeAutoAcceptHandoff(item: WorkspaceItem): void {
+    if (!this.onAutoAcceptHandoff) return;
+
+    const sender = this.store.findActorByHandleOrId(item.senderId) ??
+      this.store.findActorByHandleOrId(item.senderHandle);
+    const target = item.handoff?.targetActorId
+      ? this.store.getActorById(item.handoff.targetActorId)
+      : item.handoff?.targetHandle
+        ? this.store.findActorByHandleOrId(item.handoff.targetHandle)
+        : undefined;
+
+    const trustedSender = Boolean(sender && sender.trustLevel === 'trusted' && sender.autoAcceptHandoffs);
+    const autoTarget = Boolean(target && target.autoAcceptHandoffs);
+
+    if (trustedSender || autoTarget) {
+      this.onAutoAcceptHandoff(item);
+    }
+  }
+
+  private extractQueryResults(body: unknown): unknown[] {
+    if (Array.isArray(body)) return body;
+    if (!body || typeof body !== 'object') return [];
+    const obj = body as Record<string, unknown>;
+    if (Array.isArray(obj.results)) return obj.results;
+    if (Array.isArray(obj.packets)) return obj.packets;
+    if (Array.isArray(obj.data)) return obj.data;
+    if (Array.isArray(obj.items)) return obj.items;
+    return [];
+  }
+
+  private updateStatusError(message: string): void {
+    this.lastStatus = DkgStatusSchema.parse({
+      ...this.lastStatus,
+      connected: false,
+      queuedSyncCount: this.store.countSyncQueue(),
+      lastError: message,
+      checkedAt: new Date().toISOString(),
+    });
+    this.broadcast({ type: 'dkg_status', status: this.lastStatus });
+  }
+
+  private getApiUrl(): string {
+    return (this.store.getSetting('dkgApiUrl') ?? this.config.dkgApiUrl).replace(/\/+$/, '');
+  }
+
+  private getContextGraphId(): string {
+    return this.store.getSetting('dkgContextGraphId') ?? this.config.dkgContextGraphId;
+  }
+
+  private async request(
+    routePath: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = new Headers(init.headers);
+      if (this.config.dkgAuthToken) {
+        headers.set('Authorization', `Bearer ${this.config.dkgAuthToken}`);
+      }
+      return await this.fetchFn(`${this.getApiUrl()}${routePath}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
