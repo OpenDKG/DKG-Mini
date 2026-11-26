@@ -202,9 +202,87 @@ export const AiAssistResponseSchema = z.object({
   checklist: z.array(ChecklistStepSchema).optional(),
   stickyColor: StickyMetaSchema.shape.color.optional(),
   dueAt: z.string().optional(),
+  guardWarning: z.string().optional(),
   providerUsed: z.string(),
 });
 export type AiAssistResponse = z.infer<typeof AiAssistResponseSchema>;
+
+export const GuardModeSchema = z.enum(['strict', 'hitl', 'audit']);
+export type GuardMode = z.infer<typeof GuardModeSchema>;
+
+export const GuardSeveritySchema = z.enum(['low', 'medium', 'high', 'critical']);
+export type GuardSeverity = z.infer<typeof GuardSeveritySchema>;
+
+export const GuardCategorySchema = z.enum([
+  'prompt_injection',
+  'secret_exfiltration',
+  'dangerous_command',
+  'suspicious_dependency',
+  'phishing_drainer',
+  'obfuscation',
+]);
+export type GuardCategory = z.infer<typeof GuardCategorySchema>;
+
+export const GuardSourceSchema = z.enum([
+  'handoff_input',
+  'handoff_step',
+  'swm_inbound',
+  'email_inbound',
+  'ai_assist',
+  'dropshelf_file',
+  'manual_scan',
+]);
+export type GuardSource = z.infer<typeof GuardSourceSchema>;
+
+export const GuardVerdictActionSchema = z.enum(['allow', 'flag', 'quarantine', 'block']);
+export type GuardVerdictAction = z.infer<typeof GuardVerdictActionSchema>;
+
+export const GuardFindingSchema = z.object({
+  ruleId: z.string(),
+  category: GuardCategorySchema,
+  severity: GuardSeveritySchema,
+  message: z.string(),
+  excerpt: z.string().max(160).optional(),
+  engine: z.enum(['local_heuristic', 'umanitek_blackbox']).default('local_heuristic'),
+});
+export type GuardFinding = z.infer<typeof GuardFindingSchema>;
+
+export const GuardScanResultSchema = z.object({
+  safe: z.boolean(),
+  action: GuardVerdictActionSchema,
+  riskScore: z.number().int().min(0).max(100),
+  mode: GuardModeSchema,
+  engineUsed: z.enum(['local_heuristic', 'umanitek_blackbox', 'hybrid']),
+  findings: z.array(GuardFindingSchema),
+  checkedAt: z.string(),
+});
+export type GuardScanResult = z.infer<typeof GuardScanResultSchema>;
+
+export const SecurityEventSchema = z.object({
+  id: z.number().int().optional(),
+  source: GuardSourceSchema,
+  sourceId: z.string().optional(),
+  actorHandle: z.string().optional(),
+  action: GuardVerdictActionSchema,
+  severity: GuardSeveritySchema,
+  riskScore: z.number().int().min(0).max(100),
+  summary: z.string(),
+  findings: z.array(GuardFindingSchema),
+  engineUsed: z.string(),
+  createdAt: z.string(),
+});
+export type SecurityEvent = z.infer<typeof SecurityEventSchema>;
+
+export const BlackboxStatusSchema = z.object({
+  mode: GuardModeSchema,
+  umanitekCliAvailable: z.boolean(),
+  umanitekCliPath: z.string().optional(),
+  totalEvents: z.number().int().min(0),
+  blockedCount: z.number().int().min(0),
+  quarantinedCount: z.number().int().min(0),
+  flaggedCount: z.number().int().min(0),
+});
+export type BlackboxStatus = z.infer<typeof BlackboxStatusSchema>;
 
 export const InboxAckRequestSchema = z.object({
   actorId: z.string().min(1),
@@ -338,6 +416,10 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('mail_synced'),
     count: z.number().int().min(0),
+  }),
+  z.object({
+    type: z.literal('security_event'),
+    event: SecurityEventSchema,
   }),
 ]);
 export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;
