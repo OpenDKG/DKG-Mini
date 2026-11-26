@@ -138,7 +138,9 @@ export function MagicInput({
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
-  const voiceHoldRef = useRef(false);
+  const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pttHeldRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
   const visInfo = VISIBILITY_OPTIONS.find((v) => v.value === visibility) ?? VISIBILITY_OPTIONS[0];
@@ -156,6 +158,7 @@ export function MagicInput({
 
   useEffect(() => {
     return () => {
+      if (pttTimerRef.current) clearTimeout(pttTimerRef.current);
       try {
         recognitionRef.current?.stop();
       } catch {
@@ -666,25 +669,49 @@ export function MagicInput({
             {customization.voiceTtsEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
           </button>
 
-          {/* Voice Mic (Toggle / Hold Push-to-Talk) */}
+          {/* Voice Mic (Tap to Toggle / Hold >280ms Push-to-Talk) */}
           <button
             type="button"
-            onClick={handleToggleVoice}
-            onPointerDown={() => {
-              if (!voiceActive) {
-                voiceHoldRef.current = false;
-                setTimeout(() => {
-                  if (!voiceActive) voiceHoldRef.current = true;
-                }, 320);
+            onClick={() => {
+              if (suppressNextClickRef.current) {
+                suppressNextClickRef.current = false;
+                return;
               }
+              handleToggleVoice();
+            }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || voiceActive) return;
+              if (pttTimerRef.current) clearTimeout(pttTimerRef.current);
+              pttHeldRef.current = false;
+              suppressNextClickRef.current = false;
+              pttTimerRef.current = setTimeout(() => {
+                pttTimerRef.current = null;
+                pttHeldRef.current = true;
+                startVoice();
+              }, 280);
             }}
             onPointerUp={() => {
-              if (voiceHoldRef.current && voiceActive) {
-                voiceHoldRef.current = false;
+              if (pttTimerRef.current) {
+                clearTimeout(pttTimerRef.current);
+                pttTimerRef.current = null;
+              }
+              if (pttHeldRef.current) {
+                pttHeldRef.current = false;
+                suppressNextClickRef.current = true;
                 stopVoice();
               }
             }}
-            title={voiceActive ? 'Stop Voice Dictation' : 'Voice Mode (Click to toggle or Hold PTT)'}
+            onPointerCancel={() => {
+              if (pttTimerRef.current) {
+                clearTimeout(pttTimerRef.current);
+                pttTimerRef.current = null;
+              }
+              if (pttHeldRef.current) {
+                pttHeldRef.current = false;
+                stopVoice();
+              }
+            }}
+            title={voiceActive ? 'Stop Voice Dictation' : 'Voice Mode (Tap to toggle or Hold PTT)'}
             className="cursor-pointer rounded-xl p-1.5 transition"
             style={{
               background: voiceActive ? modeTheme.softTintRgba : 'var(--surface-chip)',

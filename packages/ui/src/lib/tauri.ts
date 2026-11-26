@@ -185,12 +185,14 @@ export async function listenTauriWindowModeChanged(
   }
 }
 
-export async function listenTauriOpenCaptures(handler: () => void): Promise<() => void> {
+export async function listenTauriOpenCaptures(
+  handler: (path?: string) => void,
+): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   try {
     const { listen } = await import('@tauri-apps/api/event');
-    const unlisten = await listen('open-captures', () => {
-      handler();
+    const unlisten = await listen<string | undefined>('open-captures', (event) => {
+      handler(typeof event.payload === 'string' ? event.payload : undefined);
     });
     return unlisten;
   } catch (err) {

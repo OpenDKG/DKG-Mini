@@ -291,8 +291,8 @@ export function App() {
       else cleanupWinMode = fn;
     });
 
-    void listenTauriOpenCaptures(() => {
-      void openTauriCapturesFolder();
+    void listenTauriOpenCaptures((capturesPath) => {
+      showBanner(capturesPath ? `Opened Captures: ${capturesPath}` : 'Opened Captures folder');
     }).then((fn) => {
       if (cancelled) fn();
       else cleanupOpenCaptures = fn;
