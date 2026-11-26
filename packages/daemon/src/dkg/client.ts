@@ -218,17 +218,33 @@ export class DkgBridge {
   public createEncryptedSwmPacket(item: WorkspaceItem): SwmWirePacket {
     const subGraph = mapModeToSubGraph(item.mode);
     const encrypted = encryptSwmPayload(JSON.stringify(item), this.config.teamSwmPassphrase);
+    const self = this.store.getSelfIdentity();
+    const isLocalOrigin = this.store.isSelfOrOwnedActor(item.senderId);
+    const packetSender = isLocalOrigin
+      ? { senderId: item.senderId, senderHandle: item.senderHandle, senderKind: item.senderKind }
+      : { senderId: self.actorId, senderHandle: self.handle, senderKind: self.kind };
+    const allRecipients = [
+      ...(item.recipient ? [item.recipient] : []),
+      ...(item.recipients ?? []),
+    ];
+    const primaryRecipient = allRecipients[0];
+    const recipientIds = Array.from(
+      new Set(allRecipients.map((r) => r.actorId).filter((id): id is string => Boolean(id))),
+    );
+    const recipientHandles = Array.from(
+      new Set(allRecipients.map((r) => r.handle).filter((h): h is string => Boolean(h))),
+    );
 
     return SwmWirePacketSchema.parse({
       packetId: `swm_${item.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
       mode: item.mode,
       subGraph,
-      senderId: item.senderId,
-      senderHandle: item.senderHandle,
-      senderKind: item.senderKind,
-      recipientId: item.recipient?.actorId,
-      recipientHandle: item.recipient?.handle,
-      recipientKind: item.recipient?.kind,
+      ...packetSender,
+      recipientId: primaryRecipient?.actorId,
+      recipientHandle: primaryRecipient?.handle,
+      recipientKind: primaryRecipient?.kind,
+      ...(recipientIds.length > 0 ? { recipientIds } : {}),
+      ...(recipientHandles.length > 0 ? { recipientHandles } : {}),
       timestamp: item.updatedAt,
       encrypted,
     });
@@ -560,6 +576,15 @@ export class DkgBridge {
     if (packet.recipientHandle?.toLowerCase() === '@team') {
       return true;
     }
+    if (packet.recipientHandles?.some((h) => h.toLowerCase() === '@team')) {
+      return true;
+    }
+
+    // Updates to an existing shared item in our local DB (e.g. teammate ticking a Plan step) always sync back.
+    const itemIdMatch = packet.packetId.match(/^swm_(.+)_[a-f0-9]{8}$/);
+    if (itemIdMatch && this.store.getItemById(itemIdMatch[1])) {
+      return true;
+    }
 
     const self = this.store.getSelfIdentity();
     const localAgents = this.store.listLocalAgents();
@@ -572,6 +597,8 @@ export class DkgBridge {
     if (packet.recipientHandle && localHandles.has(packet.recipientHandle.toLowerCase())) {
       return true;
     }
+    if (packet.recipientIds?.some((id) => localIds.has(id))) return true;
+    if (packet.recipientHandles?.some((h) => localHandles.has(h.toLowerCase()))) return true;
     return false;
   }
 

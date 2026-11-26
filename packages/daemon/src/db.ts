@@ -990,6 +990,12 @@ export class DaemonStore {
     const now = nowIso();
     const nextDueAt = input.dueAt === null ? undefined : (input.dueAt ?? existing.dueAt);
     const dueAtChanged = input.dueAt !== undefined && input.dueAt !== existing.dueAt;
+    const nextRecipient =
+      input.recipient !== undefined ? this.resolveRecipient(input.recipient) : existing.recipient;
+    const nextRecipients =
+      input.recipients !== undefined
+        ? input.recipients.map((r) => this.resolveRecipient(r))
+        : existing.recipients;
 
     const updated = WorkspaceItemSchema.parse({
       ...existing,
@@ -997,6 +1003,8 @@ export class DaemonStore {
       body: input.body ?? existing.body,
       dueAt: nextDueAt,
       status: input.status ?? existing.status,
+      recipient: nextRecipient,
+      recipients: nextRecipients,
       checklist: input.checklist
         ? input.checklist.map((c) => ChecklistStepSchema.parse(c))
         : existing.checklist,
@@ -1009,6 +1017,7 @@ export class DaemonStore {
       .prepare(
         `UPDATE items SET
           title = ?, body = ?, due_at = ?, status = ?,
+          recipient_json = ?, recipients_json = ?,
           checklist_json = ?, sticky_json = ?, visibility = ?,
           reminder_notified_at = CASE WHEN ? = 1 THEN NULL ELSE reminder_notified_at END,
           updated_at = ?
@@ -1019,6 +1028,8 @@ export class DaemonStore {
         updated.body,
         updated.dueAt ?? null,
         updated.status,
+        updated.recipient ? JSON.stringify(updated.recipient) : null,
+        updated.recipients ? JSON.stringify(updated.recipients) : null,
         updated.checklist ? JSON.stringify(updated.checklist) : null,
         updated.sticky ? JSON.stringify(updated.sticky) : null,
         updated.visibility,

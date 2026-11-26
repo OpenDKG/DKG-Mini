@@ -123,7 +123,7 @@ describe('v0.4 AI Writing & Structuring Assist (/api/ai/assist & encrypted setti
       body: JSON.stringify({
         mode: 'sticky',
         action: 'sticky',
-        prompt: 'Ideja: dodati brzu pretragu za beleške',
+        prompt: 'Idea: add instant workspace search across notes',
       }),
     });
     expect(ideaRes.status).toBe(200);
@@ -166,7 +166,7 @@ describe('v0.4 AI Writing & Structuring Assist (/api/ai/assist & encrypted setti
     expect(bulletJson.result.checklist![0].text).toContain('Prepare demo');
   });
 
-  it('extracts English and Serbian dueAt timestamps for reminders and cleans title', async () => {
+  it('extracts English dueAt timestamps for reminders and cleans title', async () => {
     const fixedNow = new Date('2026-11-26T10:00:00.000Z');
     const enResult = runAiAssistHeuristic(
       {
@@ -180,29 +180,17 @@ describe('v0.4 AI Writing & Structuring Assist (/api/ai/assist & encrypted setti
     expect(enResult.dueAt).toBe('2026-11-26T10:05:00.000Z');
     expect(enResult.title).toBe('Join standup call');
 
-    const srResult = runAiAssistHeuristic(
+    const enTomorrow = runAiAssistHeuristic(
       {
         mode: 'reminder',
         action: 'reminder',
-        prompt: 'Podseti me za 15 min da proverim build',
+        prompt: 'Remind me tomorrow at 10:30: Check release build',
         tone: 'concise',
       },
       fixedNow,
     );
-    expect(srResult.dueAt).toBe('2026-11-26T10:15:00.000Z');
-    expect(srResult.title).toBe('Proverim build');
-
-    const srTomorrow = runAiAssistHeuristic(
-      {
-        mode: 'reminder',
-        action: 'reminder',
-        prompt: 'Podseti me sutra u 10:30: Proveri build',
-        tone: 'concise',
-      },
-      fixedNow,
-    );
-    expect(srTomorrow.dueAt).toBeDefined();
-    expect(srTomorrow.title).toBe('Proveri build');
+    expect(enTomorrow.dueAt).toBeDefined();
+    expect(enTomorrow.title).toBe('Check release build');
 
     const { baseUrl } = await startTestApp({ aiProvider: 'heuristic' });
     const httpRes = await fetch(`${baseUrl}/api/ai/assist`, {
@@ -211,7 +199,7 @@ describe('v0.4 AI Writing & Structuring Assist (/api/ai/assist & encrypted setti
       body: JSON.stringify({
         mode: 'reminder',
         action: 'reminder',
-        prompt: 'Podseti me za 15 min da pošaljem izveštaj',
+        prompt: 'Remind me in 15 min to send the weekly report',
       }),
     });
     expect(httpRes.status).toBe(200);

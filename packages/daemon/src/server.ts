@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
 import { URL } from 'node:url';
 import {
   AddContactRequestSchema,
@@ -12,6 +14,7 @@ import {
   ItemStatusSchema,
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
+  SaveCaptureRequestSchema,
   TrustLevelSchema,
   UpdateItemRequestSchema,
   WorkspaceModeSchema,
@@ -42,6 +45,7 @@ import {
 import { OtpError, OtpService, RequestOtpSchema, VerifyOtpSchema } from './otp.js';
 import {
   StagingValidationError,
+  ensureCapturesDir,
   getSandboxPolicy,
   openCapturesFolder,
   removeStagedFileSafely,
@@ -393,22 +397,34 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             return;
           }
         }
-        const item = store.createItem(input);
+        const normalizedInput: CreateItemRequest =
+          !input.recipient && input.recipients && input.recipients.length > 0
+            ? { ...input, recipient: input.recipients[0] }
+            : input;
+        const item = store.createItem(normalizedInput);
         broadcast({ type: 'item_created', item });
-        if (item.recipient?.handle) {
-          broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
-          if (item.mode === 'message' || item.mode === 'handoff') {
-            broadcast({
-              type: 'peek_notification',
-              id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-              mode: item.mode,
-              title: item.title,
-              body: item.body || `${item.mode} for ${item.recipient.handle}`,
-              itemId: item.id,
-              actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
-              timestamp: new Date().toISOString(),
-            });
-          }
+        const allTargets = [
+          ...(item.recipient ? [item.recipient] : []),
+          ...(item.recipients ?? []),
+        ];
+        const seenHandles = new Set<string>();
+        for (const target of allTargets) {
+          const handleKey = target.handle.toLowerCase();
+          if (seenHandles.has(handleKey)) continue;
+          seenHandles.add(handleKey);
+          broadcast({ type: 'inbox_delivery', recipientHandle: target.handle, item });
+        }
+        if (allTargets.length > 0 && (item.mode === 'message' || item.mode === 'handoff')) {
+          broadcast({
+            type: 'peek_notification',
+            id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            mode: item.mode,
+            title: item.title,
+            body: item.body || `${item.mode} for ${allTargets.map((t) => t.handle).join(', ')}`,
+            itemId: item.id,
+            actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
+            timestamp: new Date().toISOString(),
+          });
         }
         void dkg.publishItem(item);
         sendJson(res, 201, { item });
@@ -424,6 +440,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           const item = store.updateItem(id, patch);
           if (!item) throw new HttpError(404, `Item ${id} not found`);
           broadcast({ type: 'item_updated', item });
+          if (item.visibility !== 'private') {
+            void dkg.publishItem(item);
+          }
           sendJson(res, 200, { item });
           return;
         }
@@ -490,12 +509,20 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         }
 
         const self = store.getSelfIdentity();
+        const effectiveRecipients =
+          parseReq.recipients && parseReq.recipients.length > 0
+            ? parseReq.recipients
+            : recipient
+              ? [recipient]
+              : undefined;
+        const primaryRecipient = recipient ?? effectiveRecipients?.[0];
         const createPayload: CreateItemRequest = {
           mode: parsed.mode,
           title: parsed.title,
           body: parsed.body,
           dueAt: parsed.dueAt,
-          recipient,
+          recipient: primaryRecipient,
+          recipients: effectiveRecipients,
           targetAgent: parsed.targetAgent,
           checklist: parsed.checklist,
           sticky:
@@ -508,9 +535,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
                   taskId: `task_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
                   sourceActorId: self.actorId,
                   sourceHandle: self.handle,
-                  targetActorId: recipient?.actorId,
+                  targetActorId: primaryRecipient?.actorId,
                   targetHandle:
-                    recipient?.handle ?? `${self.handle}/${parsed.targetAgent ?? 'opencode'}`,
+                    primaryRecipient?.handle ?? `${self.handle}/${parsed.targetAgent ?? 'opencode'}`,
                   targetAgentRuntime: parsed.targetAgent ?? 'opencode',
                   instructions: parsed.handoffInstructions ?? parsed.body,
                   contextNotes: [],
@@ -528,20 +555,28 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
         const item = store.createItem(createPayload);
         broadcast({ type: 'item_created', item });
-        if (item.recipient?.handle) {
-          broadcast({ type: 'inbox_delivery', recipientHandle: item.recipient.handle, item });
-          if (item.mode === 'message' || item.mode === 'handoff') {
-            broadcast({
-              type: 'peek_notification',
-              id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-              mode: item.mode,
-              title: item.title,
-              body: item.body || `${item.mode} for ${item.recipient.handle}`,
-              itemId: item.id,
-              actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
-              timestamp: new Date().toISOString(),
-            });
-          }
+        const allTargets = [
+          ...(item.recipient ? [item.recipient] : []),
+          ...(item.recipients ?? []),
+        ];
+        const seenHandles = new Set<string>();
+        for (const target of allTargets) {
+          const handleKey = target.handle.toLowerCase();
+          if (seenHandles.has(handleKey)) continue;
+          seenHandles.add(handleKey);
+          broadcast({ type: 'inbox_delivery', recipientHandle: target.handle, item });
+        }
+        if (allTargets.length > 0 && (item.mode === 'message' || item.mode === 'handoff')) {
+          broadcast({
+            type: 'peek_notification',
+            id: `peek_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            mode: item.mode,
+            title: item.title,
+            body: item.body || `${item.mode} for ${allTargets.map((t) => t.handle).join(', ')}`,
+            itemId: item.id,
+            actionLabel: item.mode === 'handoff' ? 'Run' : 'Open',
+            timestamp: new Date().toISOString(),
+          });
         }
         void dkg.publishItem(item);
         broadcast({ type: 'bot_mood', mood: 'happy', reason: `Saved ${item.mode}` });
@@ -990,6 +1025,50 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const input = OpenCapturesSchema.parse(rawBody);
         const result = await openCapturesFolder(dataDir, { open: input.open });
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tools/save-capture') {
+        const rawBody = await readJsonBody(req, 50 * 1024 * 1024);
+        const input = SaveCaptureRequestSchema.parse(rawBody);
+        const rawBase = path
+          .basename(input.name)
+          .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
+          .trim();
+        const fallbackExt = input.kind === 'screenshot' ? '.png' : '.webm';
+        const hasExt = /\.(png|jpe?g|webp|webm|mp4)$/i.test(rawBase);
+        const safeName = `${rawBase && rawBase !== '.' && rawBase !== '..' ? rawBase : `capture-${Date.now()}`}${hasExt ? '' : fallbackExt}`;
+
+        const stripped = input.base64Data.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+        if (!stripped || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(stripped)) {
+          throw new HttpError(400, 'Invalid base64Data payload');
+        }
+        const buf = Buffer.from(stripped.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+        const capturesDir = ensureCapturesDir(dataDir);
+        const targetPath = path.resolve(capturesDir, safeName);
+        if (!targetPath.startsWith(path.resolve(capturesDir))) {
+          throw new HttpError(400, 'Unsafe capture target path');
+        }
+        fs.writeFileSync(targetPath, buf);
+
+        let attachment;
+        if (input.stageToDropShelf) {
+          const staged = stageUploadedFile(dataDir, {
+            name: safeName,
+            mimeType: input.mimeType,
+            base64Data: input.base64Data,
+            exifStripped: false,
+          });
+          attachment = store.addStagedAttachment(staged);
+          broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
+        }
+
+        sendJson(res, 201, {
+          path: targetPath,
+          fileName: safeName,
+          sizeBytes: buf.length,
+          ...(attachment ? { attachment } : {}),
+        });
         return;
       }
 

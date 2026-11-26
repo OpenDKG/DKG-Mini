@@ -39,7 +39,7 @@ Reply ONLY with a single valid JSON object (no markdown fences, no extra text) m
 }
 
 Language rule:
-- Match the user's language (e.g., Serbian or English) unless action is "translate" with a targetLanguage.
+- Always write clear, natural English output unless action is "translate" with an explicit targetLanguage.
 
 Mode rules:
 - message: Populate "subject", "title" (matching subject), and a complete ready-to-send email in "text" (greeting, crisp paragraphs, sign-off). For action "reply", respond directly to the provided context and preserve a "Re: ..." subject.
@@ -49,30 +49,10 @@ Mode rules:
 - note: Populate a structured "title" and refined/summarized/expanded "text".
 - handoff: Populate a clear "title" and a structured, sandbox-safe delegation spec in "text" (Objective, Steps, Verification, Safety Guardrails - no destructive commands).`;
 
-const SERBIAN_DIACRITIC_RE = /[čćžšđČĆŽŠĐ]/;
-const SERBIAN_WORD_RE =
-  /\b(?:podseti|podsetnik|sutra|danas|večeras|veceras|ujutru|za\s+\d+\s*(?:s|sec|sek|sekundi|m|min|minut|minuta|h|sat|sata|sati)|u\s+\d{1,2}:\d{2}|zdravo|pozdrav|poštovani|postovani|srdačan|srdacan|hvala|molim|treba|uraditi|uradi|napravi|napiši|napisi|odgovori|odgovor|hitno|ideja|sastanak|izveštaj|izvestaj|projekat|zadatak|proveri|pošalji|posalji|beleška|beleska|lepljiva|sažmi|sazmi|proširi|prosiri|poboljšaj|poboljsaj|prevedi|srpski|engleski|molba|potvrda|obaveštenje|obavestenje|mejl|poruka)\b/i;
-
 const STICKY_TAG_RE = /#(sun|peach|mint|sky|rose|lavender)\b/i;
 
 function makeStepId(): string {
   return `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
-}
-
-function detectSerbian(text: string): boolean {
-  return SERBIAN_DIACRITIC_RE.test(text) || SERBIAN_WORD_RE.test(text);
-}
-
-function resolveTargetLanguage(request: AiAssistRequest, combinedText: string): 'sr' | 'en' | 'other' {
-  const raw = (request.targetLanguage ?? '').trim().toLowerCase();
-  if (raw) {
-    if (raw === 'sr' || raw.includes('serb') || raw.includes('srps')) return 'sr';
-    if (raw === 'en' || raw.includes('engl')) return 'en';
-    return 'other';
-  }
-  if (/\b(?:to|na|in)\s+(?:serbian|srpski|srpskom)\b/i.test(request.prompt)) return 'sr';
-  if (/\b(?:to|na|in)\s+(?:english|engleski|engleskom)\b/i.test(request.prompt)) return 'en';
-  return detectSerbian(combinedText) ? 'en' : 'sr';
 }
 
 function capitalizeFirst(text: string): string {
@@ -127,19 +107,19 @@ function inferStickyColor(text: string): StickyColor {
     return StickyColorSchema.parse(tagMatch[1].toLowerCase());
   }
   const lower = text.toLowerCase();
-  if (/\b(?:urgent|hitno|asap|critical|alert|deadline|rok|važno|vazno|blocker)\b/i.test(lower)) {
+  if (/\b(?:urgent|asap|critical|alert|deadline|important|blocker)\b/i.test(lower)) {
     return 'rose';
   }
-  if (/\b(?:idea|ideja|brainstorm|concept|spark|predlog|zamisl)\b/i.test(lower)) {
+  if (/\b(?:idea|brainstorm|concept|spark|proposal)\b/i.test(lower)) {
     return 'sun';
   }
-  if (/\b(?:done|health|zdravlje|gym|water|habit|completed|završeno|zavrseno|success)\b/i.test(lower)) {
+  if (/\b(?:done|health|gym|water|habit|completed|success)\b/i.test(lower)) {
     return 'mint';
   }
-  if (/\b(?:code|link|url|http|api|bug|deploy|git|doc|docs|kod|server|build|test)\b/i.test(lower)) {
+  if (/\b(?:code|link|url|http|api|bug|deploy|git|doc|docs|server|build|test)\b/i.test(lower)) {
     return 'sky';
   }
-  if (/\b(?:personal|lično|licno|home|kuća|kuca|family|porodica|call|pozovi|buy|kupi)\b/i.test(lower)) {
+  if (/\b(?:personal|home|family|call|buy)\b/i.test(lower)) {
     return 'lavender';
   }
   return 'peach';
@@ -166,7 +146,7 @@ function parseChecklistSteps(text: string): ChecklistStep[] {
     return bulletSteps.slice(0, 6);
   }
 
-  const cleaned = stripLeadingCommand(text).replace(/^(?:plan|checklist|steps|koraci)\s*:\s*/i, '');
+  const cleaned = stripLeadingCommand(text).replace(/^(?:plan|checklist|steps)\s*:\s*/i, '');
   const delimited = cleaned
     .split(/[;\n]/)
     .flatMap((chunk) => (chunk.includes(',') ? chunk.split(',') : [chunk]))
@@ -184,21 +164,14 @@ function parseChecklistSteps(text: string): ChecklistStep[] {
   return [];
 }
 
-function generateDefaultChecklist(topic: string, isSerbian: boolean): ChecklistStep[] {
+function generateDefaultChecklist(topic: string): ChecklistStep[] {
   const cleanTopic = truncateText(stripLeadingCommand(topic) || topic, 64);
-  const templates = isSerbian
-    ? [
-        `Definiši cilj, obim i ključne zahteve za: ${cleanTopic}`,
-        `Pripremi potrebne resurse i početni nacrt za: ${cleanTopic}`,
-        `Realizuj glavne zadatke i prati napredak za: ${cleanTopic}`,
-        `Proveri rezultate, testiraj i finalizuj: ${cleanTopic}`,
-      ]
-    : [
-        `Define scope, requirements, and success criteria for ${cleanTopic}`,
-        `Gather resources and draft initial outline for ${cleanTopic}`,
-        `Execute core implementation tasks for ${cleanTopic}`,
-        `Review, verify, and finalize ${cleanTopic}`,
-      ];
+  const templates = [
+    `Define scope, requirements, and success criteria for ${cleanTopic}`,
+    `Gather resources and draft initial outline for ${cleanTopic}`,
+    `Execute core implementation tasks for ${cleanTopic}`,
+    `Review, verify, and finalize ${cleanTopic}`,
+  ];
   return templates.map((text) => ({ id: makeStepId(), text, done: false }));
 }
 
@@ -243,29 +216,8 @@ function extractContextMeta(context?: string): {
 
 function getEmailGreetingAndSignoff(
   tone: AiAssistTone,
-  isSerbian: boolean,
   recipientName?: string,
 ): { greeting: string; signOff: string } {
-  const nameSuffix = recipientName ? ` ${recipientName}` : '';
-  if (isSerbian) {
-    switch (tone) {
-      case 'professional':
-        return {
-          greeting: recipientName ? `Poštovani/a ${recipientName},` : 'Poštovani,',
-          signOff: 'Srdačan pozdrav,',
-        };
-      case 'friendly':
-        return { greeting: `Zdravo${nameSuffix},`, signOff: 'Lep pozdrav,' };
-      case 'casual':
-        return { greeting: `Ćao${nameSuffix},`, signOff: 'Pozdrav,' };
-      case 'technical':
-        return { greeting: `Pozdrav${nameSuffix},`, signOff: 'Pozdrav,' };
-      case 'concise':
-      default:
-        return { greeting: `Zdravo${nameSuffix},`, signOff: 'Hvala unapred,' };
-    }
-  }
-
   switch (tone) {
     case 'professional':
       return {
@@ -296,11 +248,7 @@ function getEmailGreetingAndSignoff(
   }
 }
 
-function transformGeneralText(
-  request: AiAssistRequest,
-  sourceText: string,
-  isSerbian: boolean,
-): string {
+function transformGeneralText(request: AiAssistRequest, sourceText: string): string {
   const cleaned = sourceText.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim();
 
   if (request.action === 'shorten') {
@@ -317,15 +265,6 @@ function transformGeneralText(
     const bullets = splitSentences(cleaned)
       .slice(0, 3)
       .map((s) => `- ${ensureSentenceEnding(capitalizeFirst(s))}`);
-    if (isSerbian) {
-      return [
-        base,
-        '',
-        'Ključne tačke:',
-        ...(bullets.length > 0 ? bullets : [`- ${base}`]),
-        '- Definiši sledeće korake i odgovorne osobe.',
-      ].join('\n');
-    }
     return [
       base,
       '',
@@ -336,9 +275,12 @@ function transformGeneralText(
   }
 
   if (request.action === 'translate') {
-    const target = resolveTargetLanguage(request, cleaned);
     const bodyToTranslate = request.currentBody?.trim() || cleaned;
-    return offlineTranslatePhrase(bodyToTranslate, target, request.targetLanguage);
+    const label = request.targetLanguage?.trim() || 'English';
+    if (label.toLowerCase().includes('eng')) {
+      return capitalizeFirst(bodyToTranslate);
+    }
+    return `[${label}] ${capitalizeFirst(bodyToTranslate)}`;
   }
 
   // 'improve', 'draft', 'custom'
@@ -349,83 +291,17 @@ function transformGeneralText(
   return ensureSentenceEnding(capitalizeFirst(cleaned));
 }
 
-const EN_TO_SR_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\bhello\b/gi, 'Zdravo'],
-  [/\bhi\b/gi, 'Zdravo'],
-  [/\bthank you\b/gi, 'Hvala vam'],
-  [/\bthanks\b/gi, 'Hvala'],
-  [/\bplease\b/gi, 'molim'],
-  [/\btomorrow\b/gi, 'sutra'],
-  [/\btoday\b/gi, 'danas'],
-  [/\bmeeting\b/gi, 'sastanak'],
-  [/\bproject\b/gi, 'projekat'],
-  [/\bupdate\b/gi, 'ažuriranje'],
-  [/\bstatus\b/gi, 'status'],
-  [/\bcheck\b/gi, 'proveri'],
-  [/\breply\b/gi, 'odgovor'],
-  [/\breminder\b/gi, 'podsetnik'],
-  [/\bbest regards\b/gi, 'Srdačan pozdrav'],
-  [/\bwarm regards\b/gi, 'Lep pozdrav'],
-];
-
-const SR_TO_EN_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\bzdravo\b/gi, 'Hello'],
-  [/\bpoštovani\b/gi, 'Dear'],
-  [/\bpostovani\b/gi, 'Dear'],
-  [/\bsrdačan pozdrav\b/gi, 'Best regards'],
-  [/\bsrdacan pozdrav\b/gi, 'Best regards'],
-  [/\blep pozdrav\b/gi, 'Warm regards'],
-  [/\bhvala unapred\b/gi, 'Thanks in advance'],
-  [/\bhvala\b/gi, 'Thank you'],
-  [/\bmolim\b/gi, 'please'],
-  [/\bsutra\b/gi, 'tomorrow'],
-  [/\bdanas\b/gi, 'today'],
-  [/\bsastanak\b/gi, 'meeting'],
-  [/\bprojekat\b/gi, 'project'],
-  [/\bproveri\b/gi, 'check'],
-  [/\bpodsetnik\b/gi, 'reminder'],
-  [/\bhitno\b/gi, 'urgent'],
-];
-
-function offlineTranslatePhrase(
-  text: string,
-  target: 'sr' | 'en' | 'other',
-  rawTargetLanguage?: string,
-): string {
-  let result = text.trim();
-  if (target === 'sr') {
-    for (const [pattern, replacement] of EN_TO_SR_REPLACEMENTS) {
-      result = result.replace(pattern, replacement);
-    }
-    return capitalizeFirst(result);
-  }
-  if (target === 'en') {
-    for (const [pattern, replacement] of SR_TO_EN_REPLACEMENTS) {
-      result = result.replace(pattern, replacement);
-    }
-    return capitalizeFirst(result);
-  }
-  const label = rawTargetLanguage?.trim() || 'target language';
-  return `[${label}] ${capitalizeFirst(result)}`;
-}
-
 function cleanReminderTitle(prompt: string): string {
   const withoutTime = prompt
     .replace(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi, '')
     .replace(
-      /\b(?:in|za)\s+\d+\s*(?:s|sec|secs|sek|sekundi|sekunde|second|seconds|m|min|mins|minut|minuta|minute|minutes|h|hr|hrs|sat|sata|sati|hour|hours)\b/gi,
+      /\bin\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b/gi,
       '',
     )
-    .replace(
-      /\b(?:tomorrow|sutra)(?:\s+(?:at|u))?\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|h)?\b/gi,
-      '',
-    )
-    .replace(/\b(?:tomorrow|sutra)\b/gi, '')
-    .replace(/\b(?:at|u)\s+\d{1,2}:\d{2}\s*(?:am|pm)?\b/gi, '')
-    .replace(
-      /^(?:\/?remind(?:er)?\s*(?:me\s*)?(?:to\s*)?|podseti\s*(?:me\s*)?(?:da\s*)?|podsetnik\s*:?\s*)/i,
-      '',
-    )
+    .replace(/\btomorrow(?:\s+at)?\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|h)?\b/gi, '')
+    .replace(/\btomorrow\b/gi, '')
+    .replace(/\bat\s+\d{1,2}:\d{2}\s*(?:am|pm)?\b/gi, '')
+    .replace(/^\/?remind(?:er)?\s*(?:me\s*)?(?:to\s*)?/i, '')
     .replace(/^[\s,:\-–]+|[\s,:\-–]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -442,7 +318,7 @@ function sanitizeHandoffText(text: string): string {
     .replace(/\bshutdown\b/gi, '[blocked-shutdown]');
 }
 
-function buildMessageHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAssistResponse {
+function buildMessageHeuristic(request: AiAssistRequest): AiAssistResponse {
   const isReply = request.action === 'reply' || Boolean(request.context?.trim());
   const ctxMeta = extractContextMeta(request.context);
   const sourceBody = request.currentBody?.trim() || '';
@@ -453,7 +329,7 @@ function buildMessageHeuristic(request: AiAssistRequest, isSerbian: boolean): Ai
     const baseSubj = ctxMeta.subject || subject || deriveCleanTitle(promptClean, 64, 'Your message');
     subject = /^re:/i.test(baseSubj) ? baseSubj : `Re: ${baseSubj}`;
   } else if (!subject) {
-    subject = deriveCleanTitle(promptClean, 72, isSerbian ? 'Nova poruka' : 'Quick update');
+    subject = deriveCleanTitle(promptClean, 72, 'Quick update');
   }
 
   if (
@@ -464,11 +340,9 @@ function buildMessageHeuristic(request: AiAssistRequest, isSerbian: boolean): Ai
       request.action === 'expand' ||
       request.action === 'translate')
   ) {
-    const transformed = transformGeneralText(request, sourceBody, isSerbian);
-    const hasGreeting = /^(?:hi|hello|dear|hey|zdravo|poštovani|postovani|pozdrav|ćao|cao)\b/i.test(
-      transformed,
-    );
-    const { greeting, signOff } = getEmailGreetingAndSignoff(request.tone, isSerbian);
+    const transformed = transformGeneralText(request, sourceBody);
+    const hasGreeting = /^(?:hi|hello|dear|hey)\b/i.test(transformed);
+    const { greeting, signOff } = getEmailGreetingAndSignoff(request.tone);
     const text =
       hasGreeting || request.action === 'shorten'
         ? transformed
@@ -482,20 +356,13 @@ function buildMessageHeuristic(request: AiAssistRequest, isSerbian: boolean): Ai
     });
   }
 
-  const { greeting, signOff } = getEmailGreetingAndSignoff(
-    request.tone,
-    isSerbian,
-    ctxMeta.senderName,
-  );
+  const { greeting, signOff } = getEmailGreetingAndSignoff(request.tone, ctxMeta.senderName);
 
   const paragraphs: string[] = [];
   if (isReply) {
-    const ackLine = isSerbian
-      ? 'Hvala na poruci i prosleđenim informacijama.'
-      : 'Thank you for reaching out and sharing the details.';
-    paragraphs.push(ackLine);
+    paragraphs.push('Thank you for reaching out and sharing the details.');
   } else if (request.tone === 'friendly') {
-    paragraphs.push(isSerbian ? 'Nadam se da ste dobro.' : 'Hope you are doing well.');
+    paragraphs.push('Hope you are doing well.');
   }
 
   const coreParagraph = ensureSentenceEnding(capitalizeFirst(promptClean));
@@ -506,11 +373,7 @@ function buildMessageHeuristic(request: AiAssistRequest, isSerbian: boolean): Ai
   }
 
   if (request.tone === 'professional' || isReply) {
-    paragraphs.push(
-      isSerbian
-        ? 'Javite ukoliko su potrebne dodatne informacije ili izmene.'
-        : 'Please let me know if you need any additional details or adjustments.',
-    );
+    paragraphs.push('Please let me know if you need any additional details or adjustments.');
   }
 
   const text = `${greeting}\n\n${paragraphs.join('\n\n')}\n\n${signOff}`;
@@ -556,19 +419,16 @@ function buildStickyHeuristic(request: AiAssistRequest): AiAssistResponse {
   });
 }
 
-function buildPlanHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAssistResponse {
+function buildPlanHeuristic(request: AiAssistRequest): AiAssistResponse {
   const source = [request.prompt, request.currentBody].filter(Boolean).join('\n');
   const title =
-    request.currentTitle?.trim() ||
-    deriveCleanTitle(request.prompt, 72, isSerbian ? 'Akcioni plan' : 'Action Plan');
+    request.currentTitle?.trim() || deriveCleanTitle(request.prompt, 72, 'Action Plan');
 
   const parsedSteps = parseChecklistSteps(source);
   const checklist =
-    parsedSteps.length >= 2 ? parsedSteps : generateDefaultChecklist(request.prompt, isSerbian);
+    parsedSteps.length >= 2 ? parsedSteps : generateDefaultChecklist(request.prompt);
 
-  const summary = isSerbian
-    ? `Plan za "${title}" sa ${checklist.length} konkretnih koraka.`
-    : `Execution plan for "${title}" broken into ${checklist.length} actionable steps.`;
+  const summary = `Execution plan for "${title}" broken into ${checklist.length} actionable steps.`;
 
   return AiAssistResponseSchema.parse({
     title,
@@ -578,25 +438,16 @@ function buildPlanHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAss
   });
 }
 
-function buildReminderHeuristic(
-  request: AiAssistRequest,
-  now: Date,
-  isSerbian: boolean,
-): AiAssistResponse {
+function buildReminderHeuristic(request: AiAssistRequest, now: Date): AiAssistResponse {
   const combined = [request.prompt, request.currentTitle, request.currentBody]
     .filter(Boolean)
     .join(' ');
   const dueAt = parseRelativeDueAt(combined, now);
   const title = truncateText(cleanReminderTitle(request.prompt), 96);
 
-  let text: string;
-  if (dueAt) {
-    text = isSerbian
-      ? `Podsetnik: ${title} (zakazano za ${dueAt}).`
-      : `Reminder: ${title} (scheduled for ${dueAt}).`;
-  } else {
-    text = isSerbian ? `Podsetnik: ${title}.` : `Reminder: ${title}.`;
-  }
+  const text = dueAt
+    ? `Reminder: ${title} (scheduled for ${dueAt}).`
+    : `Reminder: ${title}.`;
 
   return AiAssistResponseSchema.parse({
     title,
@@ -606,59 +457,37 @@ function buildReminderHeuristic(
   });
 }
 
-function buildHandoffHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAssistResponse {
+function buildHandoffHeuristic(request: AiAssistRequest): AiAssistResponse {
   const rawGoal = sanitizeHandoffText(
     [request.prompt, request.currentBody].filter(Boolean).join('\n').trim(),
   );
   const title =
-    request.currentTitle?.trim() ||
-    deriveCleanTitle(rawGoal, 72, isSerbian ? 'Specifikacija zadatka' : 'Agent Handoff Spec');
+    request.currentTitle?.trim() || deriveCleanTitle(rawGoal, 72, 'Agent Handoff Spec');
 
   const parsedSteps = parseChecklistSteps(rawGoal);
   const steps =
     parsedSteps.length >= 2
       ? parsedSteps.map((s, idx) => `${idx + 1}. ${s.text}`)
-      : isSerbian
-        ? [
-            `1. Analiziraj postojeći kod i kontekst za: ${truncateText(title, 60)}.`,
-            '2. Primeni minimalne, čiste izmene isključivo u okviru dodeljenih fajlova.',
-            '3. Dodaj ili ažuriraj relevantne testove.',
-          ]
-        : [
-            `1. Inspect relevant files and context for: ${truncateText(title, 60)}.`,
-            '2. Implement minimal, scoped changes within owned workspace boundaries.',
-            '3. Add or update targeted unit tests for the new behavior.',
-          ];
+      : [
+          `1. Inspect relevant files and context for: ${truncateText(title, 60)}.`,
+          '2. Implement minimal, scoped changes within owned workspace boundaries.',
+          '3. Add or update targeted unit tests for the new behavior.',
+        ];
 
-  const text = isSerbian
-    ? [
-        `Objective: ${ensureSentenceEnding(capitalizeFirst(stripLeadingCommand(rawGoal) || title))}`,
-        '',
-        'Steps:',
-        ...steps,
-        '',
-        'Verification:',
-        '- Pokreni build, typecheck i ciljane testove i potvrdi da prolaze bez grešaka.',
-        '',
-        'Guardrails:',
-        '- Radi isključivo unutar dozvoljenog radnog direktorijuma (sandbox-safe).',
-        '- Zabranjene destruktivne komande (npr. brisanje stabla fajlova, force-push, izmena kredencijala).',
-        '- Za svaku potencijalno rizičnu operaciju zatraži HITL odobrenje.',
-      ].join('\n')
-    : [
-        `Objective: ${ensureSentenceEnding(capitalizeFirst(stripLeadingCommand(rawGoal) || title))}`,
-        '',
-        'Steps:',
-        ...steps,
-        '',
-        'Verification:',
-        '- Run package build, typecheck, and targeted tests and verify all assertions pass.',
-        '',
-        'Guardrails:',
-        '- Operate strictly within the assigned workspace scope (sandbox-safe).',
-        '- Never run destructive file/git operations, expose secrets, or bypass approval gates.',
-        '- Pause for HITL approval before any privileged or irreversible action.',
-      ].join('\n');
+  const text = [
+    `Objective: ${ensureSentenceEnding(capitalizeFirst(stripLeadingCommand(rawGoal) || title))}`,
+    '',
+    'Steps:',
+    ...steps,
+    '',
+    'Verification:',
+    '- Run package build, typecheck, and targeted tests and verify all assertions pass.',
+    '',
+    'Guardrails:',
+    '- Operate strictly within the assigned workspace scope (sandbox-safe).',
+    '- Never run destructive file/git operations, expose secrets, or bypass approval gates.',
+    '- Pause for HITL approval before any privileged or irreversible action.',
+  ].join('\n');
 
   return AiAssistResponseSchema.parse({
     title,
@@ -667,7 +496,7 @@ function buildHandoffHeuristic(request: AiAssistRequest, isSerbian: boolean): Ai
   });
 }
 
-function buildNoteHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAssistResponse {
+function buildNoteHeuristic(request: AiAssistRequest): AiAssistResponse {
   const source =
     request.action === 'improve' ||
     request.action === 'shorten' ||
@@ -676,10 +505,8 @@ function buildNoteHeuristic(request: AiAssistRequest, isSerbian: boolean): AiAss
       ? request.currentBody?.trim() || request.prompt
       : request.prompt;
 
-  const title =
-    request.currentTitle?.trim() ||
-    deriveCleanTitle(source, 84, isSerbian ? 'Beleška' : 'Note');
-  const text = transformGeneralText(request, source, isSerbian);
+  const title = request.currentTitle?.trim() || deriveCleanTitle(source, 84, 'Note');
+  const text = transformGeneralText(request, source);
 
   return AiAssistResponseSchema.parse({
     title,
@@ -692,27 +519,22 @@ export function runAiAssistHeuristic(
   request: AiAssistRequest,
   now: Date = new Date(),
 ): AiAssistResponse {
-  const combined = [request.prompt, request.currentTitle, request.currentBody, request.context]
-    .filter(Boolean)
-    .join('\n');
-  const isSerbian = detectSerbian(combined);
-
   if (request.mode === 'message' || request.action === 'reply') {
-    return buildMessageHeuristic(request, isSerbian);
+    return buildMessageHeuristic(request);
   }
   if (request.mode === 'sticky' || request.action === 'sticky') {
     return buildStickyHeuristic(request);
   }
   if (request.mode === 'plan' || request.action === 'checklist') {
-    return buildPlanHeuristic(request, isSerbian);
+    return buildPlanHeuristic(request);
   }
   if (request.mode === 'reminder' || request.action === 'reminder') {
-    return buildReminderHeuristic(request, now, isSerbian);
+    return buildReminderHeuristic(request, now);
   }
   if (request.mode === 'handoff' || request.action === 'handoff') {
-    return buildHandoffHeuristic(request, isSerbian);
+    return buildHandoffHeuristic(request);
   }
-  return buildNoteHeuristic(request, isSerbian);
+  return buildNoteHeuristic(request);
 }
 
 function buildUserPrompt(request: AiAssistRequest, now: Date): string {
