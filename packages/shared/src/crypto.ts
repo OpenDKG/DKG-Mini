@@ -24,6 +24,8 @@ export const SwmWirePacketSchema = z.object({
   recipientId: z.string().optional(),
   recipientHandle: z.string().optional(),
   recipientKind: z.enum(['self', 'team', 'human', 'agent']).optional(),
+  recipientIds: z.array(z.string()).optional(),
+  recipientHandles: z.array(z.string()).optional(),
   timestamp: z.string(),
   encrypted: EncryptedEnvelopeSchema,
 });
