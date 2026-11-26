@@ -1,0 +1,477 @@
+import type {
+  AgentHandoffPayload,
+  DaemonWsEvent,
+  HandoffRun,
+  WorkspaceItem,
+} from '@dkg-mini/shared';
+import type { DaemonConfig } from '../config.js';
+import type { DaemonStore } from '../db.js';
+import type { FetchLike } from './parser.js';
+
+export interface AgentStepInput {
+  run: HandoffRun;
+  item: WorkspaceItem;
+  handoff: AgentHandoffPayload;
+  step: number;
+  previousErrors: string[];
+}
+
+export interface AgentStepResult {
+  done: boolean;
+  output?: string;
+  error?: string;
+  proposedCommand?: string;
+}
+
+export type AgentStepExecutor = (input: AgentStepInput) => Promise<AgentStepResult>;
+
+export interface AgentRunnerOptions {
+  store: DaemonStore;
+  config: DaemonConfig;
+  broadcast: (event: DaemonWsEvent) => void;
+  executor?: AgentStepExecutor;
+  fetchFn?: FetchLike;
+  onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
+}
+
+const DESTRUCTIVE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: 'rm -rf', regex: /\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force)\b/i },
+  { label: 'git push --force', regex: /\bgit\s+push\s+(?:--force-with-lease|--force|-f)\b/i },
+  { label: 'del /f', regex: /\bdel\s+\/[fqFsS]\b/i },
+  { label: 'rd /s', regex: /\b(?:rd|rmdir)\s+\/s\b/i },
+  { label: 'format', regex: /(?:^|[;&|`\s])format(?:\s+(?:[a-z]:|\/|disk|drive)|\s*$)/im },
+  { label: 'mkfs', regex: /\bmkfs(?:\.[a-z0-9]+)?\b/i },
+  { label: 'dd if=', regex: /\bdd\s+if=/i },
+  { label: 'shutdown', regex: /\b(?:shutdown|reboot|halt)\b/i },
+];
+
+export function detectDestructiveCommand(text: string): string | undefined {
+  for (const pattern of DESTRUCTIVE_PATTERNS) {
+    if (pattern.regex.test(text)) {
+      return pattern.label;
+    }
+  }
+  return undefined;
+}
+
+function normalizeErrorKey(err: string): string {
+  return err.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function buildHandoffFromItem(item: WorkspaceItem, store: DaemonStore): AgentHandoffPayload {
+  if (item.handoff) return item.handoff;
+  const self = store.getSelfIdentity();
+  return {
+    taskId: `task_${item.id}`,
+    sourceActorId: item.senderId,
+    sourceHandle: item.senderHandle,
+    targetActorId: item.recipient?.actorId,
+    targetHandle: item.recipient?.handle ?? `${self.handle}/opencode`,
+    targetAgentRuntime: item.targetAgent ?? 'opencode',
+    instructions: item.body || item.title,
+    contextNotes: [],
+    maxSteps: 15,
+    stepTimeoutMs: 60_000,
+    requireApproval: true,
+  };
+}
+
+async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Step timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export class AgentRunner {
+  private readonly store: DaemonStore;
+  private readonly config: DaemonConfig;
+  private readonly broadcast: (event: DaemonWsEvent) => void;
+  private readonly executor: AgentStepExecutor;
+  private readonly fetchFn: FetchLike;
+  private readonly onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
+  private readonly activeExecutions = new Map<string, Promise<HandoffRun>>();
+
+  constructor(options: AgentRunnerOptions) {
+    this.store = options.store;
+    this.config = options.config;
+    this.broadcast = options.broadcast;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.onRunStatusChange = options.onRunStatusChange;
+    this.executor = options.executor ?? ((input) => this.defaultExecuteStep(input));
+  }
+
+  public startRun(item: WorkspaceItem, options?: { bypassApproval?: boolean }): HandoffRun {
+    const handoff = buildHandoffFromItem(item, this.store);
+    const combinedText = [handoff.instructions, ...handoff.contextNotes].join('\n');
+    const destructive = detectDestructiveCommand(combinedText);
+
+    const needsApproval =
+      !options?.bypassApproval && (handoff.requireApproval || destructive !== undefined);
+
+    if (needsApproval) {
+      const reason = destructive
+        ? `Destructive command detected (${destructive}) — human approval required`
+        : 'Handoff policy requireApproval=true — waiting for human confirmation';
+
+      const run = this.store.createHandoffRun({
+        itemId: item.id,
+        taskId: handoff.taskId,
+        targetActorId: handoff.targetActorId,
+        targetHandle: handoff.targetHandle,
+        status: 'awaiting_approval',
+        maxSteps: handoff.maxSteps,
+        requiresApprovalReason: reason,
+      });
+
+      this.log(run.runId, item.id, 'warn', reason);
+      this.broadcast({ type: 'handoff_status', run });
+      this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+      void this.notifyStatusChange(run, item);
+      return run;
+    }
+
+    const run = this.store.createHandoffRun({
+      itemId: item.id,
+      taskId: handoff.taskId,
+      targetActorId: handoff.targetActorId,
+      targetHandle: handoff.targetHandle,
+      status: 'running',
+      maxSteps: handoff.maxSteps,
+    });
+
+    const updatedItem = this.store.updateItem(item.id, { status: 'running' }) ?? item;
+    this.broadcast({ type: 'item_updated', item: updatedItem });
+    this.broadcast({ type: 'handoff_status', run });
+    this.broadcast({ type: 'bot_mood', mood: 'thinking', reason: `Running ${handoff.targetHandle}` });
+    this.log(run.runId, item.id, 'info', `Started run for ${handoff.targetHandle} (maxSteps=${handoff.maxSteps})`);
+
+    const execPromise = this.executeLoop(run, updatedItem, handoff, true);
+    this.activeExecutions.set(run.runId, execPromise);
+    void execPromise.finally(() => {
+      this.activeExecutions.delete(run.runId);
+    });
+
+    return run;
+  }
+
+  public approveRun(runId: string): HandoffRun {
+    const run = this.store.getHandoffRun(runId);
+    if (!run) {
+      throw new Error(`Handoff run ${runId} not found`);
+    }
+    if (run.status !== 'awaiting_approval') {
+      throw new Error(`Handoff run ${runId} is not awaiting approval (status=${run.status})`);
+    }
+    const item = this.store.getItemById(run.itemId);
+    if (!item) {
+      throw new Error(`Workspace item ${run.itemId} not found`);
+    }
+
+    const handoff = buildHandoffFromItem(item, this.store);
+    const updatedRun = this.store.updateHandoffRun(runId, {
+      status: 'running',
+      requiresApprovalReason: null,
+    })!;
+    const updatedItem = this.store.updateItem(item.id, { status: 'running' }) ?? item;
+
+    this.log(runId, item.id, 'info', 'Human approval granted; resuming execution');
+    this.broadcast({ type: 'item_updated', item: updatedItem });
+    this.broadcast({ type: 'handoff_status', run: updatedRun });
+    this.broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Approved handoff running' });
+
+    const execPromise = this.executeLoop(updatedRun, updatedItem, handoff, true);
+    this.activeExecutions.set(runId, execPromise);
+    void execPromise.finally(() => {
+      this.activeExecutions.delete(runId);
+    });
+
+    return updatedRun;
+  }
+
+  public rejectRun(runId: string, reason = 'Rejected by user'): HandoffRun {
+    const run = this.store.getHandoffRun(runId);
+    if (!run) {
+      throw new Error(`Handoff run ${runId} not found`);
+    }
+    if (run.status !== 'awaiting_approval' && run.status !== 'queued') {
+      throw new Error(`Handoff run ${runId} cannot be rejected in status=${run.status}`);
+    }
+
+    const now = new Date().toISOString();
+    const updatedRun = this.store.updateHandoffRun(runId, {
+      status: 'rejected',
+      lastError: reason,
+      finishedAt: now,
+    })!;
+    const updatedItem = this.store.updateItem(run.itemId, { status: 'failed' });
+
+    this.log(runId, run.itemId, 'warn', `Handoff rejected: ${reason}`);
+    if (updatedItem) {
+      this.broadcast({ type: 'item_updated', item: updatedItem });
+      void this.notifyStatusChange(updatedRun, updatedItem);
+    }
+    this.broadcast({ type: 'handoff_status', run: updatedRun });
+    this.broadcast({ type: 'bot_mood', mood: 'idle', reason });
+
+    return updatedRun;
+  }
+
+  public async waitForRun(runId: string): Promise<HandoffRun | undefined> {
+    const pending = this.activeExecutions.get(runId);
+    if (pending) {
+      return await pending;
+    }
+    return this.store.getHandoffRun(runId);
+  }
+
+  private async executeLoop(
+    initialRun: HandoffRun,
+    item: WorkspaceItem,
+    handoff: AgentHandoffPayload,
+    approvedForInitialInstructions: boolean,
+  ): Promise<HandoffRun> {
+    let run = initialRun;
+    const maxSteps = Math.max(1, Math.min(handoff.maxSteps ?? 15, 50));
+    const stepTimeoutMs = Math.max(1000, Math.min(handoff.stepTimeoutMs ?? 60_000, 300_000));
+    const previousErrors: string[] = [];
+    let lastErrorNorm = '';
+    let consecutiveSameErrors = 0;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      let stepResult: AgentStepResult;
+      try {
+        stepResult = await runWithTimeout(
+          this.executor({ run, item, handoff, step, previousErrors }),
+          stepTimeoutMs,
+        );
+      } catch (err) {
+        stepResult = {
+          done: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (stepResult.proposedCommand && !approvedForInitialInstructions) {
+        const hit = detectDestructiveCommand(stepResult.proposedCommand);
+        if (hit) {
+          const reason = `Destructive step command blocked (${hit})`;
+          run = this.store.updateHandoffRun(run.runId, {
+            status: 'awaiting_approval',
+            stepsUsed: step - 1,
+            requiresApprovalReason: reason,
+          })!;
+          this.log(run.runId, item.id, 'warn', reason);
+          this.broadcast({ type: 'handoff_status', run });
+          this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+          return run;
+        }
+      }
+
+      if (stepResult.error) {
+        const norm = normalizeErrorKey(stepResult.error);
+        if (norm === lastErrorNorm) {
+          consecutiveSameErrors += 1;
+        } else {
+          lastErrorNorm = norm;
+          consecutiveSameErrors = 1;
+        }
+        previousErrors.push(stepResult.error);
+
+        this.log(
+          run.runId,
+          item.id,
+          'error',
+          `Step ${step}/${maxSteps} error (${consecutiveSameErrors}/3): ${stepResult.error}`,
+        );
+
+        run = this.store.updateHandoffRun(run.runId, {
+          stepsUsed: step,
+          lastError: stepResult.error,
+        })!;
+        this.broadcast({ type: 'handoff_status', run });
+
+        if (consecutiveSameErrors >= 3) {
+          const cbReason = `Circuit breaker tripped after 3 consecutive identical errors: ${stepResult.error}`;
+          run = this.store.updateHandoffRun(run.runId, {
+            status: 'circuit_broken',
+            stepsUsed: step,
+            lastError: cbReason,
+            finishedAt: new Date().toISOString(),
+          })!;
+          const failedItem = this.store.updateItem(item.id, { status: 'failed' }) ?? item;
+          this.log(run.runId, item.id, 'error', cbReason);
+          this.broadcast({ type: 'item_updated', item: failedItem });
+          this.broadcast({ type: 'handoff_status', run });
+          this.broadcast({ type: 'bot_mood', mood: 'error', reason: cbReason });
+          await this.notifyStatusChange(run, failedItem);
+          return run;
+        }
+        continue;
+      }
+
+      // Successful step resets identical error streak
+      lastErrorNorm = '';
+      consecutiveSameErrors = 0;
+      if (stepResult.output) {
+        this.log(run.runId, item.id, 'info', `Step ${step}/${maxSteps}: ${stepResult.output}`);
+      }
+
+      run = this.store.updateHandoffRun(run.runId, {
+        stepsUsed: step,
+        output: stepResult.output ?? run.output,
+      })!;
+      this.broadcast({ type: 'handoff_status', run });
+
+      if (stepResult.done) {
+        run = this.store.updateHandoffRun(run.runId, {
+          status: 'completed',
+          stepsUsed: step,
+          output: stepResult.output ?? 'Completed',
+          finishedAt: new Date().toISOString(),
+        })!;
+        const doneItem = this.store.updateItem(item.id, { status: 'done' }) ?? item;
+        this.log(run.runId, item.id, 'info', `Completed in ${step} step(s).`);
+        this.broadcast({ type: 'item_updated', item: doneItem });
+        this.broadcast({ type: 'handoff_status', run });
+        this.broadcast({ type: 'bot_mood', mood: 'happy', reason: `Handoff ${handoff.targetHandle} completed` });
+        await this.notifyStatusChange(run, doneItem);
+        return run;
+      }
+    }
+
+    const maxErr = `Exceeded maxSteps (${maxSteps}) without completion`;
+    run = this.store.updateHandoffRun(run.runId, {
+      status: 'failed',
+      stepsUsed: maxSteps,
+      lastError: maxErr,
+      finishedAt: new Date().toISOString(),
+    })!;
+    const failedItem = this.store.updateItem(item.id, { status: 'failed' }) ?? item;
+    this.log(run.runId, item.id, 'error', maxErr);
+    this.broadcast({ type: 'item_updated', item: failedItem });
+    this.broadcast({ type: 'handoff_status', run });
+    this.broadcast({ type: 'bot_mood', mood: 'error', reason: maxErr });
+    await this.notifyStatusChange(run, failedItem);
+    return run;
+  }
+
+  private async defaultExecuteStep(input: AgentStepInput): Promise<AgentStepResult> {
+    const runtime = input.handoff.targetAgentRuntime;
+    const settings = this.store.getRuntimeSettings(this.config);
+
+    if (runtime === 'ollama') {
+      const res = await this.fetchFn(`${settings.ollamaHost}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: settings.ollamaModel,
+          stream: false,
+          messages: [
+            {
+              role: 'system',
+              content: 'You are a concise local agent executing a handoff task. Report the result.',
+            },
+            {
+              role: 'user',
+              content: `Task: ${input.handoff.instructions}\nContext: ${input.handoff.contextNotes.join('\n')}`,
+            },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        return { done: false, error: `Ollama runner returned HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { message?: { content?: string } };
+      return { done: true, output: data.message?.content ?? 'Ollama task completed' };
+    }
+
+    // Default: OpenCode serve HTTP API
+    const sessionRes = await this.fetchFn(`${settings.opencodeUrl}/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `handoff-${input.handoff.taskId}`,
+        directory: input.handoff.repoPath,
+      }),
+    });
+    if (!sessionRes.ok) {
+      return { done: false, error: `OpenCode server returned HTTP ${sessionRes.status}` };
+    }
+    const sessionData = (await sessionRes.json()) as { id?: string };
+    if (!sessionData.id) {
+      return { done: false, error: 'OpenCode session creation returned no session id' };
+    }
+
+    const msgRes = await this.fetchFn(`${settings.opencodeUrl}/session/${sessionData.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parts: [
+          {
+            type: 'text',
+            text: [
+              `Task ID: ${input.handoff.taskId}`,
+              `Target: ${input.handoff.targetHandle}`,
+              input.handoff.repoPath ? `Repo: ${input.handoff.repoPath}` : '',
+              input.handoff.branch ? `Branch: ${input.handoff.branch}` : '',
+              `Instructions: ${input.handoff.instructions}`,
+              input.handoff.contextNotes.length
+                ? `Context:\n${input.handoff.contextNotes.join('\n')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          },
+        ],
+      }),
+    });
+    if (!msgRes.ok) {
+      return { done: false, error: `OpenCode message failed with HTTP ${msgRes.status}` };
+    }
+    const msgData = (await msgRes.json()) as {
+      parts?: Array<{ type?: string; text?: string }>;
+      content?: string;
+    };
+    const text =
+      msgData.parts?.map((p) => p.text ?? '').join('\n').trim() ||
+      msgData.content ||
+      'OpenCode execution finished';
+    return { done: true, output: text };
+  }
+
+  private log(
+    runId: string,
+    itemId: string,
+    level: 'info' | 'warn' | 'error',
+    line: string,
+  ): void {
+    const entry = this.store.appendAgentLog(runId, itemId, level, line);
+    this.broadcast({
+      type: 'handoff_log',
+      runId,
+      itemId,
+      level,
+      line,
+      timestamp: entry.timestamp,
+    });
+  }
+
+  private async notifyStatusChange(run: HandoffRun, item: WorkspaceItem): Promise<void> {
+    if (!this.onRunStatusChange) return;
+    try {
+      await this.onRunStatusChange(run, item);
+    } catch {
+      // Status propagation errors are logged/queued inside DKG bridge
+    }
+  }
+}

@@ -1,0 +1,542 @@
+import crypto from 'node:crypto';
+import {
+  AgentRuntimeSchema,
+  ParseIntentResultSchema,
+  StickyColorSchema,
+  type AgentRuntime,
+  type ChecklistStep,
+  type ParseIntentRequest,
+  type ParseIntentResult,
+  type StickyColor,
+  type WorkspaceMode,
+} from '@dkg-mini/shared';
+import type { AiProviderKind, DaemonConfig } from '../config.js';
+
+export type FetchLike = typeof fetch;
+
+export interface ParseIntentOptions {
+  config: DaemonConfig;
+  aiProviderOverride?: AiProviderKind;
+  opencodeUrlOverride?: string;
+  ollamaHostOverride?: string;
+  ollamaModelOverride?: string;
+  fetchFn?: FetchLike;
+  now?: Date;
+}
+
+const SYSTEM_PROMPT = `You are a workspace intent parser for a cozy sidecar assistant.
+Convert the user's free-form message into a strict JSON object matching this shape:
+{
+  "mode": "note" | "sticky" | "reminder" | "plan" | "message" | "handoff",
+  "title": "short concise title (max 100 chars)",
+  "body": "full cleaned body text",
+  "dueAt": "optional ISO-8601 timestamp if reminder or deadline",
+  "recipientHandle": "optional @handle if addressed to someone or @team",
+  "recipientKind": "optional 'self' | 'team' | 'human' | 'agent'",
+  "targetAgent": "optional 'opencode' | 'antigravity' | 'claude-code' | 'ollama' | 'custom' | 'any'",
+  "checklist": [{"id": "step_1", "text": "...", "done": false}],
+  "stickyColor": "optional 'sun' | 'peach' | 'mint' | 'sky' | 'rose' | 'lavender'",
+  "handoffInstructions": "optional detailed instructions if mode is handoff"
+}
+Return ONLY valid JSON, no markdown fences.`;
+
+const AGENT_MENTION_RE = /@(?:[a-z0-9][a-z0-9._-]{1,31}\/[a-z0-9][a-z0-9._-]{1,31}|agent:[a-z0-9][a-z0-9._-]{1,31})/i;
+const HUMAN_MENTION_RE = /@[a-z0-9][a-z0-9._-]{1,31}/i;
+const STICKY_COLOR_TAG_RE = /#(sun|peach|mint|sky|rose|lavender)\b/i;
+
+function extractJsonObject(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('Provider response did not contain a JSON object');
+  }
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
+function parseRelativeDueAt(text: string, now: Date): string | undefined {
+  const isoMatch = text.match(/\b(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?)\b/);
+  if (isoMatch) {
+    const parsed = new Date(isoMatch[1]);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+  }
+
+  const inMinutes = text.match(/\bin\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+  if (inMinutes) {
+    const mins = Number.parseInt(inMinutes[1], 10);
+    return new Date(now.getTime() + mins * 60_000).toISOString();
+  }
+
+  const inHours = text.match(/\bin\s+(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
+  if (inHours) {
+    const hrs = Number.parseInt(inHours[1], 10);
+    return new Date(now.getTime() + hrs * 3_600_000).toISOString();
+  }
+
+  const tomorrowMatch = text.match(
+    /\b(?:tomorrow|sutra)(?:\s+(?:at|u))?\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|h)?\b/i,
+  );
+  if (tomorrowMatch) {
+    let hour = Number.parseInt(tomorrowMatch[1], 10);
+    const minute = tomorrowMatch[2] ? Number.parseInt(tomorrowMatch[2], 10) : 0;
+    const meridiem = tomorrowMatch[3]?.toLowerCase();
+    if (meridiem === 'pm' && hour < 12) hour += 12;
+    if (meridiem === 'am' && hour === 12) hour = 0;
+    const target = new Date(now);
+    target.setDate(target.getDate() + 1);
+    target.setHours(hour, minute, 0, 0);
+    return target.toISOString();
+  }
+
+  if (/\b(?:tomorrow|sutra)\b/i.test(text)) {
+    const target = new Date(now);
+    target.setDate(target.getDate() + 1);
+    target.setHours(9, 0, 0, 0);
+    return target.toISOString();
+  }
+
+  const atTimeMatch = text.match(/\b(?:at|u)\s+(\d{1,2}):(\d{2})\s*(am|pm)?\b/i);
+  if (atTimeMatch) {
+    let hour = Number.parseInt(atTimeMatch[1], 10);
+    const minute = Number.parseInt(atTimeMatch[2], 10);
+    const meridiem = atTimeMatch[3]?.toLowerCase();
+    if (meridiem === 'pm' && hour < 12) hour += 12;
+    if (meridiem === 'am' && hour === 12) hour = 0;
+    const target = new Date(now);
+    target.setHours(hour, minute, 0, 0);
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+    return target.toISOString();
+  }
+
+  return undefined;
+}
+
+function extractChecklist(text: string): ChecklistStep[] | undefined {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const steps: ChecklistStep[] = [];
+  for (const line of lines) {
+    const bulletMatch = line.match(/^(?:[-*]\s*(?:\[([ xX])\]\s*)?|(\d+)[.)]\s+)(.+)$/);
+    if (bulletMatch) {
+      const done = (bulletMatch[1] ?? '').toLowerCase() === 'x';
+      const stepText = bulletMatch[3].trim();
+      if (stepText) {
+        steps.push({
+          id: `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
+          text: stepText,
+          done,
+        });
+      }
+    }
+  }
+
+  if (steps.length > 0) return steps;
+
+  const afterColon = text.match(/(?:plan|checklist|steps)\s*:\s*(.+)$/i);
+  if (afterColon) {
+    const parts = afterColon[1]
+      .split(/[;,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 1);
+    if (parts.length >= 2) {
+      return parts.map((part) => ({
+        id: `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
+        text: part,
+        done: false,
+      }));
+    }
+  }
+
+  return undefined;
+}
+
+function detectTargetAgentRuntime(text: string, handle?: string): AgentRuntime | undefined {
+  const combined = `${handle ?? ''} ${text}`.toLowerCase();
+  if (combined.includes('opencode')) return 'opencode';
+  if (combined.includes('antigravity')) return 'antigravity';
+  if (combined.includes('claude-code') || combined.includes('claude code')) return 'claude-code';
+  if (combined.includes('ollama')) return 'ollama';
+  return undefined;
+}
+
+function deriveTitle(text: string): string {
+  const firstLine = text.split(/\r?\n/)[0]?.trim() || text.trim();
+  const cleaned = firstLine
+    .replace(/^\/(?:note|sticky|remind|reminder|plan|msg|message|mail|handoff)\s+/i, '')
+    .trim();
+  if (cleaned.length <= 96) return cleaned || 'Untitled';
+  return `${cleaned.slice(0, 93).trim()}...`;
+}
+
+export function parseIntentHeuristic(
+  request: ParseIntentRequest,
+  now: Date = new Date(),
+): ParseIntentResult {
+  const text = request.text.trim();
+  const lower = text.toLowerCase();
+
+  let recipientHandle = request.recipient?.handle;
+  let recipientKind = request.recipient?.kind;
+
+  if (!recipientHandle) {
+    const agentMatch = text.match(AGENT_MENTION_RE);
+    if (agentMatch) {
+      recipientHandle = agentMatch[0].toLowerCase();
+      recipientKind = 'agent';
+    } else {
+      const humanMatch = text.match(HUMAN_MENTION_RE);
+      if (humanMatch) {
+        const mention = humanMatch[0].toLowerCase();
+        if (mention === '@team') {
+          recipientHandle = '@team';
+          recipientKind = 'team';
+        } else {
+          recipientHandle = mention;
+          recipientKind = 'human';
+        }
+      }
+    }
+  }
+
+  const dueAt = parseRelativeDueAt(text, now);
+  const checklist = extractChecklist(text);
+  const colorMatch = text.match(STICKY_COLOR_TAG_RE);
+  const stickyColor: StickyColor | undefined = colorMatch
+    ? StickyColorSchema.parse(colorMatch[1].toLowerCase())
+    : undefined;
+
+  const targetAgent = detectTargetAgentRuntime(text, recipientHandle);
+
+  const hasExplicitCommand = (cmd: string) =>
+    lower.startsWith(`/${cmd} `) || lower === `/${cmd}`;
+
+  let mode: WorkspaceMode = request.preferredMode ?? 'note';
+
+  if (
+    hasExplicitCommand('handoff') ||
+    /\b(?:handoff|delegate|assign to agent)\b/i.test(text) ||
+    (recipientKind === 'agent' &&
+      /\b(?:fix|implement|write|add|run|test|refactor|review|build|check|debug)\b/i.test(text))
+  ) {
+    mode = 'handoff';
+  } else if (
+    hasExplicitCommand('remind') ||
+    hasExplicitCommand('reminder') ||
+    /\b(?:remind|reminder|podseti|alarm|don't forget)\b/i.test(text) ||
+    (dueAt !== undefined && !request.preferredMode)
+  ) {
+    mode = 'reminder';
+  } else if (
+    hasExplicitCommand('plan') ||
+    checklist !== undefined ||
+    /\b(?:plan:|checklist:|roadmap:|milestones:)\b/i.test(text)
+  ) {
+    mode = 'plan';
+  } else if (
+    hasExplicitCommand('sticky') ||
+    stickyColor !== undefined ||
+    /\b(?:sticky|pinboard|pin this)\b/i.test(text)
+  ) {
+    mode = 'sticky';
+  } else if (
+    hasExplicitCommand('msg') ||
+    hasExplicitCommand('message') ||
+    hasExplicitCommand('mail') ||
+    /\b(?:send|mail|message|dm|tell)\b/i.test(text) ||
+    (recipientKind === 'human' && !request.preferredMode) ||
+    (recipientKind === 'team' && !request.preferredMode)
+  ) {
+    mode = 'message';
+  }
+
+  const resolvedTargetAgent =
+    mode === 'handoff' ? (targetAgent ?? AgentRuntimeSchema.parse('opencode')) : targetAgent;
+
+  return ParseIntentResultSchema.parse({
+    mode,
+    title: deriveTitle(text),
+    body: text,
+    ...(dueAt ? { dueAt } : {}),
+    ...(recipientHandle ? { recipientHandle } : {}),
+    ...(recipientKind ? { recipientKind } : {}),
+    ...(resolvedTargetAgent ? { targetAgent: resolvedTargetAgent } : {}),
+    ...(checklist ? { checklist } : {}),
+    ...(mode === 'sticky' ? { stickyColor: stickyColor ?? 'sun' } : {}),
+    ...(mode === 'handoff' ? { handoffInstructions: text } : {}),
+    providerUsed: 'heuristic',
+  });
+}
+
+async function callOpenCodeParser(
+  request: ParseIntentRequest,
+  opencodeUrl: string,
+  fetchFn: FetchLike,
+): Promise<ParseIntentResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const sessionRes = await fetchFn(`${opencodeUrl}/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'dkg-mini-intent-parse' }),
+      signal: controller.signal,
+    });
+    if (!sessionRes.ok) {
+      throw new Error(`OpenCode session failed with HTTP ${sessionRes.status}`);
+    }
+    const sessionData = (await sessionRes.json()) as { id?: string };
+    if (!sessionData.id) {
+      throw new Error('OpenCode session response missing id');
+    }
+
+    const prompt = `${SYSTEM_PROMPT}\n\nPreferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`;
+    const msgRes = await fetchFn(`${opencodeUrl}/session/${sessionData.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parts: [{ type: 'text', text: prompt }],
+      }),
+      signal: controller.signal,
+    });
+    if (!msgRes.ok) {
+      throw new Error(`OpenCode message failed with HTTP ${msgRes.status}`);
+    }
+    const msgData = (await msgRes.json()) as {
+      parts?: Array<{ type?: string; text?: string }>;
+      content?: string;
+    };
+    const rawText =
+      msgData.parts?.map((p) => p.text ?? '').join('\n').trim() || msgData.content || '';
+    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    return ParseIntentResultSchema.parse({
+      ...parsed,
+      providerUsed: 'opencode',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callOpenRouterParser(
+  request: ParseIntentRequest,
+  apiKey: string,
+  fetchFn: FetchLike,
+): Promise<ParseIntentResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetchFn('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'openai/gpt-4o-mini',
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `Preferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`OpenRouter HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawText = data.choices?.[0]?.message?.content ?? '';
+    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    return ParseIntentResultSchema.parse({ ...parsed, providerUsed: 'openrouter' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callAnthropicParser(
+  request: ParseIntentRequest,
+  apiKey: string,
+  fetchFn: FetchLike,
+): Promise<ParseIntentResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetchFn('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: 'claude-3-5-haiku-latest',
+        max_tokens: 600,
+        system: SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: `Preferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const rawText = data.content?.map((c) => c.text ?? '').join('\n') ?? '';
+    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    return ParseIntentResultSchema.parse({ ...parsed, providerUsed: 'anthropic' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiParser(
+  request: ParseIntentRequest,
+  apiKey: string,
+  fetchFn: FetchLike,
+): Promise<ParseIntentResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `${SYSTEM_PROMPT}\n\nPreferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`,
+              },
+            ],
+          },
+        ],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    return ParseIntentResultSchema.parse({ ...parsed, providerUsed: 'gemini' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callOllamaParser(
+  request: ParseIntentRequest,
+  ollamaHost: string,
+  ollamaModel: string,
+  fetchFn: FetchLike,
+): Promise<ParseIntentResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetchFn(`${ollamaHost}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: ollamaModel,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `Preferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Ollama HTTP ${res.status}`);
+    const data = (await res.json()) as { message?: { content?: string }; response?: string };
+    const rawText = data.message?.content ?? data.response ?? '';
+    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    return ParseIntentResultSchema.parse({ ...parsed, providerUsed: 'ollama' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function inferApiProviderFromKey(apiKey: string): 'openrouter' | 'anthropic' | 'gemini' | undefined {
+  if (!apiKey) return undefined;
+  if (apiKey.startsWith('sk-or-')) return 'openrouter';
+  if (apiKey.startsWith('sk-ant-')) return 'anthropic';
+  if (apiKey.startsWith('AIza')) return 'gemini';
+  return 'openrouter';
+}
+
+export async function parseIntent(
+  request: ParseIntentRequest,
+  options: ParseIntentOptions,
+): Promise<ParseIntentResult> {
+  const fetchFn = options.fetchFn ?? fetch;
+  const provider = options.aiProviderOverride ?? options.config.aiProvider;
+  const opencodeUrl = options.opencodeUrlOverride ?? options.config.opencodeUrl;
+  const ollamaHost = options.ollamaHostOverride ?? options.config.ollamaHost;
+  const ollamaModel = options.ollamaModelOverride ?? options.config.ollamaModel;
+  const apiKey = options.config.aiProviderApiKey;
+  const now = options.now ?? new Date();
+
+  if (provider === 'heuristic') {
+    return parseIntentHeuristic(request, now);
+  }
+
+  const attempts: Array<() => Promise<ParseIntentResult>> = [];
+
+  if (provider === 'opencode') {
+    attempts.push(() => callOpenCodeParser(request, opencodeUrl, fetchFn));
+  } else if (provider === 'openrouter') {
+    if (apiKey) attempts.push(() => callOpenRouterParser(request, apiKey, fetchFn));
+  } else if (provider === 'anthropic') {
+    if (apiKey) attempts.push(() => callAnthropicParser(request, apiKey, fetchFn));
+  } else if (provider === 'gemini') {
+    if (apiKey) attempts.push(() => callGeminiParser(request, apiKey, fetchFn));
+  } else if (provider === 'ollama') {
+    attempts.push(() => callOllamaParser(request, ollamaHost, ollamaModel, fetchFn));
+  } else {
+    // 'auto': ban-safe order -> opencode serve -> configured API key -> local ollama -> heuristic
+    attempts.push(() => callOpenCodeParser(request, opencodeUrl, fetchFn));
+    const inferred = inferApiProviderFromKey(apiKey);
+    if (inferred === 'openrouter') {
+      attempts.push(() => callOpenRouterParser(request, apiKey, fetchFn));
+    } else if (inferred === 'anthropic') {
+      attempts.push(() => callAnthropicParser(request, apiKey, fetchFn));
+    } else if (inferred === 'gemini') {
+      attempts.push(() => callGeminiParser(request, apiKey, fetchFn));
+    }
+    attempts.push(() => callOllamaParser(request, ollamaHost, ollamaModel, fetchFn));
+  }
+
+  for (const attempt of attempts) {
+    try {
+      return await attempt();
+    } catch {
+      // Try next ban-safe provider before falling back to heuristic
+    }
+  }
+
+  return parseIntentHeuristic(request, now);
+}
