@@ -1,6 +1,6 @@
-# DKG Mini Protocol Specification
+# DKG Mini Protocol Specification (`v0.2.0`)
 
-This document defines the wire formats, identity rules, inbox semantics, encrypted DKG V10 Shared Working Memory (`SWM`) packet layout, and WebSocket / Tauri IPC contracts implemented in `@dkg-mini/shared`, `@dkg-mini/daemon`, `@dkg-mini/ui`, and `src-tauri`.
+This document defines the wire formats, identity rules, inbox semantics, hard sandbox guardrails, staging & clipboard contracts, encrypted DKG V10 Shared Working Memory (`SWM`) packet layout, WebSocket stream, and Tauri v2 desktop IPC contracts implemented in `@dkg-mini/shared`, `@dkg-mini/daemon`, `@dkg-mini/ui`, and `src-tauri` (licensed under `GPL-3.0`).
 
 ---
 
@@ -76,7 +76,7 @@ dkgmini://actor/<base64url(JSON(ActorInviteCardPayload))>
 
 ---
 
-## 3. Agent & Human Inbox Protocol
+## 3. Agent & Human Inbox Protocol + Hard Sandbox Guardrails
 
 Any local UI client or external agent script can query items addressed to a specific human or agent and report execution acknowledgments back to the sidecar daemon.
 
@@ -108,18 +108,44 @@ Any local UI client or external agent script can query items addressed to a spec
 | `message` | `string` | No | Short human-readable progress summary |
 | `output` | `string` | No | Execution output or result artifact summary |
 
-### Handoff Execution & Guardrails
+### Hard Sandbox & Execution Guardrails (`v0.2.0`)
 
 When a `handoff` item is executed (`POST /api/handoffs/:itemId/run` or auto-accepted from a `trusted` actor with `autoAcceptHandoffs: true`):
 
-- `AgentHandoffPayload` bounds: `maxSteps` (`1..50`, default `15`), `stepTimeoutMs` (`1000..300000`, default `60000`), `requireApproval` (default `true`).
-- Runs enter `awaiting_approval` whenever `requireApproval` is `true` or instructions/commands contain destructive patterns (`rm -rf`, `git push --force`, `del /f`, `format`, `shutdown`).
-- Human operators resolve paused runs via `POST /api/handoffs/:runId/approve` or `POST /api/handoffs/:runId/reject`.
-- Three consecutive identical errors trip the circuit breaker (`status: 'circuit_broken'`), emitting `bot_mood: 'error'`.
+- **Hard Non-Overridable Sandbox (`SANDBOX_FORBIDDEN`):** Checked BEFORE `requireApproval` / HITL checks on both initial `instructions` and every `stepResult.proposedCommand`. Commands matching `rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, or `git reset --hard` fail the run immediately (`status: 'failed'`, cannot be approved/bypassed even if `requireApproval: false`) and emit `bot_mood: 'error'` + `peek_notification`.
+- **Policy Inspection:** `GET /api/sandbox/policy` returns `SandboxPolicy` (`allowedCapabilities`, `forbiddenOperations`, `stagingDir`).
+- **Execution Bounds:** `AgentHandoffPayload` enforces `maxSteps` (`1..50`, default `15`), `stepTimeoutMs` (`1000..300000`, default `60000`), and `requireApproval` (default `true`).
+- **HITL Approval:** Runs enter `awaiting_approval` whenever `requireApproval` is `true` or guarded commands require confirmation; operators resolve runs via `POST /api/handoffs/:runId/approve` or `POST /api/handoffs/:runId/reject`.
+- **Circuit Breaker:** Three consecutive identical errors trip the circuit breaker (`status: 'circuit_broken'`), emitting `bot_mood: 'error'`.
 
 ---
 
-## 4. OriginTrail DKG V10 Encrypted `SWM` Wire Protocol
+## 4. Staging, Clipboard History & Micro-Tools (`v0.2.0`)
+
+### File Staging (`StagedAttachment`)
+- `POST /api/staging/upload` accepts `{ name, mimeType, base64Data, exifStripped? }` (max 25 MB), stores content-addressed files in `path.join(DKG_MINI_DATA_DIR, 'staging')` by SHA-256, extracts read-only text for UTF-8 text/markdown/json/csv payloads, and broadcasts `staging_updated`.
+- `GET /api/staging` lists staged files; `DELETE /api/staging/:id` deletes a staged file and DB row.
+- `WorkspaceItem.attachments` attaches `StagedAttachment[]` metadata to created items (`POST /api/items`).
+
+### Secret-Filtered Clipboard History (`ClipboardEntry`)
+- `isSensitiveClipboardText(text)` (`packages/shared/src/microtools.ts`) rejects empty strings, PEM private keys, API keys (`sk_live_...`, `ghp_...`, `AKIA...`), `Bearer` tokens, JWTs, `password`/`secret`/`api_key` assignments, and unbroken >=40-char high-entropy alphanumeric tokens.
+- `POST /api/clipboard/history` (`{ text, source? }`) returns `{ skipped: true }` if filtered; otherwise deduplicates consecutive identical entries, caps SQLite history at the latest **20** entries, and broadcasts `clipboard_updated`.
+- `GET /api/clipboard/history` lists entries; `DELETE /api/clipboard/history` clears clipboard history.
+
+### History Clearing & Captures Folder
+- `DELETE /api/history/:target` transactionally removes `message`/`handoff` items (and associated runs/logs) matching `target` (`actorId`, `@handle`, or `all`), returning `{ deletedCount }` and broadcasting `history_cleared`.
+- `POST /api/tools/open-captures` ensures `Captures` directory exists inside `DKG_MINI_DATA_DIR` and opens it safely without shell interpolation (`{ path, opened }`).
+
+### Instant Offline Micro-Tools (`evaluateMicroTool`)
+Evaluated client-side in `< 1 ms` (`packages/shared/src/microtools.ts`):
+- **Math:** arithmetic (`+ - * / % ^`), parentheses, `pi`, `e`, `sqrt`, `abs`, `round`, `floor`, `ceil`, `min`, `max`
+- **Conversions:** currencies (`EUR`, `RSD`, `USD`, `GBP`, `CHF`, `JPY`), temperatures (`C` ↔ `F`), length (`m`, `km`, `cm`, `mm`, `mi`, `ft`, `in`), mass (`kg`, `g`, `lb`, `lbs`, `oz`), data (`kb`, `mb`, `gb`, `tb`)
+- **Timezones:** `time in <city>` (`utc`, `gmt`, `belgrade`, `london`, `berlin`, `paris`, `new york`, `nyc`, `sf`, `san francisco`, `tokyo`, `singapore`)
+- **Slash Commands:** `/captures`, `/clear [target]`, `/hide`, `/mini`, `/focus`
+
+---
+
+## 5. OriginTrail DKG V10 Encrypted `SWM` Wire Protocol
 
 Because DKG V10 Shared Working Memory (`SWM`) uses TTL-bounded P2P GossipSub replication inside a curated `Context Graph` (`DKG_CONTEXT_GRAPH_ID`) without built-in payload encryption, DKG Mini wraps every shared item in an `SwmWirePacket` (`packages/shared/src/crypto.ts`).
 
@@ -182,7 +208,7 @@ Because DKG V10 Shared Working Memory (`SWM`) uses TTL-bounded P2P GossipSub rep
 
 ---
 
-## 5. WebSocket Event Stream (`/ws`)
+## 6. WebSocket Event Stream (`/ws`)
 
 The daemon broadcasts JSON frames matching `DaemonWsEventSchema` (`packages/shared/src/protocol.ts`):
 
@@ -198,23 +224,36 @@ The daemon broadcasts JSON frames matching `DaemonWsEventSchema` (`packages/shar
 | `inbox_delivery` | `recipientHandle: string, item: WorkspaceItem` | Signals new incoming message or handoff |
 | `reminder_alert` | `item: WorkspaceItem` | Fired by the 15s scheduler when `dueAt <= now` |
 | `identity_updated` | `self?: ActorIdentity` | Propagates identity or registered agent changes |
+| `history_cleared` | `target: string, deletedCount: number` | Syncs cleared channel/agent history across clients |
+| `staging_updated` | `attachments: StagedAttachment[]` | Refreshes Drop Shelf staged attachments |
+| `clipboard_updated` | `entry: ClipboardEntry` | Pushes newly captured secret-filtered clipboard item |
+| `peek_notification` | `id, mode, title, body, itemId?, actionLabel?, timestamp` | Drives non-intrusive `PeekToast` notifications |
 
 ---
 
-## 6. Tauri v2 Desktop IPC Bridge (`src-tauri`)
+## 7. Tauri v2 Desktop IPC Bridge (`src-tauri` — `v0.2.0`)
 
-When running inside the Tauri v2 desktop shell (`'__TAURI_INTERNALS__' in window`), `packages/ui` communicates with `src-tauri/src/lib.rs`:
+When running inside the Tauri v2 desktop shell (`'__TAURI_INTERNALS__' in window`), `packages/ui/src/lib/tauri.ts` communicates with `src-tauri/src/lib.rs` (backed by OS-specific folder opening in `src-tauri/src/platform/`):
 
 ### Invokable Rust Commands
 
 | Command | Signature | Behavior |
 | :--- | :--- | :--- |
-| `set_panel_expanded` | `(expanded: boolean, dockSide: 'right' \| 'left') => Promise<void>` | Resizes window between `72×124` (collapsed) and `450×660` (expanded) anchored to the active monitor's work-area edge |
-| `set_dock_side` | `(side: 'right' \| 'left') => Promise<void>` | Docks the sidecar window to the left or right monitor work-area edge |
+| `set_panel_expanded` | `(expanded: boolean, dockSide: 'right' \| 'left') => Promise<void>` | Resizes window between `76×128` (`pill`) and `450×660` (`expanded`), respecting `custom_pos` clamped to the monitor work area |
+| `set_window_mode` | `(mode: 'expanded' \| 'pill' \| 'micro' \| 'hidden', dockSide?: 'right' \| 'left') => Promise<void>` | Sizes `"expanded"` (`450×660`), `"pill"` (`76×128`), `"micro"` (`44×44`), or hides for `"hidden"` |
+| `set_dock_side` | `(side: 'right' \| 'left') => Promise<void>` | Docks the window to the active monitor's left or right work-area edge and clears `custom_pos` |
+| `start_window_drag` | `() => Promise<void>` | Initiates native OS window dragging (`window.start_dragging()`) |
+| `set_window_position` | `(x: number, y: number) => Promise<void>` | Moves the window to physical coordinates `(x, y)` clamped to monitor work area and stores `custom_pos` |
+| `get_window_position` | `() => Promise<[number, number]>` | Returns current physical outer window coordinates `(x, y)` |
+| `hide_to_tray` | `() => Promise<void>` | Hides the window to the system tray and emits `window-mode-changed` `"hidden"` |
+| `read_clipboard_text` | `() => Promise<string>` | Reads plain text from the OS clipboard via `tauri-plugin-clipboard-manager` |
+| `open_captures_folder` | `(path?: string) => Promise<string>` | Creates and opens the Captures directory (`path`, `DKG_MINI_DATA_DIR/Captures`, or `H:\DKG-Mini-Runtime\data\Captures`) via `platform::open_folder` |
 | `notify_user` | `(title: string, body: string) => Promise<void>` | Displays a native OS desktop notification and emits `notify-user` |
 
 ### Emitted Tauri Events
 
-- `toggle-panel`: Emitted when the global shortcut (`Alt+Space` or fallback `Ctrl+Shift+Space`) is pressed or the tray `Toggle Pocket Bot` item / tray icon is clicked.
+- `toggle-panel`: Emitted when `Alt+Space` (fallback `Ctrl+Shift+Space`) is pressed or the tray *Show / Toggle Pocket Bot* / tray icon is clicked while visible.
+- `window-mode-changed`: Emitted with `'expanded' | 'pill' | 'micro' | 'hidden'` on tray mode switches, `hide_to_tray`, or restoring from `'hidden'` / `'micro'`.
 - `dock-side-changed`: Emitted with `'right'` or `'left'` when changed from the system tray menu.
+- `open-captures`: Emitted with the resolved Captures path when triggered from the system tray menu.
 - `notify-user`: Emitted with `{ title, body }` alongside native desktop notifications.

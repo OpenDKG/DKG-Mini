@@ -1,12 +1,32 @@
-# DKG Mini — Cozy Sidecar AI Companion & OriginTrail DKG V10 Workspace
+# DKG Mini — Cozy Sidecar AI Companion & OriginTrail DKG V10 Workspace (`v0.2.0`)
 
-[![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB?style=flat-square&logo=tauri)](https://v2.tauri.app/)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](#license--opendkg)
+[![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2%20(Windows--First)-24C8DB?style=flat-square&logo=tauri)](https://v2.tauri.app/)
 [![React 19](https://img.shields.io/badge/UI-React%2019%20%2B%20Motion-61DAFB?style=flat-square&logo=react)](https://react.dev/)
 [![Node.js 22+](https://img.shields.io/badge/Daemon-Node.js%2022%2B%20SQLite-339933?style=flat-square&logo=node.js)](https://nodejs.org/)
 [![OriginTrail DKG V10](https://img.shields.io/badge/Knowledge-OriginTrail%20DKG%20V10%20(WM%2FSWM%2FVM)-8B5CF6?style=flat-square)](https://origintrail.io/)
 [![Encryption](https://img.shields.io/badge/SWM%20Privacy-AES--256--GCM-10B981?style=flat-square)](#dkg-v10-memory-tiers--privacy-model)
 
-**DKG Mini** is a lightweight, edge-docked AI companion and collaborative workspace for **Windows, Linux, and macOS** (built with **Tauri v2**) and **Android / iOS** (as an installable **PWA**). It pairs instant local **SQLite** persistence (`< 10 ms`) with **OriginTrail DKG V10** (`WM` Working Memory, `SWM` Shared Working Memory, and `VM` Verifiable Memory) so humans and AI coding agents can share encrypted notes, stickies, reminders, plans, messages, and guarded agent handoffs without gas fees on day-to-day collaboration.
+**DKG Mini** is a Windows-first, edge-docked AI companion and collaborative workspace built with **Tauri v2** (with OS abstraction for Phase 2 Linux/macOS readiness) and an installable **Mobile/Web PWA**. It pairs instant local **SQLite** persistence (`< 10 ms`) with **OriginTrail DKG V10** (`WM` Working Memory, `SWM` Shared Working Memory, and `VM` Verifiable Memory) so humans and AI coding agents can collaborate using encrypted notes, stickies, reminders, plans, messages, staged files, and hard-sandboxed agent handoffs with zero gas fees on day-to-day work.
+
+---
+
+## What's New in `v0.2.0`
+
+- **Windows-First Desktop Ergonomics (`src-tauri` + `EdgePill`):**
+  - **Hover-to-Expand:** Hovering the collapsed `76×128` edge pill (`150 ms` hover-intent) smoothly expands the `450×660` sidecar, collapsing back after `420 ms` leave-intent unless pinned, typing, voice-active, dragging, or viewing a menu/modal.
+  - **Free Drag & Work-Area Clamping:** Native OS drag (`start_window_drag`) with persistent `custom_pos` clamped safely inside the active monitor's work area across mode transitions.
+  - **Micro-Dot (`44×44`) & System Tray:** Shrink PocketBot to an unobtrusive floating micro-dot with a live SVG progress ring when agent handoffs are running, or hide completely to the system tray (`Alt+Space` / `Ctrl+Shift+Space` restores anytime).
+  - **OS Abstraction Layer (`src-tauri/src/platform/`):** Windows Explorer launcher (`CREATE_NO_WINDOW`) for `/captures` and Tray *Open Captures Folder*, with macOS (`open`) / Linux (`xdg-open`) fallbacks ready for Phase 2.
+- **Drag-to-Button + Drop Shelf (`DropShelf`) + EXIF / WebP:** Dragging files over the PocketBot pill immediately expands into the multi-file **Drop Shelf** (1–5 files, up to 25 MB), offering 1-click **Strip EXIF** (Canvas re-encode), **PNG ↔ WebP** conversion, SHA-256 content-addressed daemon staging (`/api/staging/upload`), and automatic UTF-8 text extraction for `.txt` / `.md` / `.json` / `.csv`.
+- **Smart Clipboard + 20-Item Secret-Filtered History (`ClipboardChip`):** Reads clipboard text via `tauri-plugin-clipboard-manager` (or browser Clipboard API), automatically filters private keys, JWTs, API tokens, and password assignments via `isSensitiveClipboardText`, maintains a deduplicated 20-item ring buffer (`/api/clipboard/history`), and surfaces 1-click Zero-Paste actions (*Summarize*, *Translate*, *Sticky*, *Send*).
+- **Voice Mode & Instant `<1 ms` Micro-Tools (`MagicInput`):**
+  - **Voice Mode:** Web Speech API push-to-talk / toggle with live animated waveform bars, `listening` PocketBot mood, and optional TTS readout (`speechSynthesis`).
+  - **Instant Micro-Tools (`evaluateMicroTool`):** Zero-latency offline evaluation for math (`sqrt`, `pi`, arithmetic), currency & unit conversions (`250 EUR in RSD`, `72 F in C`, `10 km to mi`), world timezones (`time in Tokyo`), and slash commands (`/captures`, `/clear`, `/hide`, `/mini`, `/focus`).
+- **Peek Notifications (`PeekToast`):** Unobtrusive slide-out notifications triggered by `peek_notification` WebSocket events (handoff status, incoming mail/handoffs, reminder alerts) with 1-click focus.
+- **Hard Non-Overridable Sandbox Guardrails (`packages/daemon/src/sandbox.ts`):** Strictly blocks destructive filesystem, system, and git-rewrite commands (`rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, `git reset --hard`) across both initial instructions and every agent step (`SANDBOX_FORBIDDEN` — cannot be approved or bypassed even when `requireApproval: false`).
+- **Dark-Only 2027 Frame-Reactive UI, Icon Shapes & Custom Accents:** Locked to deep **Glass Dark 2027** (`rgba(10, 12, 22, 0.94)`), morphing the outer glowing frame, specular border, top shimmer bar, PocketBot visor/antenna, and focus ring per mode; includes **4 Icon Shapes** (`squircle`, `orb`, `hex`, `pebble`), **Focus / DND Mode** (PocketBot wears glowing headphones), **Custom Accent Overrides**, right-click **Context Menu**, and **Clear History** (`DELETE /api/history/:target`).
+- **GPL-3.0 License & OpenDKG Support:** Licensed under **GPL-3.0** with direct OpenDKG links and donation info in Settings.
 
 ---
 
@@ -15,17 +35,18 @@
 ```text
 +-----------------------------------------------------------------------------+
 | FRONTEND CLIENTS (packages/ui — React 19 + TS + Tailwind + Motion + PWA)    |
-|  +-- Desktop Sidecar (src-tauri / Tauri v2): 72x124 Edge Pill <-> 450x660   |
+|  +-- Desktop Sidecar (src-tauri / Tauri v2): Micro 44x44 / Pill 76x128 <->  |
+|  |   Expanded 450x660 (Free Drag, Hover-to-Expand, DropShelf, PeekToast)    |
 |  +-- Mobile / Web PWA: HTTPS via Tailscale Serve or Cloudflare Tunnel       |
 +--------------------------------------+--------------------------------------+
                                        | HTTP + WebSocket (127.0.0.1:43110)
                                        v
 +-----------------------------------------------------------------------------+
 | SIDECAR DAEMON (packages/daemon — Node.js / TypeScript Orchestrator)        |
-|  +-- 1. Fast Store (node:sqlite WAL): items, identities, inbox, sync_queue  |
+|  +-- 1. Fast Store (node:sqlite WAL): items, staging, clipboard, sync_queue |
 |  +-- 2. Identity & Inbox: @human, @owner/agent, dkgmini://actor/... cards   |
-|  +-- 3. Ban-Safe AI Parser & Guarded Runner (OpenCode / API Key / Ollama)   |
-|  +-- 4. Reminder Scheduler (15s tick -> alert mood + native notification)   |
+|  +-- 3. Ban-Safe AI Parser & Hard-Sandboxed Runner (OpenCode/API/Ollama)    |
+|  +-- 4. Reminder Scheduler (15s tick -> alert mood + peek + notification)   |
 |  +-- 5. OriginTrail DKG V10 Bridge (http://127.0.0.1:9200)                  |
 |         +-- WM  (Working Memory): local JSON-LD / RDF knowledge assets      |
 |         +-- SWM (Shared Working Memory): AES-256-GCM P2P team sync (0 gas)  |
@@ -35,35 +56,35 @@
 
 ---
 
-## Axiom × Cozy 6-Mode Showcase
+## Glass Dark 2027 Frame-Reactive 6-Mode Showcase
 
-DKG Mini blends crisp glassmorphism (`Manrope` + `JetBrains Mono`, `backdrop-blur-2xl`, `1px` specular borders) with a warm, expressive **PocketBot** mascot. Switching modes smoothly morphs the entire sidecar window's radial glow, surface tint, border highlight, and PocketBot antenna/visor accent across **Twilight Cozy** (default dark glass) and **Soft Cloud** (light glass).
+DKG Mini locks its interior to high-contrast **Glass Dark 2027** (`Manrope` + `JetBrains Mono`, `backdrop-blur-2xl`) while smoothly morphing the outer glowing window frame, specular accent border, active icon halo, and PocketBot antenna/visor across 6 modes (customizable with per-mode or global accent overrides and 4 icon shapes: `squircle`, `orb`, `hex`, `pebble`):
 
-| Mode | Label | Eyebrow | Accent Palette | Purpose |
+| Mode | Label | Eyebrow | Default Accent | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `note` | **Notes** | `WORKING MEMORY` | Mint / Emerald (`#34d399` / `#10b981`) | Structured thoughts, GraphRAG notes, and optional VM anchoring |
+| `note` | **Notes** | `WORKING MEMORY` | Mint / Emerald (`#34d399` / `#10b981`) | Structured thoughts, GraphRAG notes, staged attachments, and optional VM anchoring |
 | `sticky` | **Stickies** | `PINBOARD` | Sunny Mango / Amber (`#facc15` / `#fb923c`) | Playful tilted pinboard cards (`sun`, `peach`, `mint`, `sky`, `rose`, `lavender`) |
 | `reminder` | **Reminders** | `TEMPORAL TRIGGER` | Warm Peach / Gold (`#fbbf24` / `#f97316`) | Quick time chips, due triggers, and desktop/PWA chime alerts |
 | `plan` | **Plans** | `EXECUTION GRAPH` | Sky Cyan / Azure (`#38bdf8` / `#06b6d4`) | Interactive checklists with animated SVG progress tracking |
 | `message` | **Mail & Chat** | `SWM CORRESPONDENCE` | Rose Pink / Berry (`#f472b6` / `#ec4899`) | Encrypted team correspondence between humans and AI agents |
-| `handoff` | **Agent Handoff** | `AUTONOMOUS DELEGATION` | Electric Lavender (`#a78bfa` / `#8b5cf6`) | Guarded task delegation with live logs and HITL Approve/Reject |
+| `handoff` | **Agent Handoff** | `AUTONOMOUS DELEGATION` | Electric Lavender (`#a78bfa` / `#8b5cf6`) | Hard-sandboxed task delegation with live logs and HITL Approve/Reject |
 
 ---
 
 ## PocketBot States
 
-The custom animated SVG mascot (**PocketBot**) lives in both the collapsed edge pill and the expanded panel header, reflecting live daemon and UI state via `BotMood`:
+The custom animated SVG mascot (**PocketBot**) lives in the micro-dot, edge pill, and expanded panel header, reflecting live daemon and UI state via `BotMood`:
 
 | Mood | Trigger & Behavior |
 | :--- | :--- |
-| `idle` | Gentle vertical float, periodic eye blink, soft antenna pulse |
+| `idle` | Gentle vertical float, periodic eye blink, soft antenna pulse (displays glowing headphones when Focus/DND is active) |
 | `peeking` | Hovering the edge pill tilts PocketBot outward from the screen edge |
-| `listening` | Typing in Magic Input shifts eye pupils and lights the antenna in the active mode color |
+| `listening` | Typing in Magic Input or capturing Voice Mode shifts eye pupils and lights the antenna |
 | `thinking` | AI Intent Parser or Agent Runner is processing (animated visor waves + aura) |
-| `sending` | Dispatching an item or SWM packet (paper-plane / energy launch animation) |
+| `sending` | Dispatching an item or SWM packet (energy launch animation) |
 | `happy` | Task saved, handoff accepted, or run completed (happy arc eyes + sparkles) |
-| `alert` | 15s reminder trigger or incoming inbox delivery (amber glow + chime) |
-| `error` | Circuit-breaker trip or daemon/DKG error (head shake + `@ _ @` visor) |
+| `alert` | 15s reminder trigger or incoming inbox delivery (amber glow + chime + `PeekToast`) |
+| `error` | Hard sandbox block, circuit-breaker trip, or daemon/DKG error (head shake + `@ _ @` visor) |
 
 ---
 
@@ -76,7 +97,7 @@ Every participant—human or AI agent—has a typed identity (`ActorIdentity`), 
 3. **Import contacts**: Paste a teammate's or remote agent's `dkgmini://actor/...` card into the Identity & Contacts drawer (`POST /api/contacts/import-card`) and set their trust level (`trusted`, `known`, or `external`).
 4. **Poll or receive inboxes**: Any human or autonomous agent daemon can fetch work addressed to it via `GET /api/inbox/:handleOrId` and acknowledge progress via `POST /api/inbox/:itemId/ack` (`accepted` -> `running` -> `done` / `failed`).
 
-See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation regexes, and wire examples.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation regexes, sandbox rules, and IPC/wire contracts.
 
 ---
 
@@ -84,7 +105,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation reg
 
 | Layer | Role | Cost / Persistence | How DKG Mini Uses It |
 | :--- | :--- | :--- | :--- |
-| **SQLite (WAL)** | Instant local store | `0 gas`, permanent on disk | Primary <10ms store for all modes, reminders, handoff logs, and `sync_queue` |
+| **SQLite (WAL)** | Instant local store | `0 gas`, permanent on disk | Primary <10ms store for items, attachments, 20-item clipboard history, reminders, handoff logs, and `sync_queue` |
 | **DKG `WM`** | Working Memory | `0 TRAC`, local Oxigraph RDF/JSON-LD | Stores personal/team knowledge assets via `POST /api/knowledge-assets` |
 | **DKG `SWM`** | Shared Working Memory | `0 TRAC`, TTL-bounded P2P GossipSub | Syncs team messages/plans/handoffs across subgraphs (`chat`, `tasks`, `decisions`, `code`, `meta`) |
 | **DKG `VM`** | Verifiable Memory | On-chain UAL publish (explicit) | Optional promotion via `POST /api/items/:id/anchor-vm` storing `dkgUal` |
@@ -100,12 +121,13 @@ OriginTrail DKG V10 `SWM` cryptographically signs gossip envelopes (`GossipEnvel
 
 ---
 
-## Ban-Safe AI & Agent Guardrails
+## Ban-Safe AI & Hard Sandbox Guardrails
 
 - **Official & Local Providers Only**: Supports `opencode serve` (`OPENCODE_URL`), official API-key providers (`AI_PROVIDER_API_KEY` for OpenRouter / Anthropic / Gemini), local `Ollama` (`OLLAMA_HOST`), plus a fast deterministic heuristic fallback validated with **Zod**. Consumer subscription OAuth scraping is strictly prohibited.
+- **Hard Non-Overridable Sandbox (`SANDBOX_FORBIDDEN`)**: Destructive commands (`rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, `git reset --hard`) are strictly blocked on both initial instructions and every proposed agent step—cannot be approved or bypassed even when `requireApproval: false`.
 - **Execution Bounds**: Every agent handoff enforces `maxSteps` (default `15`, max `50`) and `stepTimeoutMs` (default `60000`).
 - **Circuit Breaker**: Automatically halts execution and emits `bot_mood: 'error'` if an agent repeats the same error 3 times consecutively.
-- **Human-in-the-Loop (HITL)**: Pauses in `awaiting_approval` for `requireApproval: true` or destructive patterns (`rm -rf`, `git push --force`, `del /f`, `format`, `shutdown`) until explicitly approved (`POST /api/handoffs/:runId/approve`) or rejected (`POST /api/handoffs/:runId/reject`).
+- **Human-in-the-Loop (HITL)**: Pauses in `awaiting_approval` for `requireApproval: true` or guarded commands until explicitly approved (`POST /api/handoffs/:runId/approve`) or rejected (`POST /api/handoffs/:runId/reject`).
 
 ---
 
@@ -116,7 +138,7 @@ To keep the Git repository clean and free of multi-gigabyte Rust targets, SQLite
 ```text
 H:\DKG-Mini-Runtime\
 ├── env.ps1                 # PowerShell environment script (dot-source before cargo/pnpm/node)
-├── data\                   # DKG_MINI_DATA_DIR (SQLite DB, WAL/SHM, runtime logs)
+├── data\                   # DKG_MINI_DATA_DIR (SQLite DB, WAL/SHM, staging/, Captures/)
 └── cargo-target\           # CARGO_TARGET_DIR (all Tauri/Rust build artifacts; never in src-tauri/target/)
 ```
 
@@ -171,11 +193,11 @@ pnpm tauri:build
 ```
 
 **Desktop Controls:**
-- **Collapsed Edge Pill:** `72×124` transparent, always-on-top, frameless pill docked to the active monitor's right or left work-area edge.
-- **Expanded Sidecar:** `450×660` glass panel anchored cleanly to the docked edge.
-- **Global Shortcut:** `Alt+Space` (automatic fallback `Ctrl+Shift+Space`) toggles the panel.
-- **System Tray Menu:** `Toggle Pocket Bot`, `Dock Right`, `Dock Left`, `Quit`.
-- **Command Palette:** `Ctrl+K` / `Cmd+K` searches items, contacts/agents, and modes.
+- **Window Modes:** `micro` (`44×44` floating dot with live SVG progress ring), `pill` (`76×128` edge pill), `expanded` (`450×660` sidecar panel), and `hidden` (tray-only).
+- **Hover & Drag:** Hover the pill to expand (`150 ms` intent); drag freely anywhere on screen (`custom_pos` clamped to monitor work area); drag files directly onto the pill to open `DropShelf`.
+- **Global Shortcut:** `Alt+Space` (automatic fallback `Ctrl+Shift+Space`) shows/toggles Pocket Bot.
+- **System Tray Menu:** *Show / Toggle Pocket Bot*, *Minimize to Micro-Dot*, *Hide to Tray*, *Dock Right*, *Dock Left*, *Open Captures Folder*, *Quit*.
+- **Command Palette & Slash Micro-Tools:** `Ctrl+K` / `Cmd+K` searches items, contacts/agents, and modes; type `/captures`, `/clear`, `/hide`, `/mini`, or `/focus` in Magic Input for instant execution.
 
 ### 4. Mobile PWA over Tailscale or Cloudflare Tunnel
 
@@ -201,13 +223,22 @@ When `DEVICE_BEARER_TOKEN` is configured, include `Authorization: Bearer <token>
 
 | Group | Method & Path | Description |
 | :--- | :--- | :--- |
-| **Health** | `GET /api/health` | Daemon status, uptime, and storage health |
+| **Health** | `GET /api/health` | Daemon status, version (`0.2.0`), uptime, and storage health |
 | **Items** | `GET /api/items` | List workspace items (supports filtering by mode/status) |
-| | `POST /api/items` | Create a note, sticky, reminder, plan, message, or handoff |
+| | `POST /api/items` | Create a note, sticky, reminder, plan, message, or handoff (with optional `attachments`) |
 | | `PATCH /api/items/:id` | Update title, body, dueAt, status, checklist, sticky meta, or visibility |
 | | `DELETE /api/items/:id` | Delete item from local SQLite |
 | | `POST /api/items/:id/anchor-vm` | Promote an item to on-chain DKG `VM` and persist `dkgUal` |
 | **AI Parser** | `POST /api/parse` | Parse natural language (`ParseIntentRequestSchema`) -> `{ parsed, item? }` |
+| **Staging** | `POST /api/staging/upload` | Stage base64 file (max 25 MB, SHA-256 content-addressed) & extract UTF-8 text |
+| | `GET /api/staging` | List staged attachments |
+| | `DELETE /api/staging/:id` | Delete staged file and DB metadata |
+| **Clipboard** | `GET /api/clipboard/history` | List latest 20 secret-filtered clipboard entries |
+| | `POST /api/clipboard/history` | Record clipboard entry (`{ skipped: true }` if filtered by `isSensitiveClipboardText`) |
+| | `DELETE /api/clipboard/history` | Clear stored clipboard history |
+| **History** | `DELETE /api/history/:target` | Clear `message`/`handoff` history for `actorId`, `@handle`, or `all` |
+| **Sandbox & Tools** | `GET /api/sandbox/policy` | Return `SandboxPolicy` (`allowedCapabilities`, `forbiddenOperations`, `stagingDir`) |
+| | `POST /api/tools/open-captures` | Ensure `Captures` directory exists and open it in the host file manager |
 | **Identity** | `GET /api/identity/self` | Get local human identity and registered local agents |
 | | `PUT /api/identity/self` | Update local human handle / display name |
 | | `POST /api/identity/agents` | Register a local AI agent (`@owner/agent`) |
@@ -225,7 +256,7 @@ When `DEVICE_BEARER_TOKEN` is configured, include `Authorization: Bearer <token>
 | **DKG V10** | `GET /api/dkg/status` | Connection state, `peerId`, `contextGraphId`, and `queuedSyncCount` |
 | | `POST /api/dkg/sync` | Flush offline `sync_queue` and poll SWM subgraphs |
 | **Settings** | `GET /api/settings` / `PUT /api/settings` | Read or update daemon runtime preferences |
-| **Live Feed** | `WS /ws` | Real-time `DaemonWsEvent` JSON stream (`bot_mood`, `item_*`, `handoff_*`, `dkg_status`, `inbox_delivery`, `reminder_alert`, `identity_updated`) |
+| **Live Feed** | `WS /ws` | Real-time `DaemonWsEvent` JSON stream (`bot_mood`, `item_*`, `handoff_*`, `dkg_status`, `inbox_delivery`, `reminder_alert`, `identity_updated`, `history_cleared`, `staging_updated`, `clipboard_updated`, `peek_notification`) |
 
 ---
 
@@ -237,14 +268,14 @@ DKG Mini/
 ├── pnpm-workspace.yaml           # Workspace packages declaration
 ├── tsconfig.base.json            # Shared TypeScript compiler options
 ├── .env.example                  # Port, AI provider, DKG V10, and SWM passphrase template
-├── README.md                     # Project overview & setup guide
+├── README.md                     # Project overview & v0.2 setup guide
 ├── docs/
-│   └── PROTOCOL.md               # Actor IDs, Invite Cards, Inbox, & Encrypted SWM wire protocol
+│   └── PROTOCOL.md               # Actor IDs, Invite Cards, Sandbox, SWM, WS & Tauri v2 IPC specs
 ├── packages/
-│   ├── shared/                   # Zod schemas, identity/invite-card helpers, AES-256-GCM crypto
-│   ├── daemon/                   # Local Node.js orchestrator (SQLite, AI, Scheduler, DKG V10)
-│   └── ui/                       # React 19 + Tailwind + Framer Motion + PWA frontend
-└── src-tauri/                    # Tauri v2 Rust desktop shell (edge docking, shortcuts, tray)
+│   ├── shared/                   # Zod schemas, identity, micro-tools, secret filter, AES-256-GCM crypto
+│   ├── daemon/                   # Local Node.js orchestrator (SQLite, sandbox, staging, AI, DKG V10)
+│   └── ui/                       # React 19 + Tailwind + Framer Motion + PWA Dark-2027 frontend
+└── src-tauri/                    # Tauri v2 Rust desktop shell (Windows-first + OS abstraction)
     ├── Cargo.toml
     ├── build.rs
     ├── tauri.conf.json
@@ -252,5 +283,21 @@ DKG Mini/
     ├── icons/                    # PocketBot 32x32.png, 128x128.png, icon.png, icon.ico
     └── src/
         ├── main.rs
-        └── lib.rs
+        ├── lib.rs
+        └── platform/
+            ├── mod.rs            # OS abstraction interface (`open_folder`)
+            ├── windows.rs        # Windows Explorer (`CREATE_NO_WINDOW`)
+            └── fallback.rs       # macOS (`open`) / Linux (`xdg-open`) Phase 2 stub
 ```
+
+---
+
+## License & OpenDKG
+
+**DKG Mini** is free software licensed under the **GNU General Public License v3.0 (`GPL-3.0`)**.
+
+- **OpenDKG Website:** <https://opendkg.org/>
+- **DKG Mini Repository:** <https://github.com/a-51-50/DKG-Mini>
+- **OpenDKG GitHub:** <https://github.com/OpenDKG>
+- **Support / Donate:** <https://opendkg.org/donate/>
+- **ETH Donation Address:** `0xFac745f39D832BC6A7B6D7F306928aBDC2C6a8ED`
