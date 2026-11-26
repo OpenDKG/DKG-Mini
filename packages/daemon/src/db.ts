@@ -147,6 +147,8 @@ function mapRowToActor(row: RawRow): ActorIdentity {
     kind: String(row.kind),
     handle: String(row.handle),
     displayName: String(row.display_name),
+    email: typeof row.email === 'string' && row.email ? row.email : undefined,
+    emailVerified: Number(row.email_verified ?? 0) === 1,
     ownerActorId:
       typeof row.owner_actor_id === 'string' && row.owner_actor_id
         ? row.owner_actor_id
@@ -363,11 +365,63 @@ export class DaemonStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_clipboard_history_created ON clipboard_history(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS email_accounts (
+        id TEXT PRIMARY KEY,
+        email TEXT,
+        provider TEXT,
+        imap_host TEXT,
+        imap_port INTEGER,
+        smtp_host TEXT,
+        smtp_port INTEGER,
+        encrypted_secret TEXT,
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS emails (
+        id TEXT PRIMARY KEY,
+        uid INTEGER,
+        folder TEXT,
+        from_addr TEXT,
+        to_addr TEXT,
+        subject TEXT,
+        snippet TEXT,
+        body TEXT,
+        date TEXT,
+        unread INTEGER DEFAULT 0,
+        created_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_emails_folder_date ON emails(folder, date DESC);
+
+      CREATE TABLE IF NOT EXISTS otp_challenges (
+        challenge_id TEXT PRIMARY KEY,
+        email TEXT,
+        desired_handle TEXT,
+        display_name TEXT,
+        code_hash TEXT,
+        attempts INTEGER DEFAULT 0,
+        expires_at TEXT,
+        created_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_otp_challenges_email ON otp_challenges(email);
     `);
 
     const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
     if (!itemCols.some((c) => String(c.name) === 'attachments_json')) {
       this.db.exec(`ALTER TABLE items ADD COLUMN attachments_json TEXT;`);
+    }
+
+    const actorCols = this.db.prepare(`PRAGMA table_info(actors)`).all() as RawRow[];
+    if (!actorCols.some((c) => String(c.name) === 'email')) {
+      this.db.exec(`ALTER TABLE actors ADD COLUMN email TEXT;`);
+    }
+    if (!actorCols.some((c) => String(c.name) === 'email_verified')) {
+      this.db.exec(`ALTER TABLE actors ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;`);
     }
   }
 
@@ -454,6 +508,8 @@ export class DaemonStore {
   public updateSelfIdentity(input: {
     handle?: string;
     displayName?: string;
+    email?: string;
+    emailVerified?: boolean;
     dkgPeerId?: string;
     capabilities?: string[];
   }): ActorIdentity {
@@ -469,6 +525,18 @@ export class DaemonStore {
     }
 
     const nextDisplayName = input.displayName?.trim() || current.displayName;
+    const nextEmail =
+      input.email !== undefined ? input.email.trim().toLowerCase() || null : current.email ?? null;
+    const nextEmailVerified =
+      input.emailVerified !== undefined
+        ? input.emailVerified
+          ? 1
+          : 0
+        : input.email !== undefined && nextEmail !== (current.email ?? null)
+          ? 0
+          : current.emailVerified
+            ? 1
+            : 0;
     const nextPeerId =
       input.dkgPeerId !== undefined ? input.dkgPeerId.trim() || null : current.dkgPeerId ?? null;
     const nextCapabilities = input.capabilities ?? current.capabilities;
@@ -477,12 +545,14 @@ export class DaemonStore {
     this.db
       .prepare(
         `UPDATE actors
-         SET handle = ?, display_name = ?, dkg_peer_id = ?, capabilities_json = ?, updated_at = ?
+         SET handle = ?, display_name = ?, email = ?, email_verified = ?, dkg_peer_id = ?, capabilities_json = ?, updated_at = ?
          WHERE actor_id = ?`,
       )
       .run(
         nextHandle,
         nextDisplayName,
+        nextEmail,
+        nextEmailVerified,
         nextPeerId,
         JSON.stringify(nextCapabilities),
         now,
@@ -558,16 +628,17 @@ export class DaemonStore {
     this.db
       .prepare(
         `INSERT INTO actors (
-          actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+          actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
           dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         actorId,
         input.kind,
         normalized,
         input.displayName.trim(),
+        input.email?.trim().toLowerCase() || null,
         input.agentRuntime ?? null,
         input.dkgPeerId?.trim() || null,
         JSON.stringify(input.capabilities),
@@ -598,14 +669,16 @@ export class DaemonStore {
     this.db
       .prepare(
         `INSERT INTO actors (
-          actor_id, kind, handle, display_name, owner_actor_id, agent_runtime,
+          actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
           dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(actor_id) DO UPDATE SET
           kind = excluded.kind,
           handle = excluded.handle,
           display_name = excluded.display_name,
+          email = excluded.email,
+          email_verified = excluded.email_verified,
           agent_runtime = excluded.agent_runtime,
           dkg_peer_id = excluded.dkg_peer_id,
           capabilities_json = excluded.capabilities_json,
@@ -618,6 +691,8 @@ export class DaemonStore {
         payload.kind,
         payload.handle.toLowerCase(),
         payload.displayName,
+        payload.email?.trim().toLowerCase() ?? null,
+        payload.emailVerified ? 1 : 0,
         payload.agentRuntime ?? null,
         payload.dkgPeerId ?? null,
         JSON.stringify(payload.capabilities),

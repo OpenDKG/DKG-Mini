@@ -24,6 +24,15 @@ import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js'
 import { DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import {
+  ConnectEmailAccountSchema,
+  EmailService,
+  MailError,
+  SendEmailSchema,
+  type ImapFactory,
+  type SmtpFactory,
+} from './mail.js';
+import { OtpError, OtpService, RequestOtpSchema, VerifyOtpSchema } from './otp.js';
+import {
   StagingValidationError,
   getSandboxPolicy,
   openCapturesFolder,
@@ -36,6 +45,7 @@ import { WsHub } from './ws.js';
 const UpdateSelfSchema = z.object({
   handle: z.string().min(2).optional(),
   displayName: z.string().min(1).max(64).optional(),
+  email: z.string().trim().email().or(z.literal('')).optional(),
   dkgPeerId: z.string().optional(),
   capabilities: z.array(z.string()).optional(),
 });
@@ -83,6 +93,8 @@ export interface CreateDaemonAppOptions {
   dataDir?: string;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
+  imapFactory?: ImapFactory;
+  smtpFactory?: SmtpFactory;
   startSchedulers?: boolean;
 }
 
@@ -93,6 +105,8 @@ export interface DaemonApp {
   dkg: DkgBridge;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
+  emailService: EmailService;
+  otpService: OtpService;
   server: http.Server;
   listen: () => Promise<{ host: string; port: number }>;
   close: () => Promise<void>;
@@ -189,6 +203,20 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     store,
     broadcast,
     intervalMs: config.reminderPollMs,
+  });
+
+  const emailService = new EmailService({
+    store,
+    dataDir,
+    broadcast,
+    imapFactory: options.imapFactory,
+    smtpFactory: options.smtpFactory,
+  });
+
+  const otpService = new OtpService({
+    store,
+    emailService,
+    broadcast,
   });
 
   const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
@@ -469,6 +497,82 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/identity/otp/request') {
+        const rawBody = await readJsonBody(req);
+        const input = RequestOtpSchema.parse(rawBody);
+        const result = await otpService.requestOtp(input);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/identity/otp/verify') {
+        const rawBody = await readJsonBody(req);
+        const input = VerifyOtpSchema.parse(rawBody);
+        const result = otpService.verifyOtp(input);
+        sendJson(res, 200, {
+          ...result,
+          inviteCard: encodeInviteCard(result.self),
+        });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Real Email (IMAP/SMTP)
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/mail/account') {
+        sendJson(res, 200, { account: emailService.getAccountStatus() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mail/account') {
+        const rawBody = await readJsonBody(req);
+        const input = ConnectEmailAccountSchema.parse(rawBody);
+        const account = await emailService.connectAndVerify(input);
+        sendJson(res, 200, { account });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/mail/account') {
+        emailService.disconnect();
+        sendJson(res, 200, {
+          disconnected: true,
+          account: emailService.getAccountStatus(),
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mail/messages') {
+        const folderRaw = url.searchParams.get('folder');
+        const folder = folderRaw ? z.enum(['inbox', 'sent']).parse(folderRaw) : undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+        sendJson(res, 200, {
+          messages: emailService.listMessages({
+            folder,
+            limit: limit && Number.isFinite(limit) ? limit : undefined,
+          }),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mail/sync') {
+        const messages = await emailService.syncInbox();
+        sendJson(res, 200, {
+          messages,
+          synced: messages.length,
+          account: emailService.getAccountStatus(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mail/send') {
+        const rawBody = await readJsonBody(req);
+        const input = SendEmailSchema.parse(rawBody);
+        const message = await emailService.sendEmail(input);
+        sendJson(res, 201, { message });
+        return;
+      }
+
       // -----------------------------------------------------------------------
       // Contacts & Invite Cards
       // -----------------------------------------------------------------------
@@ -695,7 +799,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
-      if (err instanceof HttpError) {
+      if (err instanceof HttpError || err instanceof MailError || err instanceof OtpError) {
         sendJson(res, err.status, { error: err.message });
         return;
       }
@@ -771,6 +875,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     dkg,
     runner: runnerRef,
     scheduler,
+    emailService,
+    otpService,
     server,
     listen,
     close,

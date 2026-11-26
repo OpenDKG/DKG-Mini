@@ -8,6 +8,8 @@ export * from './scheduler.js';
 export * from './ai/parser.js';
 export * from './ai/runner.js';
 export * from './dkg/client.js';
+export * from './mail.js';
+export * from './otp.js';
 export * from './sandbox.js';
 export * from './server.js';
 
