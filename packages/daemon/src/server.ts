@@ -757,6 +757,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     wsHub.closeAll();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
     });
     store.close();
   };
