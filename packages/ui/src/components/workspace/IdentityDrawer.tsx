@@ -1,13 +1,17 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  BadgeCheck,
   Bot,
   Check,
   Copy,
   Download,
+  KeyRound,
+  Mail,
   Plus,
   Send,
   Shield,
+  ShieldCheck,
   Trash2,
   User,
   UserPlus,
@@ -22,22 +26,28 @@ import {
   type ActorKind,
   type AddContactRequest,
   type AgentRuntime,
+  type OtpRequestResponse,
   type RecipientRef,
   type RegisterAgentRequest,
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
+import { daemonApi } from '../../lib/api';
 import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { cn } from '../../lib/cn';
 
 interface IdentityDrawerProps {
   open: boolean;
   activeMode: WorkspaceMode;
+  daemonOnline: boolean;
   customization: UiCustomization;
   selfIdentity: ActorIdentity;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
   onClose: () => void;
-  onUpdateSelf: (payload: { handle: string; displayName: string }) => Promise<void>;
+  onUpdateSelf: (payload: { handle: string; displayName: string; email?: string }) => Promise<void>;
+  onOtpVerified: (self: ActorIdentity) => void;
+  onOpenRealEmailTab: () => void;
   onRegisterAgent: (payload: RegisterAgentRequest) => Promise<void>;
   onDeleteAgent: (actorId: string) => Promise<void>;
   onAddContact: (payload: AddContactRequest) => Promise<void>;
@@ -46,15 +56,20 @@ interface IdentityDrawerProps {
   onRouteToRecipient: (recipient: RecipientRef, mode: WorkspaceMode) => void;
 }
 
+type AddFriendMode = 'email' | 'handle' | 'card';
+
 export function IdentityDrawer({
   open,
   activeMode,
+  daemonOnline,
   customization,
   selfIdentity,
   localAgents,
   contacts,
   onClose,
   onUpdateSelf,
+  onOtpVerified,
+  onOpenRealEmailTab,
   onRegisterAgent,
   onDeleteAgent,
   onAddContact,
@@ -66,6 +81,16 @@ export function IdentityDrawer({
   const [selfName, setSelfName] = useState(selfIdentity.displayName);
   const [copiedCard, setCopiedCard] = useState(false);
 
+  // Email OTP Verification states
+  const [otpEmail, setOtpEmail] = useState(selfIdentity.email ?? '');
+  const [otpHandle, setOtpHandle] = useState(selfIdentity.handle);
+  const [otpDisplayName, setOtpDisplayName] = useState(selfIdentity.displayName);
+  const [otpChallenge, setOtpChallenge] = useState<OtpRequestResponse | null>(null);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpSuccessMsg, setOtpSuccessMsg] = useState<string | null>(null);
+
+  // Local Agent states
   const [agentHandle, setAgentHandle] = useState(() => {
     const owner = selfIdentity.handle.replace(/^@/, '');
     return `@${owner}/opencode`;
@@ -74,12 +99,26 @@ export function IdentityDrawer({
   const [agentRuntime, setAgentRuntime] = useState<AgentRuntime>('opencode');
   const [autoAccept, setAutoAccept] = useState(true);
 
+  // Friend / Agent add states (Email, @handle, or Invite Card)
+  const [addMode, setAddMode] = useState<AddFriendMode>('email');
+  const [friendEmail, setFriendEmail] = useState('');
+  const [friendHandle, setFriendHandle] = useState('');
+  const [friendName, setFriendName] = useState('');
   const [inviteUri, setInviteUri] = useState('');
   const [manualHandle, setManualHandle] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualKind, setManualKind] = useState<ActorKind>('human');
+
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setSelfHandle(selfIdentity.handle);
+    setSelfName(selfIdentity.displayName);
+    if (selfIdentity.email) setOtpEmail(selfIdentity.email);
+    setOtpHandle(selfIdentity.handle);
+    setOtpDisplayName(selfIdentity.displayName);
+  }, [selfIdentity]);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -107,6 +146,67 @@ export function IdentityDrawer({
     await navigator.clipboard?.writeText(myInviteCard).catch(() => {});
     setCopiedCard(true);
     setTimeout(() => setCopiedCard(false), 1800);
+  };
+
+  const handleRequestOtp = async () => {
+    setErrorMsg(null);
+    setOtpSuccessMsg(null);
+    if (!daemonOnline) {
+      setErrorMsg('Local daemon is offline — start the daemon to verify via Email OTP.');
+      return;
+    }
+    const emailTrimmed = otpEmail.trim();
+    if (!emailTrimmed || !emailTrimmed.includes('@')) {
+      setErrorMsg('Enter a valid email address.');
+      return;
+    }
+    const normalized = normalizeHandle(otpHandle || emailTrimmed.split('@')[0], 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      setErrorMsg(check.reason ?? 'Invalid desired handle');
+      return;
+    }
+    setOtpBusy(true);
+    try {
+      const res = await daemonApi.requestIdentityOtp({
+        email: emailTrimmed,
+        desiredHandle: normalized,
+        displayName: otpDisplayName.trim() || normalized.replace(/^@/, ''),
+      });
+      setOtpChallenge(res);
+      setOtpCode('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to request Email OTP');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    if (!otpChallenge) return;
+    setErrorMsg(null);
+    const cleaned = otpCode.replace(/\s+/g, '').trim();
+    if (cleaned.length !== 6) {
+      setErrorMsg('Enter the 6-digit verification code sent to your email.');
+      return;
+    }
+    setOtpBusy(true);
+    try {
+      const res = await daemonApi.verifyIdentityOtp({
+        challengeId: otpChallenge.challengeId,
+        code: cleaned,
+      });
+      if (res.verified && res.self) {
+        onOtpVerified(res.self);
+        setOtpChallenge(null);
+        setOtpCode('');
+        setOtpSuccessMsg(`Verified ${res.self.handle} (${res.self.email}) · ${res.self.actorId}`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'OTP verification failed');
+    } finally {
+      setOtpBusy(false);
+    }
   };
 
   const handleSaveSelf = async () => {
@@ -166,6 +266,41 @@ export function IdentityDrawer({
     }
   };
 
+  const handleAddByEmail = async () => {
+    setErrorMsg(null);
+    const emailTrimmed = friendEmail.trim();
+    if (!emailTrimmed || !emailTrimmed.includes('@')) {
+      setErrorMsg('Enter a valid email address for your friend.');
+      return;
+    }
+    const rawHandle = friendHandle.trim() || emailTrimmed.split('@')[0];
+    const normalized = normalizeHandle(rawHandle, 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      setErrorMsg(check.reason ?? 'Invalid @handle derived for friend');
+      return;
+    }
+    setSaving(true);
+    try {
+      await onAddContact({
+        kind: 'human',
+        handle: normalized,
+        displayName: friendName.trim() || normalized.replace(/^@/, ''),
+        email: emailTrimmed,
+        capabilities: [],
+        trustLevel: 'known',
+        autoAcceptHandoffs: false,
+      });
+      setFriendEmail('');
+      setFriendHandle('');
+      setFriendName('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to add friend');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleManualContact = async () => {
     setErrorMsg(null);
     const normalized = normalizeHandle(manualHandle, manualKind);
@@ -200,11 +335,11 @@ export function IdentityDrawer({
       exit={{ opacity: 0 }}
       className="absolute inset-0 z-40 flex flex-col backdrop-blur-2xl"
       style={{
-        background: 'rgba(10, 12, 22, 0.96)',
+        background: '#111216',
       }}
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+      <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
         <div>
           <p
             className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.18em]"
@@ -212,14 +347,14 @@ export function IdentityDrawer({
           >
             ACTOR DIRECTORY
           </p>
-          <h2 className="text-sm font-bold text-[var(--text-primary)]">
-            Identity, Agents & Invite Cards
+          <h2 className="text-sm font-bold text-white">
+            Identity, Email OTP & Friends
           </h2>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+          className="cursor-pointer rounded-full p-1.5 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <X size={16} />
         </button>
@@ -233,20 +368,160 @@ export function IdentityDrawer({
           </div>
         )}
 
+        {otpSuccessMsg && (
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
+            <BadgeCheck size={14} className="shrink-0" />
+            <span>{otpSuccessMsg}</span>
+          </div>
+        )}
+
+        {/* Top Card: Verify Handle via Email OTP */}
+        <section
+          className="rounded-2xl p-3"
+          style={{
+            background: '#17181f',
+            border: `1px solid ${selfIdentity.emailVerified ? 'rgba(52, 211, 153, 0.35)' : `${modeTheme.accentHex}45`}`,
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck
+                size={14}
+                className={selfIdentity.emailVerified ? 'text-emerald-400' : undefined}
+                style={!selfIdentity.emailVerified ? { color: modeTheme.accentHex } : undefined}
+              />
+              <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-white">
+                Verify Handle via Email OTP
+              </span>
+            </div>
+            {selfIdentity.emailVerified && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                <BadgeCheck size={11} />
+                <span>Verified</span>
+              </span>
+            )}
+          </div>
+
+          {selfIdentity.emailVerified && selfIdentity.email && (
+            <div className="mt-2 rounded-xl bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-200 border border-emerald-500/20">
+              <p className="font-semibold">
+                {selfIdentity.handle} · {selfIdentity.email}
+              </p>
+              <p className="font-mono-axiom text-[9px] text-emerald-300/80">
+                App ID: {selfIdentity.actorId}
+              </p>
+            </div>
+          )}
+
+          {/* Step 1: Email + @handle + Display Name */}
+          <div className="mt-2.5 space-y-1.5">
+            <input
+              type="email"
+              value={otpEmail}
+              onChange={(e) => setOtpEmail(e.target.value)}
+              placeholder="your@email.com"
+              className="w-full rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+            />
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="text"
+                value={otpHandle}
+                onChange={(e) => setOtpHandle(e.target.value)}
+                placeholder="@handle"
+                className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <input
+                type="text"
+                value={otpDisplayName}
+                onChange={(e) => setOtpDisplayName(e.target.value)}
+                placeholder="Display Name"
+                className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={otpBusy || !otpEmail.trim()}
+              onClick={() => void handleRequestOtp()}
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Mail size={12} />
+              <span>{otpBusy ? 'Sending…' : 'Send Code to Email'}</span>
+            </button>
+          </div>
+
+          {/* SMTP Required Callout */}
+          {otpChallenge?.delivery === 'smtp_required' && (
+            <div className="mt-2.5 rounded-xl border border-amber-400/35 bg-amber-500/12 p-2.5">
+              <p className="text-[11px] font-semibold text-amber-200">
+                Email account needed to deliver your 6-digit code
+              </p>
+              <p className="mt-0.5 text-[10px] text-amber-200/80">
+                {otpChallenge.message}
+              </p>
+              <button
+                type="button"
+                onClick={onOpenRealEmailTab}
+                className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100"
+              >
+                <Mail size={12} />
+                <span>Connect Email in Mail Tab</span>
+              </button>
+            </div>
+          )}
+
+          {/* Step 2: Enter 6-digit code */}
+          {otpChallenge?.delivery === 'smtp' && (
+            <div className="mt-2.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
+              <p className="text-[11px] font-semibold text-white">
+                Code sent to {otpChallenge.email}
+              </p>
+              <p className="mt-0.5 text-[10px] text-slate-400">
+                {otpChallenge.message}
+              </p>
+              <div className="mt-2 flex items-center gap-1.5">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                  placeholder="6-digit code"
+                  className="font-mono-axiom flex-1 rounded-xl bg-[#17181f] px-3 py-1.5 text-center text-sm font-bold tracking-[0.35em] text-white placeholder:text-xs placeholder:tracking-normal placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: `1px solid ${modeTheme.accentHex}66` }}
+                />
+                <button
+                  type="button"
+                  disabled={otpBusy || otpCode.length !== 6}
+                  onClick={() => void handleVerifyOtp()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:opacity-45"
+                >
+                  <KeyRound size={12} />
+                  <span>Confirm Code</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Own Identity + Invite Card */}
         <section
           className="rounded-2xl p-3"
           style={{
-            background: 'var(--surface-card)',
-            border: '1px solid var(--border-subtle)',
+            background: '#17181f',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
           }}
         >
-          <div className="flex items-center justify-between">
-            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Your Identity
             </span>
-            <span className="font-mono-axiom rounded-md bg-[var(--surface-chip)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-              {selfIdentity.actorId}
+            <span className="font-mono-axiom flex items-center gap-1 rounded-md bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-200">
+              {selfIdentity.emailVerified && <Check size={10} className="text-emerald-400" />}
+              <span>{selfIdentity.actorId}</span>
             </span>
           </div>
 
@@ -256,16 +531,16 @@ export function IdentityDrawer({
               value={selfHandle}
               onChange={(e) => setSelfHandle(e.target.value)}
               placeholder="@owner"
-              className="font-mono-axiom rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
-              style={{ border: '1px solid var(--border-subtle)' }}
+              className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white focus:outline-none"
+              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
             />
             <input
               type="text"
               value={selfName}
               onChange={(e) => setSelfName(e.target.value)}
               placeholder="Display name"
-              className="rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
-              style={{ border: '1px solid var(--border-subtle)' }}
+              className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white focus:outline-none"
+              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
             />
           </div>
 
@@ -273,7 +548,7 @@ export function IdentityDrawer({
             <button
               type="button"
               onClick={() => void handleCopyInvite()}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--surface-chip)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white"
             >
               {copiedCard ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
               <span>{copiedCard ? 'Copied dkgmini://actor/...' : 'Copy Invite Card'}</span>
@@ -297,12 +572,12 @@ export function IdentityDrawer({
         <section
           className="rounded-2xl p-3"
           style={{
-            background: 'var(--surface-card)',
-            border: '1px solid var(--border-subtle)',
+            background: '#17181f',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
           }}
         >
           <div className="flex items-center justify-between">
-            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Local AI Agents ({localAgents.length})
             </span>
           </div>
@@ -312,15 +587,15 @@ export function IdentityDrawer({
               {localAgents.map((agent) => (
                 <div
                   key={agent.actorId}
-                  className="flex items-center justify-between rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5"
+                  className="flex items-center justify-between rounded-xl bg-[#111216] px-2.5 py-1.5"
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <Bot size={13} style={{ color: modeTheme.accentHex }} />
                     <div className="min-w-0">
-                      <p className="font-mono-axiom truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                      <p className="font-mono-axiom truncate text-[11px] font-semibold text-white">
                         {agent.handle}
                       </p>
-                      <p className="text-[10px] text-[var(--text-muted)]">
+                      <p className="text-[10px] text-slate-400">
                         {agent.agentRuntime} · {agent.autoAcceptHandoffs ? 'auto-accept' : 'HITL'}
                       </p>
                     </div>
@@ -340,14 +615,14 @@ export function IdentityDrawer({
                           'handoff',
                         )
                       }
-                      className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-white"
                     >
                       <Send size={12} />
                     </button>
                     <button
                       type="button"
                       onClick={() => void onDeleteAgent(agent.actorId)}
-                      className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:text-rose-400"
+                      className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -363,8 +638,8 @@ export function IdentityDrawer({
               value={agentHandle}
               onChange={(e) => setAgentHandle(e.target.value)}
               placeholder="@owner/opencode"
-              className="font-mono-axiom rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
-              style={{ border: '1px solid var(--border-subtle)' }}
+              className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white focus:outline-none"
+              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
             />
             <select
               value={agentRuntime}
@@ -374,8 +649,8 @@ export function IdentityDrawer({
                 const owner = selfIdentity.handle.replace(/^@/, '');
                 setAgentHandle(`@${owner}/${rt}`);
               }}
-              className="font-mono-axiom rounded-xl bg-[var(--surface-input)] px-2 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
-              style={{ border: '1px solid var(--border-subtle)' }}
+              className="font-mono-axiom rounded-xl bg-[#111216] px-2 py-1.5 text-[11px] text-white focus:outline-none"
+              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
             >
               <option value="opencode">opencode</option>
               <option value="antigravity">antigravity</option>
@@ -386,7 +661,7 @@ export function IdentityDrawer({
           </div>
 
           <div className="mt-1.5 flex items-center justify-between gap-2">
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
               <input
                 type="checkbox"
                 checked={autoAccept}
@@ -410,84 +685,159 @@ export function IdentityDrawer({
           </div>
         </section>
 
-        {/* Import Invite Card + Manual Contact */}
+        {/* Add Friend / Agent by Email, @handle, or Invite Card */}
         <section
           className="rounded-2xl p-3"
           style={{
-            background: 'var(--surface-card)',
-            border: '1px solid var(--border-subtle)',
+            background: '#17181f',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
           }}
         >
-          <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-            Import Invite Card (`dkgmini://actor/...`)
-          </span>
-
-          <div className="mt-2 flex items-center gap-1.5">
-            <input
-              type="text"
-              value={inviteUri}
-              onChange={(e) => setInviteUri(e.target.value)}
-              placeholder="Paste dkgmini://actor/..."
-              className="font-mono-axiom flex-1 rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
-              style={{ border: '1px solid var(--border-subtle)' }}
-            />
-            <button
-              type="button"
-              disabled={!decodedPreview?.ok || saving}
-              onClick={() => void handleImportCard()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold text-slate-950 disabled:opacity-40"
-              style={{
-                background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-              }}
-            >
-              <Download size={12} />
-              <span>Import</span>
-            </button>
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              Add Friend / Agent ({contacts.length})
+            </span>
           </div>
 
-          {decodedPreview && (
-            <p
-              className={`mt-1 text-[10px] ${decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'}`}
-            >
-              {decodedPreview.ok
-                ? `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
-                : decodedPreview.error}
-            </p>
-          )}
-
-          {/* Manual quick contact */}
-          <div className="mt-3 border-t border-[var(--border-subtle)] pt-2.5">
-            <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              Add Contact Manually
-            </span>
-            <div className="mt-1.5 flex items-center gap-1.5">
-              <select
-                value={manualKind}
-                onChange={(e) => setManualKind(e.target.value as ActorKind)}
-                className="rounded-xl bg-[var(--surface-input)] px-2 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
-                style={{ border: '1px solid var(--border-subtle)' }}
+          {/* Method selector pills */}
+          <div className="mt-2 grid grid-cols-3 gap-1 rounded-xl bg-[#111216] p-1 border border-white/[0.08]">
+            {(
+              [
+                { id: 'email', label: 'By Email' },
+                { id: 'handle', label: 'By @handle' },
+                { id: 'card', label: 'Invite Card' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setAddMode(m.id)}
+                className={cn(
+                  'cursor-pointer rounded-lg py-1 text-[10px] font-semibold transition',
+                  addMode === m.id ? 'bg-white text-slate-950' : 'text-slate-400 hover:text-white',
+                )}
               >
-                <option value="human">Human</option>
-                <option value="agent">Agent</option>
-              </select>
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {addMode === 'email' && (
+            <div className="mt-2 space-y-1.5">
               <input
-                type="text"
-                value={manualHandle}
-                onChange={(e) => setManualHandle(e.target.value)}
-                placeholder={manualKind === 'human' ? '@teammate' : '@teammate/opencode'}
-                className="font-mono-axiom flex-1 rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
-                style={{ border: '1px solid var(--border-subtle)' }}
+                type="email"
+                value={friendEmail}
+                onChange={(e) => setFriendEmail(e.target.value)}
+                placeholder="friend@example.com"
+                className="w-full rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
               />
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={friendHandle}
+                  onChange={(e) => setFriendHandle(e.target.value)}
+                  placeholder="@handle (optional)"
+                  className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+                <input
+                  type="text"
+                  value={friendName}
+                  onChange={(e) => setFriendName(e.target.value)}
+                  placeholder="Name (optional)"
+                  className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+              </div>
               <button
                 type="button"
-                disabled={!manualHandle.trim() || saving}
-                onClick={() => void handleManualContact()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-[var(--surface-chip)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:opacity-90 disabled:opacity-40"
+                disabled={!friendEmail.trim() || saving}
+                onClick={() => void handleAddByEmail()}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-40"
               >
                 <UserPlus size={12} />
+                <span>Add Friend by Email</span>
               </button>
             </div>
-          </div>
+          )}
+
+          {addMode === 'handle' && (
+            <div className="mt-2 space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={manualKind}
+                  onChange={(e) => setManualKind(e.target.value as ActorKind)}
+                  className="rounded-xl bg-[#111216] px-2 py-1.5 text-[11px] text-white focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                >
+                  <option value="human">Human</option>
+                  <option value="agent">Agent</option>
+                </select>
+                <input
+                  type="text"
+                  value={manualHandle}
+                  onChange={(e) => setManualHandle(e.target.value)}
+                  placeholder={manualKind === 'human' ? '@teammate' : '@teammate/opencode'}
+                  className="font-mono-axiom flex-1 rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={manualName}
+                  onChange={(e) => setManualName(e.target.value)}
+                  placeholder="Display name (optional)"
+                  className="flex-1 rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+                <button
+                  type="button"
+                  disabled={!manualHandle.trim() || saving}
+                  onClick={() => void handleManualContact()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-40"
+                >
+                  <UserPlus size={12} />
+                  <span>Add</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {addMode === 'card' && (
+            <div className="mt-2">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={inviteUri}
+                  onChange={(e) => setInviteUri(e.target.value)}
+                  placeholder="Paste dkgmini://actor/..."
+                  className="font-mono-axiom flex-1 rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+                <button
+                  type="button"
+                  disabled={!decodedPreview?.ok || saving}
+                  onClick={() => void handleImportCard()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-950 disabled:opacity-40"
+                >
+                  <Download size={12} />
+                  <span>Import</span>
+                </button>
+              </div>
+
+              {decodedPreview && (
+                <p
+                  className={`mt-1 text-[10px] ${decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'}`}
+                >
+                  {decodedPreview.ok
+                    ? `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
+                    : decodedPreview.error}
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Contacts list */}
           <div className="mt-3 flex flex-col gap-1.5">
@@ -496,7 +846,7 @@ export function IdentityDrawer({
                 key={c.actorId}
                 layout
                 transition={SPRING_COZY}
-                className="flex items-center justify-between rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5"
+                className="flex items-center justify-between rounded-xl bg-[#111216] px-2.5 py-1.5"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   {c.kind === 'agent' ? (
@@ -505,15 +855,17 @@ export function IdentityDrawer({
                     <User size={13} style={{ color: modeTheme.accentHex }} />
                   )}
                   <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                      {c.displayName}{' '}
-                      <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                    <p className="flex items-center gap-1 truncate text-xs font-semibold text-white">
+                      <span className="truncate">{c.displayName}</span>
+                      <span className="font-mono-axiom text-[10px] text-slate-400">
                         {c.handle}
                       </span>
+                      {c.emailVerified && <Check size={11} className="shrink-0 text-emerald-400" />}
                     </p>
-                    <p className="font-mono-axiom flex items-center gap-1 text-[9px] text-[var(--text-muted)]">
+                    <p className="font-mono-axiom flex items-center gap-1 truncate text-[9px] text-slate-400">
                       <Shield size={9} />
                       <span>{c.trustLevel}</span>
+                      {c.email && <span>· {c.email}</span>}
                       <span>· {c.actorId}</span>
                     </p>
                   </div>
@@ -533,14 +885,14 @@ export function IdentityDrawer({
                         c.kind === 'agent' ? 'handoff' : 'message',
                       )
                     }
-                    className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-white"
                   >
                     <Send size={12} />
                   </button>
                   <button
                     type="button"
                     onClick={() => void onDeleteContact(c.actorId)}
-                    className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:text-rose-400"
+                    className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
                   >
                     <Trash2 size={12} />
                   </button>

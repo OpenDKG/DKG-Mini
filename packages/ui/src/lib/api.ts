@@ -5,8 +5,12 @@ import type {
   CreateItemRequest,
   DaemonWsEvent,
   DkgStatus,
+  EmailAccountStatus,
+  EmailMessage,
+  EmailProviderPreset,
   HandoffRun,
   InboxAckRequest,
+  OtpRequestResponse,
   ParseIntentRequest,
   ParseIntentResult,
   RegisterAgentRequest,
@@ -20,6 +24,23 @@ import { isTauriRuntime } from './tauri';
 
 const DAEMON_URL_KEY = 'dkg-mini-daemon-url';
 const BEARER_TOKEN_KEY = 'dkg-mini-bearer-token';
+
+export interface ConnectMailAccountRequest {
+  email: string;
+  password: string;
+  provider: EmailProviderPreset;
+  imapHost?: string;
+  imapPort?: number;
+  smtpHost?: string;
+  smtpPort?: number;
+}
+
+export interface SendMailRequest {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+}
 
 export interface DaemonSettings {
   aiProvider?: string;
@@ -181,9 +202,30 @@ export const daemonApi = {
   getSelfIdentity: () =>
     apiFetch<{ self: ActorIdentity; agents?: ActorIdentity[] }>('/api/identity/self'),
 
-  updateSelfIdentity: (payload: { handle: string; displayName: string; dkgPeerId?: string }) =>
+  updateSelfIdentity: (payload: {
+    handle: string;
+    displayName: string;
+    email?: string;
+    dkgPeerId?: string;
+  }) =>
     apiFetch<{ self: ActorIdentity }>('/api/identity/self', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  requestIdentityOtp: (payload: {
+    email: string;
+    desiredHandle: string;
+    displayName?: string;
+  }) =>
+    apiFetch<OtpRequestResponse>('/api/identity/otp/request', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  verifyIdentityOtp: (payload: { challengeId: string; code: string }) =>
+    apiFetch<{ verified: boolean; self: ActorIdentity }>('/api/identity/otp/verify', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 
@@ -338,6 +380,45 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({ open }),
     }),
+
+  // v0.3 Real Email (IMAP / SMTP)
+  getMailAccount: () =>
+    apiFetch<{ account?: EmailAccountStatus } & Partial<EmailAccountStatus>>('/api/mail/account').then(
+      (r) => (r.account ?? r) as EmailAccountStatus,
+    ),
+
+  connectMailAccount: (payload: ConnectMailAccountRequest) =>
+    apiFetch<{ account?: EmailAccountStatus } & Partial<EmailAccountStatus>>('/api/mail/account', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => (r.account ?? r) as EmailAccountStatus),
+
+  disconnectMailAccount: () =>
+    apiFetch<{ disconnected?: boolean; deleted?: boolean }>('/api/mail/account', {
+      method: 'DELETE',
+    }),
+
+  getMailMessages: (folder?: 'inbox' | 'sent'): Promise<EmailMessage[]> => {
+    const suffix = folder ? `?folder=${encodeURIComponent(folder)}` : '';
+    return apiFetch<{ messages?: EmailMessage[] } | EmailMessage[]>(
+      `/api/mail/messages${suffix}`,
+    ).then((r) => (Array.isArray(r) ? r : r.messages ?? []));
+  },
+
+  syncMail: (): Promise<{ messages: EmailMessage[]; count?: number }> =>
+    apiFetch<{ messages?: EmailMessage[]; count?: number } | EmailMessage[]>('/api/mail/sync', {
+      method: 'POST',
+    }).then((r) =>
+      Array.isArray(r)
+        ? { messages: r, count: r.length }
+        : { messages: r.messages ?? [], count: r.count },
+    ),
+
+  sendMail: (payload: SendMailRequest): Promise<EmailMessage> =>
+    apiFetch<{ message?: EmailMessage } & Partial<EmailMessage>>('/api/mail/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => (r.message ?? r) as EmailMessage),
 };
 
 export function connectDaemonWs(
