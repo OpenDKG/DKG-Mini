@@ -60,3 +60,21 @@ export async function listenTauriTogglePanel(handler: () => void): Promise<() =>
     return () => {};
   }
 }
+
+export async function listenTauriDockSideChanged(
+  handler: (side: DockSide) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<string>('dock-side-changed', (event) => {
+      const side: DockSide | null =
+        event.payload === 'left' ? 'left' : event.payload === 'right' ? 'right' : null;
+      if (side) handler(side);
+    });
+    return unlisten;
+  } catch (err) {
+    console.warn('[tauri] listen(dock-side-changed) failed:', err);
+    return () => {};
+  }
+}

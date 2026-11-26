@@ -13,6 +13,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  decodeInviteCard,
   MODE_THEMES,
   type ActorIdentity,
   type AddContactRequest,
@@ -46,6 +47,7 @@ import {
 } from './lib/sound';
 import {
   isTauriRuntime,
+  listenTauriDockSideChanged,
   listenTauriTogglePanel,
   notifyUser,
   setTauriDockSide,
@@ -168,9 +170,12 @@ export function App() {
     void setTauriPanelExpanded(expanded, dockSide);
   }, [expanded, dockSide]);
 
-  // Listen to Tauri global shortcut 'toggle-panel' + browser Ctrl+K
+  // Listen to Tauri global shortcut 'toggle-panel', tray 'dock-side-changed' + browser Ctrl+K
   useEffect(() => {
-    let cleanup = () => {};
+    let cancelled = false;
+    let cleanupToggle = () => {};
+    let cleanupDock = () => {};
+
     void listenTauriTogglePanel(() => {
       setExpanded((prev) => {
         const next = !prev;
@@ -179,7 +184,16 @@ export function App() {
         return next;
       });
     }).then((fn) => {
-      cleanup = fn;
+      if (cancelled) fn();
+      else cleanupToggle = fn;
+    });
+
+    void listenTauriDockSideChanged((side) => {
+      setDockSide(side);
+      window.localStorage.setItem(DOCK_STORAGE_KEY, side);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else cleanupDock = fn;
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -195,7 +209,9 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      cleanup();
+      cancelled = true;
+      cleanupToggle();
+      cleanupDock();
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
@@ -1078,7 +1094,6 @@ export function App() {
                         const res = await daemonApi.importInviteCard(uri);
                         setContacts((prev) => [...prev, res.contact]);
                       } else {
-                        const { decodeInviteCard } = await import('@dkg-mini/shared');
                         const payload = decodeInviteCard(uri);
                         setContacts((prev) => [
                           ...prev,
