@@ -1,0 +1,43 @@
+# Dependencies & package manager artifacts
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+
+# Build outputs
+dist/
+build/
+coverage/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Local runtime databases, logs, PIDs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.pid
+
+# Tauri & native build bundles (build targets stay on H:\DKG-Mini-Runtime\cargo-target)
+src-tauri/target/
+src-tauri/gen/
+*.msi
+*.exe
+*.dmg
+*.AppImage
+*.deb
+
+# Editor & OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local planning / handoff notes (kept locally only)
+engineering_handoff_plan_*.md
