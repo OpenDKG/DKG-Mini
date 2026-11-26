@@ -12,6 +12,7 @@ export * from './dkg/client.js';
 export * from './mail.js';
 export * from './otp.js';
 export * from './sandbox.js';
+export * from './security/blackbox.js';
 export * from './server.js';
 
 async function main(): Promise<void> {

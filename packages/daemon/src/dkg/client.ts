@@ -18,6 +18,7 @@ import {
 import type { FetchLike } from '../ai/parser.js';
 import type { DaemonConfig } from '../config.js';
 import type { DaemonStore } from '../db.js';
+import { BlackboxGuard, maxFindingSeverity } from '../security/blackbox.js';
 
 export function mapModeToSubGraph(mode: WorkspaceMode): SwmSubGraph {
   switch (mode) {
@@ -68,6 +69,7 @@ export interface DkgBridgeOptions {
   store: DaemonStore;
   config: DaemonConfig;
   broadcast: (event: DaemonWsEvent) => void;
+  guard?: BlackboxGuard;
   fetchFn?: FetchLike;
   onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
 }
@@ -82,6 +84,7 @@ export class DkgBridge {
   private readonly store: DaemonStore;
   private readonly config: DaemonConfig;
   private readonly broadcast: (event: DaemonWsEvent) => void;
+  private readonly guard: BlackboxGuard;
   private readonly fetchFn: FetchLike;
   private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -91,6 +94,7 @@ export class DkgBridge {
     this.store = options.store;
     this.config = options.config;
     this.broadcast = options.broadcast;
+    this.guard = options.guard ?? new BlackboxGuard();
     this.fetchFn = options.fetchFn ?? fetch;
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.lastStatus = DkgStatusSchema.parse({
@@ -359,6 +363,42 @@ export class DkgBridge {
       this.store.markSeenSwmPacket(packet.packetId);
       importedCount += 1;
 
+      const senderActor =
+        this.store.findActorByHandleOrId(persisted.item.senderId) ??
+        this.store.findActorByHandleOrId(persisted.item.senderHandle);
+      const inboundText = [
+        persisted.item.title,
+        persisted.item.body,
+        persisted.item.handoff?.instructions,
+        ...(persisted.item.handoff?.contextNotes ?? []),
+        ...(persisted.item.attachments ?? []).map((a) => a.extractedText ?? ''),
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n');
+
+      const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
+      const scan = this.guard.scanSync({
+        text: inboundText,
+        source: 'swm_inbound',
+        mode: guardMode,
+        trustLevel: senderActor?.trustLevel ?? 'external',
+      });
+
+      if (scan.findings.length > 0) {
+        const event = this.store.appendSecurityEvent({
+          source: 'swm_inbound',
+          sourceId: persisted.item.id,
+          actorHandle: persisted.item.senderHandle,
+          action: scan.action,
+          severity: maxFindingSeverity(scan.findings),
+          riskScore: scan.riskScore,
+          summary: scan.findings.map((f) => f.message).slice(0, 3).join('; '),
+          findings: scan.findings,
+          engineUsed: scan.engineUsed,
+        });
+        this.broadcast({ type: 'security_event', event });
+      }
+
       this.broadcast({
         type: persisted.created ? 'item_created' : 'item_updated',
         item: persisted.item,
@@ -392,7 +432,8 @@ export class DkgBridge {
         });
       }
 
-      if (persisted.created && persisted.item.mode === 'handoff') {
+      const guardBlockedAutoAccept = scan.action === 'block' || scan.action === 'quarantine';
+      if (persisted.created && persisted.item.mode === 'handoff' && !guardBlockedAutoAccept) {
         this.maybeAutoAcceptHandoff(persisted.item);
       }
     }

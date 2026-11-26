@@ -6,6 +6,8 @@ import {
   AgentHandoffPayloadSchema,
   AiAssistRequestSchema,
   CreateItemRequestSchema,
+  GuardModeSchema,
+  GuardSourceSchema,
   InboxAckRequestSchema,
   ItemStatusSchema,
   ParseIntentRequestSchema,
@@ -16,7 +18,10 @@ import {
   encodeInviteCard,
   type CreateItemRequest,
   type DaemonWsEvent,
+  type GuardScanResult,
+  type GuardSource,
   type RecipientRef,
+  type TrustLevel,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
@@ -43,6 +48,11 @@ import {
   stageUploadedFile,
 } from './sandbox.js';
 import { ReminderScheduler } from './scheduler.js';
+import {
+  BlackboxGuard,
+  maxFindingSeverity,
+  sanitizeUntrustedContext,
+} from './security/blackbox.js';
 import { WsHub } from './ws.js';
 
 const UpdateSelfSchema = z.object({
@@ -70,6 +80,15 @@ const UpdateSettingsSchema = z.object({
   dkgApiUrl: z.string().url().optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
+  guardMode: GuardModeSchema.optional(),
+});
+
+const ManualSecurityScanSchema = z.object({
+  text: z.string().min(1).max(64_000),
+  source: GuardSourceSchema.default('manual_scan'),
+  mode: GuardModeSchema.optional(),
+  trustLevel: TrustLevelSchema.optional(),
+  recordEvent: z.boolean().optional(),
 });
 
 const RejectRunSchema = z.object({
@@ -95,6 +114,7 @@ const OpenCapturesSchema = z.object({
 export interface CreateDaemonAppOptions {
   config?: DaemonConfig;
   dataDir?: string;
+  guard?: BlackboxGuard;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
   imapFactory?: ImapFactory;
@@ -106,6 +126,7 @@ export interface DaemonApp {
   config: DaemonConfig;
   store: DaemonStore;
   wsHub: WsHub;
+  guard: BlackboxGuard;
   dkg: DkgBridge;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
@@ -178,7 +199,29 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const store = new DaemonStore(dataDir);
   const wsHub = new WsHub();
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
+  const guard = options.guard ?? new BlackboxGuard();
   const startedAtMs = Date.now();
+
+  const recordSecurityEvent = (
+    source: GuardSource,
+    scan: GuardScanResult,
+    details?: { sourceId?: string; actorHandle?: string },
+  ) => {
+    if (scan.findings.length === 0) return undefined;
+    const event = store.appendSecurityEvent({
+      source,
+      sourceId: details?.sourceId,
+      actorHandle: details?.actorHandle,
+      action: scan.action,
+      severity: maxFindingSeverity(scan.findings),
+      riskScore: scan.riskScore,
+      summary: scan.findings.map((f) => f.message).slice(0, 3).join('; '),
+      findings: scan.findings,
+      engineUsed: scan.engineUsed,
+    });
+    broadcast({ type: 'security_event', event });
+    return event;
+  };
 
   let runnerRef: AgentRunner;
 
@@ -186,6 +229,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     store,
     config,
     broadcast,
+    guard,
     fetchFn: options.fetchFn,
     onAutoAcceptHandoff: (item) => {
       runnerRef.startRun(item, { bypassApproval: false });
@@ -196,6 +240,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     store,
     config,
     broadcast,
+    guard,
     executor: options.agentExecutor,
     fetchFn: options.fetchFn,
     onRunStatusChange: async (run, item) => {
@@ -317,6 +362,37 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/items') {
         const rawBody = await readJsonBody(req);
         const input = CreateItemRequestSchema.parse(rawBody);
+        if (input.mode === 'handoff') {
+          const settings = store.getRuntimeSettings(config);
+          const handoffText = [
+            input.title,
+            input.body,
+            input.handoff?.instructions,
+            ...(input.handoff?.contextNotes ?? []),
+            ...(input.attachments ?? []).map((a) => a.extractedText ?? ''),
+          ]
+            .filter((s): s is string => Boolean(s && s.trim()))
+            .join('\n');
+          const scan = guard.scanSync({
+            text: handoffText,
+            source: 'handoff_input',
+            mode: settings.guardMode,
+            trustLevel: 'self',
+          });
+          if (scan.findings.length > 0) {
+            recordSecurityEvent('handoff_input', scan, {
+              actorHandle: store.getSelfIdentity().handle,
+            });
+          }
+          if (scan.action === 'block') {
+            const summary = scan.findings.map((f) => f.message).slice(0, 2).join('; ');
+            sendJson(res, 403, {
+              error: `Blackbox Guard blocked handoff: ${summary}`,
+              scan,
+            });
+            return;
+          }
+        }
         const item = store.createItem(input);
         broadcast({ type: 'item_created', item });
         if (item.recipient?.handle) {
@@ -483,7 +559,36 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Generating AI assist draft' });
         try {
           const settings = store.getRuntimeSettings(config);
-          const result = await runAiAssist(assistReq, {
+          let effectiveReq = assistReq;
+          let guardWarning: string | undefined;
+
+          if (assistReq.context?.trim()) {
+            const contextSource: GuardSource =
+              assistReq.mode === 'message' ? 'email_inbound' : 'ai_assist';
+            const contextTrust: TrustLevel =
+              assistReq.mode === 'message' ? 'external' : 'known';
+            const scan = guard.scanSync({
+              text: assistReq.context,
+              source: contextSource,
+              mode: settings.guardMode,
+              trustLevel: contextTrust,
+            });
+            if (scan.findings.length > 0) {
+              recordSecurityEvent(contextSource, scan, {
+                actorHandle: store.getSelfIdentity().handle,
+              });
+              guardWarning = `Blackbox Guard (${scan.action}): ${scan.findings
+                .map((f) => f.message)
+                .slice(0, 2)
+                .join('; ')}`;
+            }
+            effectiveReq = {
+              ...assistReq,
+              context: sanitizeUntrustedContext(assistReq.context, scan),
+            };
+          }
+
+          const rawResult = await runAiAssist(effectiveReq, {
             config,
             aiProviderOverride: settings.aiProvider as AiProviderKind,
             opencodeUrlOverride: settings.opencodeUrl,
@@ -492,6 +597,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             apiKeyOverride: resolveAiApiKey(),
             fetchFn: options.fetchFn,
           });
+          const result = guardWarning ? { ...rawResult, guardWarning } : rawResult;
           broadcast({ type: 'bot_mood', mood: 'happy', reason: `AI ${assistReq.action} ready` });
           sendJson(res, 200, { result });
           return;
@@ -783,6 +889,34 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const rawBody = await readJsonBody(req, 36 * 1024 * 1024);
         const input = StageUploadSchema.parse(rawBody);
         const staged = stageUploadedFile(dataDir, input);
+
+        if (staged.extractedText) {
+          const settings = store.getRuntimeSettings(config);
+          const scan = guard.scanSync({
+            text: staged.extractedText,
+            source: 'dropshelf_file',
+            mode: settings.guardMode,
+            trustLevel: 'external',
+          });
+          if (scan.findings.length > 0) {
+            recordSecurityEvent('dropshelf_file', scan, {
+              sourceId: staged.sha256,
+              actorHandle: staged.name,
+            });
+          }
+          if (scan.action === 'block') {
+            if (store.countStagedBySha256(staged.sha256) === 0) {
+              removeStagedFileSafely(dataDir, staged.storagePath);
+            }
+            const summary = scan.findings.map((f) => f.message).slice(0, 2).join('; ');
+            sendJson(res, 403, {
+              error: `Blackbox Guard blocked staged file '${staged.name}': ${summary}`,
+              scan,
+            });
+            return;
+          }
+        }
+
         const attachment = store.addStagedAttachment(staged);
         broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
         sendJson(res, 201, { attachment });
@@ -856,6 +990,59 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const input = OpenCapturesSchema.parse(rawBody);
         const result = await openCapturesFolder(dataDir, { open: input.open });
         sendJson(res, 200, result);
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // v0.5 Blackbox Security Guard
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/security/status') {
+        const settings = store.getRuntimeSettings(config);
+        const stats = store.getSecurityEventStats();
+        sendJson(
+          res,
+          200,
+          guard.getStatusSnapshot({
+            mode: settings.guardMode,
+            stats,
+          }),
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/security/events') {
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+        const events = store.listSecurityEvents(Number.isFinite(limit) ? limit : 50);
+        sendJson(res, 200, { events });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/security/scan') {
+        const rawBody = await readJsonBody(req);
+        const input = ManualSecurityScanSchema.parse(rawBody);
+        const settings = store.getRuntimeSettings(config);
+        const scan = await guard.scan({
+          text: input.text,
+          source: input.source,
+          mode: input.mode ?? settings.guardMode,
+          trustLevel: input.trustLevel,
+        });
+        if (scan.findings.length > 0 && input.recordEvent !== false) {
+          recordSecurityEvent(input.source, scan, {
+            actorHandle: store.getSelfIdentity().handle,
+          });
+        }
+        sendJson(res, 200, {
+          scan,
+          sanitizedText: sanitizeUntrustedContext(input.text, scan),
+        });
+        return;
+      }
+
+      if (method === 'DELETE' && pathname === '/api/security/events') {
+        const deletedCount = store.clearSecurityEvents();
+        sendJson(res, 200, { cleared: true, deletedCount });
         return;
       }
 
@@ -934,6 +1121,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     config,
     store,
     wsHub,
+    guard,
     dkg,
     runner: runnerRef,
     scheduler,

@@ -9,10 +9,13 @@ import {
   ChecklistStepSchema,
   ClipboardEntrySchema,
   CreateItemRequestSchema,
+  GuardFindingSchema,
+  GuardModeSchema,
   HandoffRunSchema,
   InboxAckRequestSchema,
   RecipientRefSchema,
   RegisterAgentRequestSchema,
+  SecurityEventSchema,
   StagedAttachmentSchema,
   StickyMetaSchema,
   UpdateItemRequestSchema,
@@ -29,12 +32,18 @@ import {
   type ChecklistStep,
   type ClipboardEntry,
   type CreateItemRequest,
+  type GuardFinding,
+  type GuardMode,
+  type GuardSeverity,
+  type GuardSource,
+  type GuardVerdictAction,
   type HandoffRun,
   type HandoffRunStatus,
   type InboxAckRequest,
   type ItemStatus,
   type RecipientRef,
   type RegisterAgentRequest,
+  type SecurityEvent,
   type StagedAttachment,
   type StickyMeta,
   type TrustLevel,
@@ -85,6 +94,7 @@ export interface RuntimeSettings {
   dkgApiUrl: string;
   dkgContextGraphId: string;
   autoSyncDkg: boolean;
+  guardMode: GuardMode;
   hasAiApiKey: boolean;
   hasTeamSwmPassphrase: boolean;
 }
@@ -409,6 +419,22 @@ export class DaemonStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_otp_challenges_email ON otp_challenges(email);
+
+      CREATE TABLE IF NOT EXISTS security_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        source_id TEXT,
+        actor_handle TEXT,
+        action TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        risk_score INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        findings_json TEXT NOT NULL,
+        engine_used TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC, id DESC);
     `);
 
     const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
@@ -1374,6 +1400,8 @@ export class DaemonStore {
   }
 
   public getRuntimeSettings(config: DaemonConfig): RuntimeSettings {
+    const rawGuardMode = this.getSetting('guardMode');
+    const parsedGuardMode = GuardModeSchema.safeParse(rawGuardMode);
     return {
       aiProvider: this.getSetting('aiProvider') ?? config.aiProvider,
       opencodeUrl: this.getSetting('opencodeUrl') ?? config.opencodeUrl,
@@ -1382,6 +1410,7 @@ export class DaemonStore {
       dkgApiUrl: this.getSetting('dkgApiUrl') ?? config.dkgApiUrl,
       dkgContextGraphId: this.getSetting('dkgContextGraphId') ?? config.dkgContextGraphId,
       autoSyncDkg: (this.getSetting('autoSyncDkg') ?? 'true') === 'true',
+      guardMode: parsedGuardMode.success ? parsedGuardMode.data : 'strict',
       hasAiApiKey: Boolean(this.getSetting('aiProviderApiKeyEnc') || config.aiProviderApiKey),
       hasTeamSwmPassphrase: Boolean(config.teamSwmPassphrase),
     };
@@ -1396,9 +1425,12 @@ export class DaemonStore {
       dkgApiUrl: string;
       dkgContextGraphId: string;
       autoSyncDkg: boolean;
+      guardMode: GuardMode;
     }>,
     config: DaemonConfig,
   ): RuntimeSettings {
+    const validatedGuardMode =
+      patch.guardMode !== undefined ? GuardModeSchema.parse(patch.guardMode) : undefined;
     const entries: Array<[string, string | undefined]> = [
       ['aiProvider', patch.aiProvider],
       ['opencodeUrl', patch.opencodeUrl],
@@ -1410,6 +1442,7 @@ export class DaemonStore {
         'autoSyncDkg',
         patch.autoSyncDkg !== undefined ? String(patch.autoSyncDkg) : undefined,
       ],
+      ['guardMode', validatedGuardMode],
     ];
     for (const [key, value] of entries) {
       if (value !== undefined) {
@@ -1665,5 +1698,115 @@ export class DaemonStore {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // v0.5 Blackbox Security Events
+  // ---------------------------------------------------------------------------
+
+  public appendSecurityEvent(input: {
+    source: GuardSource;
+    sourceId?: string;
+    actorHandle?: string;
+    action: GuardVerdictAction;
+    severity: GuardSeverity;
+    riskScore: number;
+    summary: string;
+    findings: GuardFinding[];
+    engineUsed: string;
+    createdAt?: string;
+  }): SecurityEvent {
+    const createdAt = input.createdAt ?? nowIso();
+    const validatedFindings = input.findings.map((f) => GuardFindingSchema.parse(f));
+    const res = this.db
+      .prepare(
+        `INSERT INTO security_events (
+          source, source_id, actor_handle, action, severity, risk_score,
+          summary, findings_json, engine_used, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.source,
+        input.sourceId ?? null,
+        input.actorHandle ?? null,
+        input.action,
+        input.severity,
+        input.riskScore,
+        input.summary,
+        JSON.stringify(validatedFindings),
+        input.engineUsed,
+        createdAt,
+      );
+
+    return SecurityEventSchema.parse({
+      id: Number(res.lastInsertRowid),
+      source: input.source,
+      ...(input.sourceId ? { sourceId: input.sourceId } : {}),
+      ...(input.actorHandle ? { actorHandle: input.actorHandle } : {}),
+      action: input.action,
+      severity: input.severity,
+      riskScore: input.riskScore,
+      summary: input.summary,
+      findings: validatedFindings,
+      engineUsed: input.engineUsed,
+      createdAt,
+    });
+  }
+
+  public listSecurityEvents(limit = 50): SecurityEvent[] {
+    const boundedLimit = Math.min(Math.max(limit, 1), 500);
+    const rows = this.db
+      .prepare(`SELECT * FROM security_events ORDER BY id DESC LIMIT ?`)
+      .all(boundedLimit) as RawRow[];
+
+    return rows.map((row) =>
+      SecurityEventSchema.parse({
+        id: Number(row.id),
+        source: String(row.source),
+        ...(typeof row.source_id === 'string' && row.source_id
+          ? { sourceId: row.source_id }
+          : {}),
+        ...(typeof row.actor_handle === 'string' && row.actor_handle
+          ? { actorHandle: row.actor_handle }
+          : {}),
+        action: String(row.action),
+        severity: String(row.severity),
+        riskScore: Number(row.risk_score ?? 0),
+        summary: String(row.summary),
+        findings: parseJson<GuardFinding[]>(row.findings_json) ?? [],
+        engineUsed: String(row.engine_used),
+        createdAt: String(row.created_at),
+      }),
+    );
+  }
+
+  public clearSecurityEvents(): number {
+    const res = this.db.prepare(`DELETE FROM security_events`).run();
+    return Number(res.changes ?? 0);
+  }
+
+  public getSecurityEventStats(): {
+    totalEvents: number;
+    blockedCount: number;
+    quarantinedCount: number;
+    flaggedCount: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_events,
+           COALESCE(SUM(CASE WHEN action = 'block' THEN 1 ELSE 0 END), 0) AS blocked_count,
+           COALESCE(SUM(CASE WHEN action = 'quarantine' THEN 1 ELSE 0 END), 0) AS quarantined_count,
+           COALESCE(SUM(CASE WHEN action = 'flag' THEN 1 ELSE 0 END), 0) AS flagged_count
+         FROM security_events`,
+      )
+      .get() as RawRow | undefined;
+
+    return {
+      totalEvents: Number(row?.total_events ?? 0),
+      blockedCount: Number(row?.blocked_count ?? 0),
+      quarantinedCount: Number(row?.quarantined_count ?? 0),
+      flaggedCount: Number(row?.flagged_count ?? 0),
+    };
   }
 }

@@ -2,12 +2,16 @@ import crypto from 'node:crypto';
 import type {
   AgentHandoffPayload,
   DaemonWsEvent,
+  GuardScanResult,
+  GuardSource,
   HandoffRun,
+  TrustLevel,
   WorkspaceItem,
 } from '@dkg-mini/shared';
 import type { DaemonConfig } from '../config.js';
 import type { DaemonStore } from '../db.js';
 import { checkHardSandboxViolation } from '../sandbox.js';
+import { BlackboxGuard, maxFindingSeverity } from '../security/blackbox.js';
 import type { FetchLike } from './parser.js';
 
 export interface AgentStepInput {
@@ -31,6 +35,7 @@ export interface AgentRunnerOptions {
   store: DaemonStore;
   config: DaemonConfig;
   broadcast: (event: DaemonWsEvent) => void;
+  guard?: BlackboxGuard;
   executor?: AgentStepExecutor;
   fetchFn?: FetchLike;
   onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
@@ -98,6 +103,7 @@ export class AgentRunner {
   private readonly store: DaemonStore;
   private readonly config: DaemonConfig;
   private readonly broadcast: (event: DaemonWsEvent) => void;
+  private readonly guard: BlackboxGuard;
   private readonly executor: AgentStepExecutor;
   private readonly fetchFn: FetchLike;
   private readonly onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
@@ -108,6 +114,7 @@ export class AgentRunner {
     this.store = options.store;
     this.config = options.config;
     this.broadcast = options.broadcast;
+    this.guard = options.guard ?? new BlackboxGuard();
     this.fetchFn = options.fetchFn ?? fetch;
     this.onRunStatusChange = options.onRunStatusChange;
     this.executor = options.executor ?? ((input) => this.defaultExecuteStep(input));
@@ -115,11 +122,28 @@ export class AgentRunner {
 
   public startRun(item: WorkspaceItem, options?: { bypassApproval?: boolean }): HandoffRun {
     const handoff = buildHandoffFromItem(item, this.store);
-    const combinedText = [handoff.instructions, ...handoff.contextNotes].join('\n');
+    const attachmentTexts = (item.attachments ?? [])
+      .map((a) => a.extractedText)
+      .filter((t): t is string => Boolean(t && t.trim()));
+    const combinedText = [handoff.instructions, ...handoff.contextNotes, ...attachmentTexts].join('\n');
+    const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
+    const trustLevel = this.resolveSenderTrustLevel(handoff.sourceActorId, handoff.sourceHandle);
     const sandboxViolation = checkHardSandboxViolation(combinedText);
+    const scan = this.guard.scanSync({
+      text: combinedText,
+      source: 'handoff_input',
+      mode: guardMode,
+      trustLevel,
+    });
 
-    if (sandboxViolation) {
-      const errorMsg = `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`;
+    if (sandboxViolation || scan.action === 'block') {
+      if (scan.findings.length > 0) {
+        this.recordAndBroadcastSecurityEvent('handoff_input', item.id, handoff.sourceHandle, scan);
+      }
+      const summary = scan.findings.map((f) => f.message).slice(0, 2).join('; ');
+      const errorMsg = sandboxViolation
+        ? `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`
+        : `BLACKBOX_BLOCKED: ${summary || 'Blackbox Guard blocked handoff input'}`;
       const run = this.store.createHandoffRun({
         itemId: item.id,
         taskId: handoff.taskId,
@@ -137,13 +161,44 @@ export class AgentRunner {
       this.broadcast({ type: 'bot_mood', mood: 'error', reason: errorMsg });
       this.emitPeekNotification({
         mode: 'handoff',
-        title: `Sandbox blocked: ${item.title}`,
+        title: sandboxViolation ? `Sandbox blocked: ${item.title}` : `Blackbox blocked: ${item.title}`,
         body: errorMsg,
         itemId: item.id,
         actionLabel: 'Inspect',
       });
       void this.notifyStatusChange(run, failedItem);
       return run;
+    }
+
+    if (scan.action === 'quarantine') {
+      this.recordAndBroadcastSecurityEvent('handoff_input', item.id, handoff.sourceHandle, scan);
+      const summary = scan.findings.map((f) => f.message).slice(0, 2).join('; ');
+      const reason = `Blackbox Guard flagged potential threat: ${summary}`;
+      const run = this.store.createHandoffRun({
+        itemId: item.id,
+        taskId: handoff.taskId,
+        targetActorId: handoff.targetActorId,
+        targetHandle: handoff.targetHandle,
+        status: 'awaiting_approval',
+        maxSteps: handoff.maxSteps,
+        requiresApprovalReason: reason,
+      });
+      this.log(run.runId, item.id, 'warn', reason);
+      this.broadcast({ type: 'handoff_status', run });
+      this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+      this.emitPeekNotification({
+        mode: 'handoff',
+        title: `Guard approval needed: ${item.title}`,
+        body: reason,
+        itemId: item.id,
+        actionLabel: 'Approve',
+      });
+      void this.notifyStatusChange(run, item);
+      return run;
+    }
+
+    if (scan.action === 'flag' && scan.findings.length > 0) {
+      this.recordAndBroadcastSecurityEvent('handoff_input', item.id, handoff.sourceHandle, scan);
     }
 
     const destructive = detectDestructiveCommand(combinedText);
@@ -167,6 +222,14 @@ export class AgentRunner {
       });
 
       this.log(run.runId, item.id, 'warn', reason);
+      if (scan.action === 'flag' && scan.findings.length > 0) {
+        this.log(
+          run.runId,
+          item.id,
+          'warn',
+          `Blackbox Guard flagged (${guardMode}): ${scan.findings.map((f) => f.message).join('; ')}`,
+        );
+      }
       this.broadcast({ type: 'handoff_status', run });
       this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
       this.emitPeekNotification({
@@ -194,6 +257,14 @@ export class AgentRunner {
     this.broadcast({ type: 'handoff_status', run });
     this.broadcast({ type: 'bot_mood', mood: 'thinking', reason: `Running ${handoff.targetHandle}` });
     this.log(run.runId, item.id, 'info', `Started run for ${handoff.targetHandle} (maxSteps=${handoff.maxSteps})`);
+    if (scan.action === 'flag' && scan.findings.length > 0) {
+      this.log(
+        run.runId,
+        item.id,
+        'warn',
+        `Blackbox Guard flagged (${guardMode}): ${scan.findings.map((f) => f.message).join('; ')}`,
+      );
+    }
 
     const execPromise = this.executeLoop(run, updatedItem, handoff, { startStep: 1 });
     this.activeExecutions.set(run.runId, execPromise);
@@ -218,7 +289,10 @@ export class AgentRunner {
     }
 
     const handoff = buildHandoffFromItem(item, this.store);
-    const combinedText = [handoff.instructions, ...handoff.contextNotes].join('\n');
+    const attachmentTexts = (item.attachments ?? [])
+      .map((a) => a.extractedText)
+      .filter((t): t is string => Boolean(t && t.trim()));
+    const combinedText = [handoff.instructions, ...handoff.contextNotes, ...attachmentTexts].join('\n');
     const sandboxViolation = checkHardSandboxViolation(combinedText);
     if (sandboxViolation) {
       throw new Error(`SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`);
@@ -318,9 +392,29 @@ export class AgentRunner {
       }
 
       if (stepResult.proposedCommand) {
+        const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
+        const trustLevel = this.resolveSenderTrustLevel(handoff.sourceActorId, handoff.sourceHandle);
         const sandboxViolation = checkHardSandboxViolation(stepResult.proposedCommand);
-        if (sandboxViolation) {
-          const errorMsg = `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`;
+        const stepScan = this.guard.scanSync({
+          text: stepResult.proposedCommand,
+          source: 'handoff_step',
+          mode: guardMode,
+          trustLevel,
+        });
+
+        if (sandboxViolation || stepScan.action === 'block') {
+          if (stepScan.findings.length > 0) {
+            this.recordAndBroadcastSecurityEvent(
+              'handoff_step',
+              item.id,
+              handoff.targetHandle,
+              stepScan,
+            );
+          }
+          const summary = stepScan.findings.map((f) => f.message).slice(0, 2).join('; ');
+          const errorMsg = sandboxViolation
+            ? `SANDBOX_FORBIDDEN: ${sandboxViolation.reason}`
+            : `BLACKBOX_BLOCKED: ${summary || 'Blackbox Guard blocked step command'}`;
           this.pausedStepByRun.delete(run.runId);
           run = this.store.updateHandoffRun(run.runId, {
             status: 'failed',
@@ -335,13 +429,59 @@ export class AgentRunner {
           this.broadcast({ type: 'bot_mood', mood: 'error', reason: errorMsg });
           this.emitPeekNotification({
             mode: 'handoff',
-            title: `Sandbox blocked: ${item.title}`,
+            title: sandboxViolation
+              ? `Sandbox blocked: ${item.title}`
+              : `Blackbox blocked: ${item.title}`,
             body: errorMsg,
             itemId: item.id,
             actionLabel: 'Inspect',
           });
           await this.notifyStatusChange(run, failedItem);
           return run;
+        }
+
+        if (stepScan.action === 'quarantine' && step !== loopOptions.approvedStep) {
+          this.recordAndBroadcastSecurityEvent(
+            'handoff_step',
+            item.id,
+            handoff.targetHandle,
+            stepScan,
+          );
+          const summary = stepScan.findings.map((f) => f.message).slice(0, 2).join('; ');
+          const reason = `Blackbox Guard flagged potential threat: ${summary}`;
+          this.pausedStepByRun.set(run.runId, step);
+          run = this.store.updateHandoffRun(run.runId, {
+            status: 'awaiting_approval',
+            stepsUsed: step - 1,
+            requiresApprovalReason: reason,
+          })!;
+          this.log(run.runId, item.id, 'warn', reason);
+          this.broadcast({ type: 'handoff_status', run });
+          this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+          this.emitPeekNotification({
+            mode: 'handoff',
+            title: `Guard approval needed: ${item.title}`,
+            body: reason,
+            itemId: item.id,
+            actionLabel: 'Approve',
+          });
+          await this.notifyStatusChange(run, item);
+          return run;
+        }
+
+        if (stepScan.action === 'flag' && stepScan.findings.length > 0) {
+          this.recordAndBroadcastSecurityEvent(
+            'handoff_step',
+            item.id,
+            handoff.targetHandle,
+            stepScan,
+          );
+          this.log(
+            run.runId,
+            item.id,
+            'warn',
+            `Blackbox Guard flagged step (${guardMode}): ${stepScan.findings.map((f) => f.message).join('; ')}`,
+          );
         }
       }
 
@@ -597,6 +737,37 @@ export class AgentRunner {
       actionLabel: input.actionLabel,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  private resolveSenderTrustLevel(actorId?: string, handle?: string): TrustLevel {
+    if (actorId && this.store.isSelfOrOwnedActor(actorId)) {
+      return 'self';
+    }
+    const actor =
+      (actorId ? this.store.getActorById(actorId) : undefined) ??
+      (handle ? this.store.findActorByHandleOrId(handle) : undefined);
+    return actor?.trustLevel ?? 'external';
+  }
+
+  private recordAndBroadcastSecurityEvent(
+    source: GuardSource,
+    sourceId: string,
+    actorHandle: string,
+    scan: GuardScanResult,
+  ): void {
+    if (scan.findings.length === 0) return;
+    const event = this.store.appendSecurityEvent({
+      source,
+      sourceId,
+      actorHandle,
+      action: scan.action,
+      severity: maxFindingSeverity(scan.findings),
+      riskScore: scan.riskScore,
+      summary: scan.findings.map((f) => f.message).slice(0, 3).join('; '),
+      findings: scan.findings,
+      engineUsed: scan.engineUsed,
+    });
+    this.broadcast({ type: 'security_event', event });
   }
 
   private async notifyStatusChange(run: HandoffRun, item: WorkspaceItem): Promise<void> {
