@@ -67,6 +67,8 @@ export const ChecklistStepSchema = z.object({
   id: z.string().min(1),
   text: z.string().min(1),
   done: z.boolean(),
+  completedBy: z.string().optional(),
+  completedAt: z.string().optional(),
 });
 export type ChecklistStep = z.infer<typeof ChecklistStepSchema>;
 
@@ -127,7 +129,13 @@ export const ICON_SHAPES = ['squircle', 'orb', 'hex', 'pebble'] as const;
 export const IconShapeSchema = z.enum(ICON_SHAPES);
 export type IconShape = z.infer<typeof IconShapeSchema>;
 
-export const WINDOW_DISPLAY_MODES = ['expanded', 'pill', 'micro', 'hidden'] as const;
+export const WINDOW_DISPLAY_MODES = [
+  'expanded',
+  'pill',
+  'micro',
+  'hidden',
+  'capture_overlay',
+] as const;
 export const WindowDisplayModeSchema = z.enum(WINDOW_DISPLAY_MODES);
 export type WindowDisplayMode = z.infer<typeof WindowDisplayModeSchema>;
 

@@ -129,6 +129,8 @@ export const UpdateItemRequestSchema = z.object({
   body: z.string().optional(),
   dueAt: z.string().nullable().optional(),
   status: ItemStatusSchema.optional(),
+  recipient: RecipientRefSchema.optional(),
+  recipients: z.array(RecipientRefSchema).optional(),
   checklist: z.array(ChecklistStepSchema).optional(),
   sticky: StickyMetaSchema.optional(),
   visibility: VisibilitySchema.optional(),
@@ -139,10 +141,20 @@ export const ParseIntentRequestSchema = z.object({
   text: z.string().min(1).max(4000),
   preferredMode: WorkspaceModeSchema.optional(),
   recipient: RecipientRefSchema.optional(),
+  recipients: z.array(RecipientRefSchema).optional(),
   visibility: VisibilitySchema.default('private'),
   autoSave: z.boolean().default(true),
 });
 export type ParseIntentRequest = z.infer<typeof ParseIntentRequestSchema>;
+
+export const SaveCaptureRequestSchema = z.object({
+  name: z.string().min(1).max(255),
+  kind: z.enum(['screenshot', 'recording']),
+  mimeType: z.string().min(1).max(128),
+  base64Data: z.string().min(1),
+  stageToDropShelf: z.boolean().optional(),
+});
+export type SaveCaptureRequest = z.infer<typeof SaveCaptureRequestSchema>;
 
 export const ParseIntentResultSchema = z.object({
   mode: WorkspaceModeSchema,
