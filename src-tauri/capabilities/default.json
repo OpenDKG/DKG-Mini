@@ -6,7 +6,15 @@
   "permissions": [
     "core:default",
     "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-position",
+    "core:window:allow-outer-position",
+    "core:window:allow-set-size",
+    "core:window:allow-set-focus",
+    "core:window:allow-hide",
+    "core:window:allow-show",
     "core:event:default",
+    "clipboard-manager:default",
     "global-shortcut:default",
     "notification:default"
   ]
