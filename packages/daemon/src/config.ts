@@ -62,7 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
     dkgAuthToken: env.DKG_AUTH_TOKEN?.trim() || '',
     dkgContextGraphId: env.DKG_CONTEXT_GRAPH_ID?.trim() || 'dkg-mini-team',
     teamSwmPassphrase: env.TEAM_SWM_PASSPHRASE?.trim() || 'dkg-mini-dev-passphrase-2026',
-    reminderPollMs: 15_000,
+    reminderPollMs: 3_000,
     dkgPollMs: 10_000,
   };
 }

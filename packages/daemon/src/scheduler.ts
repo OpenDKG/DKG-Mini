@@ -8,7 +8,7 @@ export interface ReminderSchedulerOptions {
 }
 
 /**
- * Checks SQLite every 15 seconds for due active reminders and broadcasts alert events.
+ * Checks SQLite every 3 seconds for due active reminders and broadcasts alert events.
  */
 export class ReminderScheduler {
   private readonly store: DaemonStore;
@@ -19,11 +19,12 @@ export class ReminderScheduler {
   constructor(options: ReminderSchedulerOptions) {
     this.store = options.store;
     this.broadcast = options.broadcast;
-    this.intervalMs = options.intervalMs ?? 15_000;
+    this.intervalMs = options.intervalMs ?? 3_000;
   }
 
   public start(): void {
     if (this.timer) return;
+    this.checkDueReminders();
     this.timer = setInterval(() => {
       this.checkDueReminders();
     }, this.intervalMs);

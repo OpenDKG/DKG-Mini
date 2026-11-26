@@ -65,13 +65,19 @@ function parseRelativeDueAt(text: string, now: Date): string | undefined {
     }
   }
 
-  const inMinutes = text.match(/\bin\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+  const inSeconds = text.match(/\b(?:in|za)\s+(\d+)\s*(?:s|sec|secs|sek|sekundi|sekunde|second|seconds)\b/i);
+  if (inSeconds) {
+    const secs = Number.parseInt(inSeconds[1], 10);
+    return new Date(now.getTime() + secs * 1_000).toISOString();
+  }
+
+  const inMinutes = text.match(/\b(?:in|za)\s+(\d+)\s*(?:m|min|mins|minut|minuta|minute|minutes)\b/i);
   if (inMinutes) {
     const mins = Number.parseInt(inMinutes[1], 10);
     return new Date(now.getTime() + mins * 60_000).toISOString();
   }
 
-  const inHours = text.match(/\bin\s+(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
+  const inHours = text.match(/\b(?:in|za)\s+(\d+)\s*(?:h|hr|hrs|sat|sata|sati|hour|hours)\b/i);
   if (inHours) {
     const hrs = Number.parseInt(inHours[1], 10);
     return new Date(now.getTime() + hrs * 3_600_000).toISOString();
