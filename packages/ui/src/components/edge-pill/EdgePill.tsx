@@ -179,52 +179,72 @@ export function EdgePill({
         onDragOver={handleDragEnterOrOver}
         onDrop={handleDrop}
         onContextMenu={onContextMenu}
-        title="Pocket Bot Micro-Dot · Hover/Click to expand · Drag to move"
+        title="Pocket Bot Micro-Dot · Hover/Click to expand · Right-click to restore Pill"
         aria-label="Pocket Bot Micro-Dot"
-        initial={{ opacity: 0, scale: 0.7 }}
+        initial={{ opacity: 0, scale: 0.72 }}
         animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.7 }}
-        whileHover={{ scale: 1.1 }}
+        exit={{ opacity: 0, scale: 0.72 }}
+        whileHover={{ scale: 1.09 }}
         whileTap={{ scale: 0.94 }}
         transition={SPRING_COZY}
-        className="group relative flex h-[36px] w-[36px] cursor-pointer items-center justify-center overflow-visible backdrop-blur-2xl cozy-morph focus:outline-none"
+        className="group relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center overflow-visible backdrop-blur-2xl cozy-morph focus:outline-none"
         style={{
           ...shapeStyle,
-          background: `radial-gradient(circle at 35% 30%, ${modeTheme.accentHex}38, rgba(10, 12, 22, 0.96) 72%)`,
-          border: `1.5px solid ${modeTheme.accentHex}aa`,
-          boxShadow: `0 6px 20px -4px rgba(0,0,0,0.65), 0 0 18px ${modeTheme.glowRgba}`,
+          background: `radial-gradient(circle at 32% 28%, ${modeTheme.accentHex}30, #111216 74%)`,
+          border: `1.5px solid ${modeTheme.accentHex}b5`,
+          boxShadow: `0 8px 22px -4px rgba(0,0,0,0.75), 0 0 18px ${modeTheme.glowRgba}, inset 0 1px 0 rgba(255,255,255,0.12)`,
         }}
       >
         {/* Live Progress Ring SVG */}
         {hasRunningHandoff && (
           <svg
             aria-hidden="true"
-            viewBox="0 0 40 40"
-            className="pointer-events-none absolute -inset-1 h-[44px] w-[44px] -rotate-90"
+            viewBox="0 0 42 42"
+            className="pointer-events-none absolute -inset-1 h-[46px] w-[46px] -rotate-90"
           >
             <motion.circle
-              cx="20"
-              cy="20"
-              r="18"
+              cx="21"
+              cy="21"
+              r="19"
               fill="none"
               stroke={modeTheme.accentHex}
               strokeWidth="2.2"
               strokeLinecap="round"
-              strokeDasharray="113"
-              animate={{ strokeDashoffset: [113, 24, 113], rotate: [0, 360] }}
+              strokeDasharray="119"
+              animate={{ strokeDashoffset: [119, 26, 119], rotate: [0, 360] }}
               transition={{ duration: 2.2, repeat: Infinity, ease: 'linear' }}
-              style={{ transformOrigin: '20px 20px' }}
+              style={{ transformOrigin: '21px 21px' }}
             />
           </svg>
         )}
 
-        <span
-          className={cn('h-3 w-3 rounded-full cozy-morph', dkgConnected ? 'dkg-breathe' : '')}
+        {/* Glowing visor core with expressive mini PocketBot eyes */}
+        <div
+          className={cn(
+            'relative flex h-[22px] w-[24px] items-center justify-center gap-1 rounded-[9px] cozy-morph',
+            dkgConnected ? 'dkg-breathe' : '',
+          )}
           style={{
-            background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-            boxShadow: `0 0 12px ${modeTheme.accentHex}`,
+            background: '#090b10',
+            border: `1px solid ${modeTheme.accentHex}70`,
+            boxShadow: `0 0 12px ${modeTheme.glowRgba}`,
           }}
-        />
+        >
+          <span
+            className="h-2 w-1.5 rounded-full transition-transform group-hover:scale-y-110"
+            style={{
+              backgroundColor: modeTheme.accentHex,
+              boxShadow: `0 0 8px ${modeTheme.accentHex}`,
+            }}
+          />
+          <span
+            className="h-2 w-1.5 rounded-full transition-transform group-hover:scale-y-110"
+            style={{
+              backgroundColor: modeTheme.accentHex,
+              boxShadow: `0 0 8px ${modeTheme.accentHex}`,
+            }}
+          />
+        </div>
 
         {unreadCount > 0 && (
           <span
@@ -255,9 +275,9 @@ export function EdgePill({
       onContextMenu={onContextMenu}
       title="Open Pocket Bot (Alt+Space) · Drag to move · Drop files to stage"
       aria-label="Open Pocket Bot sidecar"
-      initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.9 }}
+      initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
       animate={{ opacity: 1, x: 0, scale: 1 }}
-      exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.9 }}
+      exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
       whileHover={{ scale: 1.04, x: isRight ? -3 : 3 }}
       whileTap={{ scale: 0.96 }}
       transition={SPRING_COZY}
@@ -266,9 +286,9 @@ export function EdgePill({
         isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
       )}
       style={{
-        background: `linear-gradient(165deg, rgba(16, 20, 36, 0.96), rgba(10, 12, 22, 0.98)), ${modeTheme.softTintRgba}`,
+        background: `linear-gradient(165deg, #17181f, #111216), ${modeTheme.softTintRgba}`,
         border: `1px solid ${modeTheme.accentHex}75`,
-        boxShadow: `0 12px 28px -6px rgba(0,0,0,0.65), 0 0 22px -4px ${modeTheme.glowRgba}`,
+        boxShadow: `0 14px 30px -6px rgba(0,0,0,0.75), 0 0 22px -4px ${modeTheme.glowRgba}, inset 0 1px 0 rgba(255,255,255,0.07)`,
       }}
     >
       {/* Live Progress Ring SVG around Pill while any handoff has status === 'running' */}

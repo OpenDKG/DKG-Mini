@@ -59,7 +59,7 @@ export function NoteWorkspace({ items, onAnchorVm, onDelete }: NoteWorkspaceProp
             {query ? 'No matching notes' : 'Working Memory is quiet'}
           </p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-            Type any note in Magic Input above to store in SQLite + DKG Working Memory.
+            Type any note in Magic Input below to store in SQLite + DKG Working Memory.
           </p>
         </div>
       ) : (

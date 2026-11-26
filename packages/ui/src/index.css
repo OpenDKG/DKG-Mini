@@ -10,19 +10,19 @@
   --mode-glow: rgba(52, 211, 153, 0.28);
   --mode-soft-tint: rgba(16, 185, 129, 0.12);
 
-  /* Glass Dark 2027 locked surface tokens */
-  --surface-panel: rgba(10, 12, 22, 0.94);
-  --surface-card: rgba(18, 22, 38, 0.80);
-  --surface-card-hover: rgba(25, 30, 52, 0.90);
-  --surface-input: rgba(11, 14, 26, 0.88);
+  /* OpenBot-inspired Matte Obsidian surface tokens */
+  --surface-panel: rgba(17, 18, 22, 0.96);
+  --surface-card: rgba(23, 24, 31, 0.88);
+  --surface-card-hover: rgba(31, 33, 43, 0.94);
+  --surface-input: rgba(17, 18, 22, 0.96);
   --surface-chip: rgba(255, 255, 255, 0.06);
-  --border-subtle: rgba(148, 163, 184, 0.15);
-  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
   --text-muted: #94a3b8;
-  --axiom-grid: rgba(148, 163, 184, 0.055);
-  --pill-bg: rgba(10, 12, 22, 0.94);
+  --axiom-grid: rgba(255, 255, 255, 0.025);
+  --pill-bg: rgba(17, 18, 22, 0.96);
 }
 
 html,

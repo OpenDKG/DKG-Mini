@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,9 +9,11 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BellRing,
+  Check,
   CircleDot,
   EyeOff,
   GripHorizontal,
@@ -95,7 +98,7 @@ import { NoteWorkspace } from './components/workspace/NoteWorkspace';
 import { StickyWorkspace } from './components/workspace/StickyWorkspace';
 import { ReminderWorkspace } from './components/workspace/ReminderWorkspace';
 import { PlanWorkspace } from './components/workspace/PlanWorkspace';
-import { MessageWorkspace } from './components/workspace/MessageWorkspace';
+import { MessageWorkspace, type MessageWorkspaceTab } from './components/workspace/MessageWorkspace';
 import { HandoffWorkspace, type HandoffLogLine } from './components/workspace/HandoffWorkspace';
 import { IdentityDrawer } from './components/workspace/IdentityDrawer';
 import { CommandPalette } from './components/workspace/CommandPalette';
@@ -186,11 +189,21 @@ export function App() {
   const [identityOpen, setIdentityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [windowMenuOpen, setWindowMenuOpen] = useState(false);
+  const [windowMenuCoords, setWindowMenuCoords] = useState<{ top: number; right: number }>({
+    top: 56,
+    right: 16,
+  });
+  const [lastNonExpandedMode, setLastNonExpandedMode] = useState<'pill' | 'micro'>('pill');
+  const [messageTab, setMessageTab] = useState<MessageWorkspaceTab>('email');
+  const [mailSyncNonce, setMailSyncNonce] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
+  const windowMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const windowMenuRef = useRef<HTMLDivElement | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
   const panelDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
@@ -302,8 +315,38 @@ export function App() {
   useEffect(() => {
     if (windowMode === 'pill' || windowMode === 'micro') {
       lastNonExpandedModeRef.current = windowMode;
+      setLastNonExpandedMode(windowMode);
     }
   }, [windowMode]);
+
+  useLayoutEffect(() => {
+    if (!windowMenuOpen || !windowMenuBtnRef.current || typeof window === 'undefined') return;
+    const rect = windowMenuBtnRef.current.getBoundingClientRect();
+    setWindowMenuCoords({
+      top: Math.min(rect.bottom + 8, window.innerHeight - 280),
+      right: Math.max(8, window.innerWidth - rect.right),
+    });
+  }, [windowMenuOpen]);
+
+  useEffect(() => {
+    if (!windowMenuOpen) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (windowMenuRef.current?.contains(target) || windowMenuBtnRef.current?.contains(target)) {
+        return;
+      }
+      setWindowMenuOpen(false);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setWindowMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [windowMenuOpen]);
 
   // Track viewport width for mobile PWA full-screen mode (< 640px)
   useEffect(() => {
@@ -546,6 +589,9 @@ export function App() {
             }
             break;
           }
+          case 'mail_synced':
+            setMailSyncNonce((n) => n + 1);
+            break;
         }
       },
       (connected) => {
@@ -584,6 +630,7 @@ export function App() {
     !isTyping &&
     !voiceActive &&
     !anyPopoverOpen &&
+    !windowMenuOpen &&
     !draggingFileOver &&
     !dropShelfOpen &&
     !identityOpen &&
@@ -1199,8 +1246,8 @@ export function App() {
 
   const inTauri = isTauriRuntime();
 
-  // Deep Glass Dark 2027 interior with frame-reactive outer accent aura only
-  const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 42%), rgba(10, 12, 22, 0.94)`;
+  // OpenBot-grade Matte Obsidian interior with mode-reactive outer accent glow
+  const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 38%), #111216`;
 
   return (
     <div
@@ -1374,9 +1421,9 @@ export function App() {
                   onPointerDown={handleHeaderDragPointerDown}
                   onPointerMove={handleHeaderDragPointerMove}
                   onPointerUp={handleHeaderDragPointerUp}
-                  className="pt-safe relative z-10 flex cursor-grab items-center justify-between gap-1.5 px-3.5 pt-3 pb-2 active:cursor-grabbing"
+                  className="pt-safe relative z-10 flex shrink-0 cursor-grab items-center justify-between gap-2 px-3.5 pt-3 pb-2 active:cursor-grabbing"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     <PocketBot
                       mood={voiceActive ? 'listening' : botMood}
                       mode={activeMode}
@@ -1387,7 +1434,7 @@ export function App() {
                       secondaryHex={modeTheme.secondaryHex}
                       glowRgba={modeTheme.glowRgba}
                     />
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <GripHorizontal size={11} className="shrink-0 opacity-40" />
                         <span
@@ -1419,109 +1466,240 @@ export function App() {
                           }}
                         />
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <h1 className="truncate text-sm font-extrabold tracking-tight text-[var(--text-primary)]">
+                      <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                        <h1 className="truncate text-[14px] font-extrabold tracking-tight text-white">
                           {modeTheme.label}
                         </h1>
                         <button
                           type="button"
                           onClick={() => setIdentityOpen(true)}
-                          className="font-mono-axiom cursor-pointer rounded-full bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          title={
+                            selfIdentity.emailVerified
+                              ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
+                              : 'Configure identity & Email OTP verification'
+                          }
+                          className="font-mono-axiom inline-flex min-w-0 max-w-[138px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
                         >
-                          {selfIdentity.handle}
+                          <span className="truncate">{selfIdentity.handle}</span>
+                          {selfIdentity.emailVerified && (
+                            <Check size={10} className="shrink-0 text-emerald-400" />
+                          )}
                         </button>
                       </div>
                     </div>
                   </div>
 
-                  {/* Action cluster: Pin, Focus/DND, Search, Identity, Mute, Settings, Dock, Micro-Dot, Tray, Collapse */}
-                  <div className="flex items-center gap-0.5">
+                  {/* Clean spacious header controls: optional Micro->Pill restore chip + at most 4 circular glass buttons */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!isFullScreenMobile && lastNonExpandedMode === 'micro' && (
+                      <button
+                        type="button"
+                        onClick={collapseToPill}
+                        title="Restore Normal Edge Pill"
+                        className="font-mono-axiom inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[10px] font-bold text-slate-950 shadow-sm transition hover:opacity-95"
+                        style={{
+                          background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                          boxShadow: `0 0 14px -2px ${modeTheme.glowRgba}`,
+                        }}
+                      >
+                        <Minimize2 size={10} />
+                        <span>Pill</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       title={pinned ? 'Unpin (allow hover auto-collapse)' : 'Pin open'}
                       onClick={handleTogglePin}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                      style={pinned ? { color: modeTheme.accentHex } : undefined}
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      style={
+                        pinned
+                          ? {
+                              color: modeTheme.accentHex,
+                              borderColor: `${modeTheme.accentHex}55`,
+                              background: modeTheme.softTintRgba,
+                            }
+                          : undefined
+                      }
                     >
                       {pinned ? <Pin size={13} /> : <PinOff size={13} />}
                     </button>
+
                     <button
                       type="button"
-                      title={focusDnd ? 'Disable Focus / DND Mode' : 'Focus / DND Mode'}
-                      onClick={handleToggleFocusDnd}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                      style={focusDnd ? { color: modeTheme.accentHex, background: modeTheme.softTintRgba } : undefined}
-                    >
-                      <Headphones size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Command Palette (Ctrl+K)"
-                      onClick={() => setPaletteOpen(true)}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                    >
-                      <Search size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Identity & Invite Cards"
+                      title="Identity & Friends"
                       onClick={() => setIdentityOpen(true)}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
                       <Users size={13} />
                     </button>
+
                     <button
                       type="button"
-                      title={muted ? 'Unmute chimes' : 'Mute chimes'}
-                      onClick={handleToggleMute}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                    >
-                      {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
-                    </button>
-                    <button
-                      type="button"
-                      title="Appearance, Sandbox & OpenDKG Settings"
+                      title="Settings"
                       onClick={() => setSettingsOpen(true)}
-                      className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
                       <Settings size={13} />
                     </button>
-                    {!isFullScreenMobile && (
-                      <>
-                        <button
-                          type="button"
-                          title={dockSide === 'right' ? 'Dock Left' : 'Dock Right'}
-                          onClick={() => handleChangeDockSide(dockSide === 'right' ? 'left' : 'right')}
-                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                        >
-                          {dockSide === 'right' ? <PanelLeft size={13} /> : <PanelRight size={13} />}
-                        </button>
-                        <button
-                          type="button"
-                          title="Minimize to Micro-Dot"
-                          onClick={minimizeToMicro}
-                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                        >
-                          <CircleDot size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Hide to System Tray"
-                          onClick={handleHideToTray}
-                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                        >
-                          <EyeOff size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          title="Collapse to Edge Pill"
-                          onClick={collapseToPill}
-                          className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
-                        >
-                          <Minimize2 size={13} />
-                        </button>
-                      </>
-                    )}
+
+                    <button
+                      ref={windowMenuBtnRef}
+                      type="button"
+                      title="Window & Collapse Actions"
+                      onClick={() => setWindowMenuOpen((o) => !o)}
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      style={
+                        windowMenuOpen
+                          ? {
+                              color: modeTheme.accentHex,
+                              borderColor: `${modeTheme.accentHex}66`,
+                              background: modeTheme.softTintRgba,
+                            }
+                          : undefined
+                      }
+                    >
+                      <Minimize2 size={13} />
+                    </button>
+
+                    {/* Portaled Window Actions Dropdown */}
+                    {typeof document !== 'undefined' &&
+                      createPortal(
+                        <AnimatePresence>
+                          {windowMenuOpen && (
+                            <motion.div
+                              ref={windowMenuRef}
+                              initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                              transition={SPRING_COZY}
+                              className="fixed z-[9999] w-[208px] rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                              style={{
+                                top: windowMenuCoords.top,
+                                right: windowMenuCoords.right,
+                                background: '#111216',
+                                border: `1px solid ${modeTheme.accentHex}55`,
+                                boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                              }}
+                            >
+                              <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-slate-400">
+                                Window & Quick Controls
+                              </div>
+                              {!isFullScreenMobile && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setWindowMenuOpen(false);
+                                      collapseToPill();
+                                    }}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                                  >
+                                    <Minimize2 size={13} style={{ color: modeTheme.accentHex }} />
+                                    <span>Collapse to Pill</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setWindowMenuOpen(false);
+                                      minimizeToMicro();
+                                    }}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                                  >
+                                    <CircleDot size={13} style={{ color: modeTheme.accentHex }} />
+                                    <span>Minimize to Micro-Dot</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setWindowMenuOpen(false);
+                                      handleHideToTray();
+                                    }}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                                  >
+                                    <EyeOff size={13} style={{ color: modeTheme.accentHex }} />
+                                    <span>Hide to Tray</span>
+                                  </button>
+                                  <div className="my-1 border-t border-white/[0.08]" />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      handleChangeDockSide(dockSide === 'right' ? 'left' : 'right');
+                                      setWindowMenuOpen(false);
+                                    }}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                                  >
+                                    {dockSide === 'right' ? (
+                                      <PanelLeft size={13} style={{ color: modeTheme.accentHex }} />
+                                    ) : (
+                                      <PanelRight size={13} style={{ color: modeTheme.accentHex }} />
+                                    )}
+                                    <span>{dockSide === 'right' ? 'Dock Left' : 'Dock Right'}</span>
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleToggleFocusDnd();
+                                  setWindowMenuOpen(false);
+                                }}
+                                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                              >
+                                <span className="flex items-center gap-2">
+                                  <Headphones size={13} style={{ color: modeTheme.accentHex }} />
+                                  <span>Focus / DND</span>
+                                </span>
+                                {focusDnd && (
+                                  <span className="font-mono-axiom text-[9px] font-bold text-emerald-400">
+                                    ON
+                                  </span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleToggleMute();
+                                  setWindowMenuOpen(false);
+                                }}
+                                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                              >
+                                <span className="flex items-center gap-2">
+                                  {muted ? (
+                                    <VolumeX size={13} className="text-amber-300" />
+                                  ) : (
+                                    <Volume2 size={13} style={{ color: modeTheme.accentHex }} />
+                                  )}
+                                  <span>Mute Sound</span>
+                                </span>
+                                {muted && (
+                                  <span className="font-mono-axiom text-[9px] font-bold text-amber-300">
+                                    MUTED
+                                  </span>
+                                )}
+                              </button>
+                              <div className="my-1 border-t border-white/[0.08]" />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setWindowMenuOpen(false);
+                                  setPaletteOpen(true);
+                                }}
+                                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] hover:text-white"
+                              >
+                                <span className="flex items-center gap-2">
+                                  <Search size={13} style={{ color: modeTheme.accentHex }} />
+                                  <span>Command Palette</span>
+                                </span>
+                                <span className="font-mono-axiom text-[9px] text-slate-400">
+                                  Ctrl+K
+                                </span>
+                              </button>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>,
+                        document.body,
+                      )}
                   </div>
                 </header>
 
@@ -1606,7 +1784,7 @@ export function App() {
 
                 {/* Desktop / Tablet Top 6-Mode Bar */}
                 {!isFullScreenMobile && (
-                  <div className="relative z-10 px-3 pb-2">
+                  <div className="relative z-10 shrink-0 px-3 pb-2">
                     <ModeBar
                       activeMode={activeMode}
                       counts={counts}
@@ -1620,89 +1798,8 @@ export function App() {
                   </div>
                 )}
 
-                {/* Smart Clipboard Zero-Paste Chip */}
-                <div className="relative z-20 px-3 pb-1.5">
-                  <ClipboardChip
-                    expanded={expanded}
-                    activeMode={activeMode}
-                    daemonOnline={daemonOnline}
-                    customization={customization}
-                    history={clipboardHistory}
-                    onHistoryChange={setClipboardHistory}
-                    onQuickAction={(action, text) => void handleClipboardAction(action, text)}
-                    onPopoverOpenChange={setAnyPopoverOpen}
-                  />
-                </div>
-
-                {/* Drop Shelf */}
-                <AnimatePresence>
-                  {dropShelfOpen && (
-                    <div className="relative z-20 px-3 pb-2">
-                      <DropShelf
-                        open={dropShelfOpen}
-                        activeMode={activeMode}
-                        daemonOnline={daemonOnline}
-                        customization={customization}
-                        stagedAttachments={stagedAttachments}
-                        attachedIds={attachedIds}
-                        incomingFiles={incomingDropFiles}
-                        onClearIncomingFiles={() => setIncomingDropFiles([])}
-                        onStagedChange={setStagedAttachments}
-                        onToggleAttach={(id) =>
-                          setAttachedIds((prev) =>
-                            prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-                          )
-                        }
-                        onClose={() => setDropShelfOpen(false)}
-                      />
-                    </div>
-                  )}
-                </AnimatePresence>
-
-                {/* Magic Input Composer (Voice Mode + Instant Micro-Tools) */}
-                <div className="relative z-20 px-3 pb-2.5">
-                  <MagicInput
-                    activeMode={activeMode}
-                    selfIdentity={selfIdentity}
-                    localAgents={localAgents}
-                    contacts={contacts}
-                    selectedRecipient={selectedRecipient}
-                    visibility={visibility}
-                    submitting={submitting}
-                    customization={customization}
-                    attachedFiles={attachedFiles}
-                    dropShelfOpen={dropShelfOpen}
-                    injectedText={injectedDraft}
-                    onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
-                    onDetachFile={(id) => setAttachedIds((prev) => prev.filter((x) => x !== id))}
-                    onToggleVoiceTts={() =>
-                      updateCustomization({
-                        ...customization,
-                        voiceTtsEnabled: !customization.voiceTtsEnabled,
-                      })
-                    }
-                    onVoiceActiveChange={(active) => {
-                      setVoiceActive(active);
-                      if (!submitting && botMood !== 'alert' && botMood !== 'error') {
-                        setBotMood(active ? 'listening' : 'idle');
-                      }
-                    }}
-                    onExecuteMicroCommand={handleExecuteMicroCommand}
-                    onChangeRecipient={setSelectedRecipient}
-                    onChangeVisibility={setVisibility}
-                    onPopoverOpenChange={setAnyPopoverOpen}
-                    onTypingChange={(typing) => {
-                      setIsTyping(typing);
-                      if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
-                        setBotMood(typing ? 'listening' : 'idle');
-                      }
-                    }}
-                    onSubmit={handleMagicSubmit}
-                  />
-                </div>
-
-                {/* Scrollable Interactive Mode Workspace */}
-                <div className="cozy-scroll relative z-10 flex-1 overflow-y-auto px-3 pb-3">
+                {/* Spacious Scrollable Interactive Mode Workspace */}
+                <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
                   <AnimatePresence mode="wait">
                     <motion.div
                       key={activeMode}
@@ -1749,6 +1846,10 @@ export function App() {
                         <MessageWorkspace
                           items={modeItems}
                           selfIdentity={selfIdentity}
+                          daemonOnline={daemonOnline}
+                          activeTab={messageTab}
+                          mailSyncNonce={mailSyncNonce}
+                          onTabChange={setMessageTab}
                           onAckItem={handleAckInbox}
                           onReplyTo={(recipient) => {
                             setSelectedRecipient(recipient);
@@ -1794,6 +1895,81 @@ export function App() {
                   </AnimatePresence>
                 </div>
 
+                {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
+                <div className="relative z-20 flex shrink-0 flex-col gap-1.5 border-t border-white/[0.06] bg-[#111216]/85 px-3 pt-2 pb-3 backdrop-blur-xl">
+                  <ClipboardChip
+                    expanded={expanded}
+                    activeMode={activeMode}
+                    daemonOnline={daemonOnline}
+                    customization={customization}
+                    history={clipboardHistory}
+                    onHistoryChange={setClipboardHistory}
+                    onQuickAction={(action, text) => void handleClipboardAction(action, text)}
+                    onPopoverOpenChange={setAnyPopoverOpen}
+                  />
+
+                  <AnimatePresence>
+                    {dropShelfOpen && (
+                      <DropShelf
+                        open={dropShelfOpen}
+                        activeMode={activeMode}
+                        daemonOnline={daemonOnline}
+                        customization={customization}
+                        stagedAttachments={stagedAttachments}
+                        attachedIds={attachedIds}
+                        incomingFiles={incomingDropFiles}
+                        onClearIncomingFiles={() => setIncomingDropFiles([])}
+                        onStagedChange={setStagedAttachments}
+                        onToggleAttach={(id) =>
+                          setAttachedIds((prev) =>
+                            prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                          )
+                        }
+                        onClose={() => setDropShelfOpen(false)}
+                      />
+                    )}
+                  </AnimatePresence>
+
+                  <MagicInput
+                    activeMode={activeMode}
+                    selfIdentity={selfIdentity}
+                    localAgents={localAgents}
+                    contacts={contacts}
+                    selectedRecipient={selectedRecipient}
+                    visibility={visibility}
+                    submitting={submitting}
+                    customization={customization}
+                    attachedFiles={attachedFiles}
+                    dropShelfOpen={dropShelfOpen}
+                    injectedText={injectedDraft}
+                    onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
+                    onDetachFile={(id) => setAttachedIds((prev) => prev.filter((x) => x !== id))}
+                    onToggleVoiceTts={() =>
+                      updateCustomization({
+                        ...customization,
+                        voiceTtsEnabled: !customization.voiceTtsEnabled,
+                      })
+                    }
+                    onVoiceActiveChange={(active) => {
+                      setVoiceActive(active);
+                      if (!submitting && botMood !== 'alert' && botMood !== 'error') {
+                        setBotMood(active ? 'listening' : 'idle');
+                      }
+                    }}
+                    onExecuteMicroCommand={handleExecuteMicroCommand}
+                    onChangeRecipient={setSelectedRecipient}
+                    onChangeVisibility={setVisibility}
+                    onPopoverOpenChange={setAnyPopoverOpen}
+                    onTypingChange={(typing) => {
+                      setIsTyping(typing);
+                      if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
+                        setBotMood(typing ? 'listening' : 'idle');
+                      }
+                    }}
+                    onSubmit={handleMagicSubmit}
+                  />
+                </div>
+
                 {/* Mobile PWA Thumb Bottom Bar (< 640px) */}
                 {isFullScreenMobile && (
                   <div className="pb-safe relative z-20 border-t border-[var(--border-subtle)] px-2.5 pt-2">
@@ -1814,6 +1990,7 @@ export function App() {
                     <IdentityDrawer
                       open={identityOpen}
                       activeMode={activeMode}
+                      daemonOnline={daemonOnline}
                       customization={customization}
                       selfIdentity={selfIdentity}
                       localAgents={localAgents}
@@ -1826,6 +2003,16 @@ export function App() {
                         } else {
                           setSelfIdentity((prev) => ({ ...prev, ...payload }));
                         }
+                      }}
+                      onOtpVerified={(self) => {
+                        setSelfIdentity(self);
+                        flashMood('happy', 2200);
+                        showBanner(`Verified ${self.handle} (${self.email})`);
+                      }}
+                      onOpenRealEmailTab={() => {
+                        setIdentityOpen(false);
+                        setActiveMode('message');
+                        setMessageTab('email');
                       }}
                       onRegisterAgent={async (payload: RegisterAgentRequest) => {
                         if (daemonOnline) {
@@ -1991,6 +2178,7 @@ export function App() {
             customization={customization}
             onClose={() => setContextMenu((m) => ({ ...m, open: false }))}
             onTogglePin={handleTogglePin}
+            onRestorePill={collapseToPill}
             onMinimizeMicro={minimizeToMicro}
             onHideToTray={handleHideToTray}
             onStatusToast={showBanner}

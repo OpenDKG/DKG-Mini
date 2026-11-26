@@ -12,9 +12,9 @@ import {
 
 export const SPRING_COZY = {
   type: 'spring' as const,
-  stiffness: 420,
-  damping: 26,
-  mass: 0.8,
+  stiffness: 380,
+  damping: 28,
+  mass: 0.85,
 };
 
 export const SPRING_GENTLE = {

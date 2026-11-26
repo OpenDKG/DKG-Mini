@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowUp,
   Bot,
   Check,
   ChevronDown,
@@ -13,7 +14,7 @@ import {
   MicOff,
   Paperclip,
   Play,
-  Send,
+  Plus,
   ShieldCheck,
   Sparkles,
   User,
@@ -110,6 +111,15 @@ const VISIBILITY_OPTIONS: Array<{
   { value: 'verifiable_vm', label: 'Verifiable VM', hint: 'SWM + On-chain UAL', icon: ShieldCheck },
 ];
 
+interface PortalMenuCoords {
+  top?: number;
+  bottom?: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+  opensUpward: boolean;
+}
+
 export function MagicInput({
   activeMode,
   selfIdentity,
@@ -143,15 +153,20 @@ export function MagicInput({
   const recipientMenuRef = useRef<HTMLDivElement | null>(null);
   const visibilityBtnRef = useRef<HTMLButtonElement | null>(null);
   const visibilityMenuRef = useRef<HTMLDivElement | null>(null);
-  const [recipientCoords, setRecipientCoords] = useState<{ top: number; left: number; width: number }>({
-    top: 0,
+
+  const [recipientCoords, setRecipientCoords] = useState<PortalMenuCoords>({
+    bottom: 84,
     left: 12,
-    width: 248,
+    width: 256,
+    maxHeight: 240,
+    opensUpward: true,
   });
-  const [visibilityCoords, setVisibilityCoords] = useState<{ top: number; left: number; width: number }>({
-    top: 0,
+  const [visibilityCoords, setVisibilityCoords] = useState<PortalMenuCoords>({
+    bottom: 84,
     left: 12,
-    width: 224,
+    width: 232,
+    maxHeight: 210,
+    opensUpward: true,
   });
 
   const [voiceActive, setVoiceActive] = useState(false);
@@ -199,27 +214,44 @@ export function MagicInput({
     onPopoverOpenChange?.(recipientMenuOpen || visibilityMenuOpen);
   }, [recipientMenuOpen, visibilityMenuOpen, onPopoverOpenChange]);
 
-  const computeMenuCoords = (btn: HTMLButtonElement | null, width: number, approxHeight: number) => {
-    if (!btn || typeof window === 'undefined') return { top: 80, left: 16, width };
+  const computeMenuCoords = (btn: HTMLButtonElement | null, width: number): PortalMenuCoords => {
+    if (!btn || typeof window === 'undefined') {
+      return { bottom: 84, left: 16, width, maxHeight: 220, opensUpward: true };
+    }
     const rect = btn.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom - 10;
-    const openBelow = spaceBelow >= approxHeight || spaceBelow >= rect.top - 10;
-    const rawTop = openBelow ? rect.bottom + 6 : Math.max(8, rect.top - approxHeight - 6);
-    const maxTop = Math.max(8, window.innerHeight - approxHeight - 8);
-    const top = Math.min(rawTop, maxTop);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    return { top, left, width };
+    const spaceAbove = rect.top - 12;
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+
+    // Composer sits at the bottom: prefer opening upward cleanly above the trigger button
+    if (spaceAbove >= 140 || spaceAbove >= spaceBelow) {
+      return {
+        bottom: window.innerHeight - rect.top + 8,
+        left,
+        width,
+        maxHeight: Math.max(140, Math.min(248, spaceAbove)),
+        opensUpward: true,
+      };
+    }
+
+    return {
+      top: rect.bottom + 8,
+      left,
+      width,
+      maxHeight: Math.max(140, Math.min(248, spaceBelow)),
+      opensUpward: false,
+    };
   };
 
   useLayoutEffect(() => {
     if (recipientMenuOpen) {
-      setRecipientCoords(computeMenuCoords(recipientBtnRef.current, 256, 210));
+      setRecipientCoords(computeMenuCoords(recipientBtnRef.current, 292));
     }
   }, [recipientMenuOpen]);
 
   useLayoutEffect(() => {
     if (visibilityMenuOpen) {
-      setVisibilityCoords(computeMenuCoords(visibilityBtnRef.current, 232, 168));
+      setVisibilityCoords(computeMenuCoords(visibilityBtnRef.current, 232));
     }
   }, [visibilityMenuOpen]);
 
@@ -411,102 +443,29 @@ export function MagicInput({
     })),
   ];
 
+  const canSend = text.trim().length > 0 && !submitting;
+
   return (
     <div
-      className="relative rounded-2xl p-2.5 cozy-morph"
+      className="relative rounded-[20px] p-2.5 cozy-morph"
       style={{
-        background: 'var(--surface-input)',
-        border: `1px solid ${focused || voiceActive ? modeTheme.accentHex : 'var(--border-subtle)'}`,
+        background: '#17181f',
+        border: `1px solid ${focused || voiceActive ? `${modeTheme.accentHex}88` : 'rgba(255, 255, 255, 0.08)'}`,
         boxShadow:
           focused || voiceActive
-            ? `0 0 0 2px ${modeTheme.softTintRgba}, 0 10px 26px -10px ${modeTheme.glowRgba}`
-            : '0 4px 16px -8px rgba(0,0,0,0.45)',
+            ? `0 0 0 2px ${modeTheme.softTintRgba}, 0 12px 32px -12px ${modeTheme.glowRgba}`
+            : '0 8px 24px -10px rgba(0, 0, 0, 0.65)',
       }}
     >
-      <div className="flex items-start gap-2">
-        <Sparkles
-          size={15}
-          className="mt-1 shrink-0 transition-colors"
-          style={{ color: focused || text || voiceActive ? modeTheme.accentHex : 'var(--text-muted)' }}
-        />
-        <textarea
-          rows={2}
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            onTypingChange(e.target.value.trim().length > 0);
-          }}
-          onFocus={() => setFocused(true)}
-          onBlur={() => {
-            setFocused(false);
-            if (!text.trim()) onTypingChange(false);
-          }}
-          onKeyDown={handleKeyDown}
-          placeholder={placeholderByMode[activeMode]}
-          className="w-full resize-none bg-transparent text-[13px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-        />
-      </div>
-
-      {/* Live Voice Waveform Bars */}
-      <AnimatePresence>
-        {voiceActive && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            className="mt-1.5 flex items-center justify-between rounded-xl px-2.5 py-1.5"
-            style={{
-              background: modeTheme.softTintRgba,
-              border: `1px solid ${modeTheme.accentHex}50`,
-            }}
-          >
-            <div className="flex items-center gap-2">
-              <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider" style={{ color: modeTheme.accentHex }}>
-                Listening…
-              </span>
-              <div className="flex h-4 items-center gap-0.5">
-                {[0, 1, 2, 3, 4, 5, 6].map((bar) => (
-                  <motion.span
-                    key={bar}
-                    className="w-[3px] rounded-full"
-                    style={{ backgroundColor: modeTheme.accentHex }}
-                    animate={{ height: ['4px', '14px', '6px', '16px', '4px'] }}
-                    transition={{
-                      duration: 0.75,
-                      repeat: Infinity,
-                      delay: bar * 0.08,
-                      ease: 'easeInOut',
-                    }}
-                  />
-                ))}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={stopVoice}
-              className="font-mono-axiom cursor-pointer text-[10px] font-semibold text-[var(--text-primary)] hover:underline"
-            >
-              Stop
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {voiceNotice && (
-        <p className="font-mono-axiom mt-1.5 rounded-lg bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">
-          {voiceNotice}
-        </p>
-      )}
-
-      {/* Instant <1 ms Micro-Tool Preview Chip */}
+      {/* Inline <1 ms Micro-Tool Preview Chip */}
       <AnimatePresence>
         {microToolResult && (
           <motion.div
-            initial={{ opacity: 0, y: -4 }}
+            initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
+            exit={{ opacity: 0, y: 4 }}
             transition={SPRING_COZY}
-            className="mt-1.5 flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5"
+            className="mb-2 flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5"
             style={{
               background: modeTheme.softTintRgba,
               border: `1px solid ${modeTheme.accentHex}55`,
@@ -520,12 +479,12 @@ export function MagicInput({
                 >
                   {microToolResult.kind}
                 </span>
-                <span className="truncate text-[11px] font-bold text-[var(--text-primary)]">
+                <span className="truncate text-[11px] font-bold text-white">
                   {microToolResult.value}
                 </span>
               </div>
               {microToolResult.detail && (
-                <p className="font-mono-axiom truncate text-[9px] text-[var(--text-muted)]">
+                <p className="font-mono-axiom truncate text-[9px] text-slate-400">
                   {microToolResult.title} · {microToolResult.detail}
                 </p>
               )}
@@ -552,7 +511,7 @@ export function MagicInput({
                 <button
                   type="button"
                   onClick={() => void handleCopyMicro()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-black/30 px-2 py-1 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-black/45"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold text-white hover:bg-white/15"
                 >
                   {copiedMicro ? <Check size={10} className="text-emerald-400" /> : <Copy size={10} />}
                   <span>{copiedMicro ? 'Copied' : 'Copy'}</span>
@@ -563,9 +522,63 @@ export function MagicInput({
         )}
       </AnimatePresence>
 
+      {/* Live Voice Waveform Bars */}
+      <AnimatePresence>
+        {voiceActive && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            className="mb-2 flex items-center justify-between rounded-xl px-2.5 py-1.5"
+            style={{
+              background: modeTheme.softTintRgba,
+              border: `1px solid ${modeTheme.accentHex}50`,
+            }}
+          >
+            <div className="flex items-center gap-2">
+              <span
+                className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider"
+                style={{ color: modeTheme.accentHex }}
+              >
+                Listening…
+              </span>
+              <div className="flex h-4 items-center gap-0.5">
+                {[0, 1, 2, 3, 4, 5, 6].map((bar) => (
+                  <motion.span
+                    key={bar}
+                    className="w-[3px] rounded-full"
+                    style={{ backgroundColor: modeTheme.accentHex }}
+                    animate={{ height: ['4px', '14px', '6px', '16px', '4px'] }}
+                    transition={{
+                      duration: 0.75,
+                      repeat: Infinity,
+                      delay: bar * 0.08,
+                      ease: 'easeInOut',
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={stopVoice}
+              className="font-mono-axiom cursor-pointer text-[10px] font-semibold text-white hover:underline"
+            >
+              Stop
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {voiceNotice && (
+        <p className="font-mono-axiom mb-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">
+          {voiceNotice}
+        </p>
+      )}
+
       {/* Attached Staged Files */}
       {attachedFiles.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap gap-1">
+        <div className="mb-2 flex flex-wrap gap-1">
           {attachedFiles.map((att) => (
             <span
               key={att.id}
@@ -591,9 +604,53 @@ export function MagicInput({
         </div>
       )}
 
-      {/* Bottom toolbar: Recipient selector + Visibility + DropShelf + Voice + Send */}
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-2">
-        <div className="relative flex items-center gap-1">
+      {/* Textarea */}
+      <div className="flex items-start gap-2 px-1">
+        <Sparkles
+          size={14}
+          className="mt-1 shrink-0 transition-colors"
+          style={{ color: focused || text || voiceActive ? modeTheme.accentHex : '#64748b' }}
+        />
+        <textarea
+          rows={2}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            onTypingChange(e.target.value.trim().length > 0);
+          }}
+          onFocus={() => setFocused(true)}
+          onBlur={() => {
+            setFocused(false);
+            if (!text.trim()) onTypingChange(false);
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={placeholderByMode[activeMode]}
+          className="w-full resize-none bg-transparent text-[13px] leading-snug text-white placeholder:text-slate-500 focus:outline-none"
+        />
+      </div>
+
+      {/* Bottom toolbar: + DropShelf + Recipient + DKG Layer + Voice + Crisp White Send */}
+      <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/[0.08] pt-2">
+        <div className="relative flex min-w-0 items-center gap-1">
+          {/* Clean + DropShelf trigger */}
+          <button
+            type="button"
+            onClick={onToggleDropShelf}
+            title="Toggle Drop Shelf (Files, EXIF Strip, PNG↔WebP)"
+            className={cn(
+              'inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition',
+              dropShelfOpen
+                ? 'text-slate-950'
+                : 'text-slate-300 hover:bg-white/10 hover:text-white',
+            )}
+            style={{
+              background: dropShelfOpen ? modeTheme.accentHex : 'rgba(255, 255, 255, 0.06)',
+              border: `1px solid ${dropShelfOpen ? modeTheme.accentHex : 'rgba(255, 255, 255, 0.08)'}`,
+            }}
+          >
+            <Plus size={13} className={cn('transition-transform', dropShelfOpen && 'rotate-45')} />
+          </button>
+
           {/* Recipient dropdown button */}
           <button
             ref={recipientBtnRef}
@@ -602,29 +659,32 @@ export function MagicInput({
               setVisibilityMenuOpen(false);
               setRecipientMenuOpen((o) => !o);
             }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+            className="inline-flex h-7 min-w-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-slate-200 transition hover:text-white"
             style={{
-              background: recipientMenuOpen ? modeTheme.softTintRgba : 'var(--surface-chip)',
-              border: `1px solid ${recipientMenuOpen ? `${modeTheme.accentHex}70` : 'var(--border-subtle)'}`,
+              background: recipientMenuOpen ? modeTheme.softTintRgba : 'rgba(255, 255, 255, 0.06)',
+              border: `1px solid ${recipientMenuOpen ? `${modeTheme.accentHex}70` : 'rgba(255, 255, 255, 0.08)'}`,
             }}
           >
             {selectedRecipient.kind === 'self' ? (
-              <User size={11} style={{ color: modeTheme.accentHex }} />
+              <User size={11} style={{ color: modeTheme.accentHex }} className="shrink-0" />
             ) : selectedRecipient.kind === 'team' ? (
-              <Users size={11} style={{ color: modeTheme.accentHex }} />
+              <Users size={11} style={{ color: modeTheme.accentHex }} className="shrink-0" />
             ) : selectedRecipient.kind === 'agent' ? (
-              <Bot size={11} style={{ color: modeTheme.accentHex }} />
+              <Bot size={11} style={{ color: modeTheme.accentHex }} className="shrink-0" />
             ) : (
-              <User size={11} style={{ color: modeTheme.accentHex }} />
+              <User size={11} style={{ color: modeTheme.accentHex }} className="shrink-0" />
             )}
-            <span className="max-w-[92px] truncate">
+            <span className="max-w-[82px] truncate">
               {selectedRecipient.kind === 'self'
                 ? 'Only Me'
                 : selectedRecipient.kind === 'team'
                   ? 'Team SWM'
                   : selectedRecipient.handle}
             </span>
-            <ChevronDown size={11} className={cn('opacity-65 transition-transform', recipientMenuOpen && 'rotate-180')} />
+            <ChevronDown
+              size={11}
+              className={cn('shrink-0 opacity-65 transition-transform', recipientMenuOpen && 'rotate-180')}
+            />
           </button>
 
           {/* Visibility dropdown button */}
@@ -636,63 +696,49 @@ export function MagicInput({
               setVisibilityMenuOpen((o) => !o);
             }}
             title={`${visInfo.label}: ${visInfo.hint} (click to choose)`}
-            className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition hover:opacity-95"
+            className="font-mono-axiom inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[10px] font-medium transition hover:opacity-95"
             style={{
               background:
                 visibility === 'private' && !visibilityMenuOpen
-                  ? 'var(--surface-chip)'
+                  ? 'rgba(255, 255, 255, 0.06)'
                   : `${modeTheme.accentHex}22`,
-              border: `1px solid ${visibility === 'private' && !visibilityMenuOpen ? 'var(--border-subtle)' : `${modeTheme.accentHex}66`}`,
-              color: visibility === 'private' && !visibilityMenuOpen ? 'var(--text-secondary)' : modeTheme.accentHex,
+              border: `1px solid ${visibility === 'private' && !visibilityMenuOpen ? 'rgba(255, 255, 255, 0.08)' : `${modeTheme.accentHex}66`}`,
+              color:
+                visibility === 'private' && !visibilityMenuOpen ? '#cbd5e1' : modeTheme.accentHex,
             }}
           >
             {VisIcon ? <VisIcon size={10} /> : <Eye size={10} />}
             <span>{visInfo.label}</span>
-            <ChevronDown size={10} className={cn('opacity-65 transition-transform', visibilityMenuOpen && 'rotate-180')} />
+            <ChevronDown
+              size={10}
+              className={cn('opacity-65 transition-transform', visibilityMenuOpen && 'rotate-180')}
+            />
           </button>
 
-          {/* DropShelf toggle */}
-          <button
-            type="button"
-            onClick={onToggleDropShelf}
-            title="Toggle Drop Shelf (Files, EXIF Strip, PNG↔WebP)"
-            className={cn(
-              'inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium transition',
-              dropShelfOpen
-                ? 'text-slate-950'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-            )}
-            style={{
-              background: dropShelfOpen ? modeTheme.accentHex : 'var(--surface-chip)',
-              border: `1px solid ${dropShelfOpen ? modeTheme.accentHex : 'var(--border-subtle)'}`,
-            }}
-          >
-            <Paperclip size={10} />
-            {attachedFiles.length > 0 && <span>{attachedFiles.length}</span>}
-          </button>
-
-          {/* Portaled Recipient Popover (always above every layer) */}
+          {/* Portaled Recipient Popover (opens upward above composer at z-[9999]) */}
           {typeof document !== 'undefined' &&
             createPortal(
               <AnimatePresence>
                 {recipientMenuOpen && (
                   <motion.div
                     ref={recipientMenuRef}
-                    initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                    initial={{ opacity: 0, y: recipientCoords.opensUpward ? 6 : -6, scale: 0.96 }}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                    exit={{ opacity: 0, y: recipientCoords.opensUpward ? 6 : -6, scale: 0.96 }}
                     transition={SPRING_COZY}
-                    className="cozy-scroll fixed z-[9999] max-h-52 overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                    className="cozy-scroll fixed z-[9999] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
                     style={{
-                      top: recipientCoords.top,
+                      ...(recipientCoords.top !== undefined ? { top: recipientCoords.top } : {}),
+                      ...(recipientCoords.bottom !== undefined ? { bottom: recipientCoords.bottom } : {}),
                       left: recipientCoords.left,
                       width: recipientCoords.width,
-                      background: 'rgba(11, 14, 26, 0.99)',
-                      border: `1px solid ${modeTheme.accentHex}66`,
-                      boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                      maxHeight: recipientCoords.maxHeight,
+                      background: '#111216',
+                      border: `1px solid ${modeTheme.accentHex}55`,
+                      boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${modeTheme.glowRgba}`,
                     }}
                   >
-                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-[var(--text-muted)]">
+                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-slate-400">
                       Route To Recipient
                     </div>
                     {recipientOptions.map((opt) => {
@@ -713,8 +759,8 @@ export function MagicInput({
                           className={cn(
                             'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
                             isSelected
-                              ? 'font-semibold text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-chip)] hover:text-white',
+                              ? 'font-semibold text-white'
+                              : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
                           )}
                           style={
                             isSelected
@@ -730,7 +776,7 @@ export function MagicInput({
                               </span>
                             )}
                           </span>
-                          <span className="font-mono-axiom ml-2 shrink-0 rounded-md bg-[var(--surface-chip)] px-1.5 py-0.5 text-[9px] opacity-85">
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85">
                             {opt.badge}
                           </span>
                         </button>
@@ -742,28 +788,32 @@ export function MagicInput({
               document.body,
             )}
 
-          {/* Portaled Visibility / DKG Layer Popover */}
+          {/* Portaled Visibility / DKG Layer Popover (opens upward above composer at z-[9999]) */}
           {typeof document !== 'undefined' &&
             createPortal(
               <AnimatePresence>
                 {visibilityMenuOpen && (
                   <motion.div
                     ref={visibilityMenuRef}
-                    initial={{ opacity: 0, y: -4, scale: 0.96 }}
+                    initial={{ opacity: 0, y: visibilityCoords.opensUpward ? 6 : -6, scale: 0.96 }}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                    exit={{ opacity: 0, y: visibilityCoords.opensUpward ? 6 : -6, scale: 0.96 }}
                     transition={SPRING_COZY}
-                    className="fixed z-[9999] rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                    className="cozy-scroll fixed z-[9999] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
                     style={{
-                      top: visibilityCoords.top,
+                      ...(visibilityCoords.top !== undefined ? { top: visibilityCoords.top } : {}),
+                      ...(visibilityCoords.bottom !== undefined
+                        ? { bottom: visibilityCoords.bottom }
+                        : {}),
                       left: visibilityCoords.left,
                       width: visibilityCoords.width,
-                      background: 'rgba(11, 14, 26, 0.99)',
-                      border: `1px solid ${modeTheme.accentHex}66`,
-                      boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                      maxHeight: visibilityCoords.maxHeight,
+                      background: '#111216',
+                      border: `1px solid ${modeTheme.accentHex}55`,
+                      boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${modeTheme.glowRgba}`,
                     }}
                   >
-                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-[var(--text-muted)]">
+                    <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-slate-400">
                       DKG Storage & Sync Layer
                     </div>
                     {VISIBILITY_OPTIONS.map((opt) => {
@@ -780,8 +830,8 @@ export function MagicInput({
                           className={cn(
                             'flex w-full cursor-pointer items-start gap-2 rounded-xl px-2.5 py-2 text-left transition',
                             isSelected
-                              ? 'text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-chip)] hover:text-white',
+                              ? 'text-white'
+                              : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
                           )}
                           style={
                             isSelected
@@ -807,13 +857,13 @@ export function MagicInput({
             )}
         </div>
 
-        <div className="flex items-center gap-1">
-          {/* Optional Voice TTS Toggle */}
+        <div className="flex shrink-0 items-center gap-1">
+          {/* Voice TTS Toggle */}
           <button
             type="button"
             onClick={onToggleVoiceTts}
             title={customization.voiceTtsEnabled ? 'Voice TTS On' : 'Voice TTS Off'}
-            className="cursor-pointer rounded-xl p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
             style={
               customization.voiceTtsEnabled ? { color: modeTheme.accentHex } : undefined
             }
@@ -864,37 +914,44 @@ export function MagicInput({
               }
             }}
             title={voiceActive ? 'Stop Voice Dictation' : 'Voice Mode (Tap to toggle or Hold PTT)'}
-            className="cursor-pointer rounded-xl p-1.5 transition"
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition"
             style={{
-              background: voiceActive ? modeTheme.softTintRgba : 'var(--surface-chip)',
-              color: voiceActive ? modeTheme.accentHex : 'var(--text-secondary)',
-              border: `1px solid ${voiceActive ? modeTheme.accentHex : 'var(--border-subtle)'}`,
+              background: voiceActive ? modeTheme.softTintRgba : 'rgba(255, 255, 255, 0.06)',
+              color: voiceActive ? modeTheme.accentHex : '#cbd5e1',
+              border: `1px solid ${voiceActive ? modeTheme.accentHex : 'rgba(255, 255, 255, 0.08)'}`,
             }}
           >
             {voiceActive ? <MicOff size={13} /> : <Mic size={13} />}
           </button>
 
-          {/* Enter-to-send button */}
+          {/* Crisp OpenBot White Circular Send Button */}
           <motion.button
             type="button"
-            disabled={!text.trim() || submitting}
+            disabled={!canSend}
             onClick={() => void handleSend()}
-            whileHover={{ scale: text.trim() ? 1.04 : 1 }}
-            whileTap={{ scale: 0.95 }}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-bold text-slate-950 shadow-md transition disabled:cursor-not-allowed disabled:opacity-45"
-            style={{
-              background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-              boxShadow: text.trim() ? `0 4px 14px -2px ${modeTheme.glowRgba}` : 'none',
-            }}
-          >
-            <span>
-              {submitting
+            whileHover={{ scale: canSend ? 1.06 : 1 }}
+            whileTap={{ scale: canSend ? 0.94 : 1 }}
+            title={
+              submitting
                 ? 'Thinking…'
                 : microToolResult?.kind === 'command'
-                  ? 'Run'
-                  : 'Send'}
-            </span>
-            <Send size={12} />
+                  ? 'Execute command'
+                  : 'Send (Enter)'
+            }
+            aria-label="Send"
+            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white text-slate-950 shadow-sm transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            {submitting ? (
+              <motion.span
+                className="h-3.5 w-3.5 rounded-full border-2 border-slate-950 border-t-transparent"
+                animate={{ rotate: 360 }}
+                transition={{ duration: 0.7, repeat: Infinity, ease: 'linear' }}
+              />
+            ) : microToolResult?.kind === 'command' ? (
+              <Play size={13} className="fill-slate-950" />
+            ) : (
+              <ArrowUp size={15} strokeWidth={2.5} />
+            )}
           </motion.button>
         </div>
       </div>

@@ -47,10 +47,17 @@ export function ClipboardChip({
   const lastSeenRef = useRef<string>('');
   const barRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const [popoverCoords, setPopoverCoords] = useState<{ top: number; left: number; width: number }>({
-    top: 120,
+  const [popoverCoords, setPopoverCoords] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({
+    bottom: 96,
     left: 16,
     width: 380,
+    maxHeight: 220,
   });
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -63,9 +70,23 @@ export function ClipboardChip({
     const rect = barRef.current.getBoundingClientRect();
     const width = Math.min(rect.width, window.innerWidth - 16);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    const spaceBelow = window.innerHeight - rect.bottom - 10;
-    const top = spaceBelow >= 180 ? rect.bottom + 6 : Math.max(8, rect.top - 220);
-    setPopoverCoords({ top, left, width });
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceAbove >= 160 || spaceAbove >= spaceBelow) {
+      setPopoverCoords({
+        bottom: window.innerHeight - rect.top + 8,
+        left,
+        width,
+        maxHeight: Math.max(140, Math.min(240, spaceAbove)),
+      });
+    } else {
+      setPopoverCoords({
+        top: rect.bottom + 8,
+        left,
+        width,
+        maxHeight: Math.max(140, Math.min(240, spaceBelow)),
+      });
+    }
   }, [popoverOpen]);
 
   useEffect(() => {
@@ -147,8 +168,8 @@ export function ClipboardChip({
       <div
         className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 cozy-morph"
         style={{
-          background: 'rgba(14, 17, 30, 0.85)',
-          border: `1px solid ${modeTheme.accentHex}38`,
+          background: '#17181f',
+          border: '1px solid rgba(255, 255, 255, 0.08)',
         }}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -229,18 +250,20 @@ export function ClipboardChip({
             {popoverOpen && (
               <motion.div
                 ref={popoverRef}
-                initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                initial={{ opacity: 0, y: 6, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                exit={{ opacity: 0, y: 6, scale: 0.97 }}
                 transition={SPRING_COZY}
-                className="cozy-scroll fixed z-[9999] max-h-56 overflow-y-auto rounded-2xl p-2 shadow-2xl backdrop-blur-2xl"
+                className="cozy-scroll fixed z-[9999] overflow-y-auto rounded-2xl p-2 shadow-2xl backdrop-blur-2xl"
                 style={{
-                  top: popoverCoords.top,
+                  ...(popoverCoords.top !== undefined ? { top: popoverCoords.top } : {}),
+                  ...(popoverCoords.bottom !== undefined ? { bottom: popoverCoords.bottom } : {}),
                   left: popoverCoords.left,
                   width: popoverCoords.width,
-                  background: 'rgba(11, 14, 26, 0.99)',
-                  border: `1px solid ${modeTheme.accentHex}66`,
-                  boxShadow: `0 20px 44px -10px rgba(0,0,0,0.85), 0 0 22px -6px ${modeTheme.glowRgba}`,
+                  maxHeight: popoverCoords.maxHeight,
+                  background: '#111216',
+                  border: `1px solid ${modeTheme.accentHex}55`,
+                  boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${modeTheme.glowRgba}`,
                 }}
               >
             <div className="mb-1.5 flex items-center justify-between px-1">

@@ -30,12 +30,12 @@ export function ModeBar({
     <nav
       aria-label="Workspace modes"
       className={cn(
-        'grid grid-cols-6 gap-1 rounded-2xl p-1 cozy-morph',
+        'grid grid-cols-6 gap-1 rounded-[18px] p-1 cozy-morph',
         variant === 'mobile-bottom' ? 'w-full' : '',
       )}
       style={{
-        background: 'rgba(10, 12, 22, 0.72)',
-        border: '1px solid var(--border-subtle)',
+        background: '#111216',
+        border: '1px solid rgba(255, 255, 255, 0.08)',
       }}
     >
       {WORKSPACE_MODES.map((mode) => {
@@ -57,10 +57,10 @@ export function ModeBar({
             onMouseEnter={() => setHoveredMode(mode)}
             onMouseLeave={() => setHoveredMode((cur) => (cur === mode ? null : cur))}
             className={cn(
-              'relative flex cursor-pointer flex-col items-center justify-center gap-0.5 py-1.5 px-1 transition-colors focus:outline-none',
+              'relative flex cursor-pointer flex-col items-center justify-center gap-1 py-1.5 px-1 transition-colors focus:outline-none',
               active
                 ? 'text-white'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                : 'text-slate-400 hover:text-slate-100',
             )}
             style={shapeStyle}
             title={`${theme.label} — ${theme.description}`}
@@ -72,9 +72,9 @@ export function ModeBar({
                 className="absolute inset-0"
                 style={{
                   ...shapeStyle,
-                  background: `linear-gradient(155deg, ${theme.accentHex}34, ${theme.secondaryHex}1c)`,
-                  border: `1px solid ${theme.accentHex}75`,
-                  boxShadow: `0 0 18px -3px ${theme.glowRgba}`,
+                  background: `linear-gradient(160deg, ${theme.accentHex}24, #17181f 85%)`,
+                  border: `1px solid ${theme.accentHex}66`,
+                  boxShadow: `0 0 18px -4px ${theme.glowRgba}`,
                 }}
               />
             )}
@@ -85,14 +85,14 @@ export function ModeBar({
                 hovered={hovered}
                 running={running}
                 color={active || hovered || running ? theme.accentHex : 'currentColor'}
-                size={17}
+                size={16}
               />
               {count > 0 && (
                 <span
-                  className="font-mono-axiom absolute -top-1 -right-2.5 rounded-full px-1 text-[8px] font-bold leading-3.5"
+                  className="font-mono-axiom absolute -top-1.5 -right-3 rounded-full px-1 text-[8px] font-bold leading-3.5"
                   style={{
-                    backgroundColor: active ? theme.accentHex : 'var(--surface-chip)',
-                    color: active ? '#090d16' : 'var(--text-secondary)',
+                    backgroundColor: active ? theme.accentHex : 'rgba(255,255,255,0.09)',
+                    color: active ? '#090d16' : '#cbd5e1',
                   }}
                 >
                   {count > 99 ? '99' : count}
@@ -100,7 +100,7 @@ export function ModeBar({
               )}
             </span>
 
-            <span className="relative z-10 mt-0.5 text-[10px] font-semibold leading-none tracking-tight">
+            <span className="relative z-10 text-[10px] font-semibold leading-none tracking-tight">
               {theme.shortLabel}
             </span>
           </button>

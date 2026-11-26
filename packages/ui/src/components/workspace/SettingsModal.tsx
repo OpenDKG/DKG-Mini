@@ -204,7 +204,7 @@ export function SettingsModal({
               className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.18em]"
               style={{ color: modeTheme.accentHex }}
             >
-              GLASS DARK 2027 · V0.2.0
+              OBSIDIAN WORKSPACE · V0.3.0
             </p>
             <h3 className="text-sm font-bold text-[var(--text-primary)]">
               Appearance, Daemon, Sandbox & OpenDKG

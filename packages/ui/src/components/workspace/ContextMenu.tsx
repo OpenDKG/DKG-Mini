@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import {
   CheckSquare,
@@ -6,6 +7,7 @@ import {
   Copy,
   Dot,
   EyeOff,
+  Maximize2,
   Pin,
   PinOff,
   Scissors,
@@ -29,6 +31,7 @@ interface ContextMenuProps {
   customization: UiCustomization;
   onClose: () => void;
   onTogglePin: () => void;
+  onRestorePill: () => void;
   onMinimizeMicro: () => void;
   onHideToTray: () => void;
   onStatusToast?: (msg: string) => void;
@@ -42,6 +45,7 @@ export function ContextMenu({
   customization,
   onClose,
   onTogglePin,
+  onRestorePill,
   onMinimizeMicro,
   onHideToTray,
   onStatusToast,
@@ -65,9 +69,9 @@ export function ContextMenu({
   if (!menu.open) return null;
 
   const clampedX =
-    typeof window !== 'undefined' ? Math.min(menu.x, window.innerWidth - 210) : menu.x;
+    typeof window !== 'undefined' ? Math.max(8, Math.min(menu.x, window.innerWidth - 216)) : menu.x;
   const clampedY =
-    typeof window !== 'undefined' ? Math.min(menu.y, window.innerHeight - 280) : menu.y;
+    typeof window !== 'undefined' ? Math.max(8, Math.min(menu.y, window.innerHeight - 320)) : menu.y;
 
   const handleCopy = async () => {
     const active = document.activeElement;
@@ -174,6 +178,14 @@ export function ContextMenu({
       },
     },
     {
+      label: 'Restore Normal Pill',
+      icon: Maximize2,
+      onClick: () => {
+        onRestorePill();
+        onClose();
+      },
+    },
+    {
       label: 'Minimize to Micro-Dot',
       icon: Dot,
       onClick: () => {
@@ -191,7 +203,7 @@ export function ContextMenu({
     },
   ];
 
-  return (
+  const menuEl = (
     <motion.div
       initial={{ opacity: 0, scale: 0.94 }}
       animate={{ opacity: 1, scale: 1 }}
@@ -200,23 +212,23 @@ export function ContextMenu({
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
       style={{
-        top: Math.max(8, clampedY),
-        left: Math.max(8, clampedX),
-        background: 'rgba(10, 12, 22, 0.98)',
+        top: clampedY,
+        left: clampedX,
+        background: '#111216',
         border: `1px solid ${modeTheme.accentHex}55`,
-        boxShadow: `0 18px 42px -8px rgba(0,0,0,0.8), 0 0 22px -6px ${modeTheme.glowRgba}`,
+        boxShadow: `0 20px 48px -10px rgba(0,0,0,0.88), 0 0 22px -6px ${modeTheme.glowRgba}`,
       }}
-      className="fixed z-[80] w-[198px] rounded-2xl p-1.5 backdrop-blur-2xl"
+      className="fixed z-[9999] w-[206px] rounded-2xl p-1.5 backdrop-blur-2xl"
     >
       {rows.map((row) => {
         const Icon = row.icon;
         return (
           <div key={row.label}>
-            {row.dividerBefore && <div className="my-1 border-t border-[var(--border-subtle)]" />}
+            {row.dividerBefore && <div className="my-1 border-t border-white/[0.08]" />}
             <button
               type="button"
               onClick={row.onClick}
-              className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--surface-chip)] hover:text-[var(--text-primary)]"
+              className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-300 transition hover:bg-white/[0.07] hover:text-white"
             >
               <Icon size={13} style={{ color: modeTheme.accentHex }} />
               <span>{row.label}</span>
@@ -226,4 +238,9 @@ export function ContextMenu({
       })}
     </motion.div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(menuEl, document.body);
+  }
+  return menuEl;
 }
