@@ -136,6 +136,72 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
       store.close();
     }
   });
+
+  it('pauses mid-run when requireApproval=false and a step returns a destructive proposedCommand, then resumes cleanly on approve', async () => {
+    const dir = createTempDir();
+    const store = new DaemonStore(dir);
+    try {
+      const config = loadConfig({ DKG_MINI_DATA_DIR: dir });
+      const events: DaemonWsEvent[] = [];
+      const seenSteps: number[] = [];
+
+      const runner = new AgentRunner({
+        store,
+        config,
+        broadcast: (e) => events.push(e),
+        executor: async ({ step }) => {
+          seenSteps.push(step);
+          if (step === 1) {
+            return { done: false, output: 'Inspected workspace' };
+          }
+          if (step === 2) {
+            return {
+              done: true,
+              proposedCommand: 'rm -rf /tmp/foo',
+              output: 'Removed temp dir after approval',
+            };
+          }
+          return { done: true, output: 'Done' };
+        },
+      });
+
+      const item = store.createItem({
+        mode: 'handoff',
+        title: 'Inspect and clean temp',
+        body: 'Inspect workspace safely',
+        handoff: {
+          taskId: 'task_mid_hitl_1',
+          sourceActorId: store.getSelfIdentity().actorId,
+          sourceHandle: '@owner',
+          targetHandle: '@owner/opencode',
+          targetAgentRuntime: 'opencode',
+          instructions: 'Inspect workspace safely',
+          contextNotes: [],
+          maxSteps: 10,
+          stepTimeoutMs: 5000,
+          requireApproval: false,
+        },
+        visibility: 'private',
+      });
+
+      const started = runner.startRun(item);
+      const paused = await runner.waitForRun(started.runId);
+      expect(paused?.status).toBe('awaiting_approval');
+      expect(paused?.stepsUsed).toBe(1);
+      expect(paused?.requiresApprovalReason).toContain('rm -rf');
+      expect(events.some((e) => e.type === 'bot_mood' && e.mood === 'alert')).toBe(true);
+
+      const resumed = runner.approveRun(started.runId);
+      expect(resumed.status).toBe('running');
+      const finished = await runner.waitForRun(started.runId);
+      expect(finished?.status).toBe('completed');
+      expect(finished?.stepsUsed).toBe(2);
+      expect(seenSteps).toEqual([1, 2, 2]);
+      expect(store.getItemById(item.id)?.status).toBe('done');
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe('HTTP + WebSocket Server Integration', () => {

@@ -100,6 +100,7 @@ export class AgentRunner {
   private readonly fetchFn: FetchLike;
   private readonly onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
   private readonly activeExecutions = new Map<string, Promise<HandoffRun>>();
+  private readonly pausedStepByRun = new Map<string, number>();
 
   constructor(options: AgentRunnerOptions) {
     this.store = options.store;
@@ -155,7 +156,7 @@ export class AgentRunner {
     this.broadcast({ type: 'bot_mood', mood: 'thinking', reason: `Running ${handoff.targetHandle}` });
     this.log(run.runId, item.id, 'info', `Started run for ${handoff.targetHandle} (maxSteps=${handoff.maxSteps})`);
 
-    const execPromise = this.executeLoop(run, updatedItem, handoff, true);
+    const execPromise = this.executeLoop(run, updatedItem, handoff, { startStep: 1 });
     this.activeExecutions.set(run.runId, execPromise);
     void execPromise.finally(() => {
       this.activeExecutions.delete(run.runId);
@@ -178,18 +179,27 @@ export class AgentRunner {
     }
 
     const handoff = buildHandoffFromItem(item, this.store);
+    const pausedStep = this.pausedStepByRun.get(runId);
+    this.pausedStepByRun.delete(runId);
+
+    const startStep = pausedStep ?? (run.stepsUsed > 0 ? run.stepsUsed + 1 : 1);
+    const approvedStep = pausedStep ?? (run.stepsUsed > 0 ? startStep : undefined);
+
     const updatedRun = this.store.updateHandoffRun(runId, {
       status: 'running',
       requiresApprovalReason: null,
     })!;
     const updatedItem = this.store.updateItem(item.id, { status: 'running' }) ?? item;
 
-    this.log(runId, item.id, 'info', 'Human approval granted; resuming execution');
+    this.log(runId, item.id, 'info', `Human approval granted; resuming execution at step ${startStep}`);
     this.broadcast({ type: 'item_updated', item: updatedItem });
     this.broadcast({ type: 'handoff_status', run: updatedRun });
     this.broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Approved handoff running' });
 
-    const execPromise = this.executeLoop(updatedRun, updatedItem, handoff, true);
+    const execPromise = this.executeLoop(updatedRun, updatedItem, handoff, {
+      startStep,
+      approvedStep,
+    });
     this.activeExecutions.set(runId, execPromise);
     void execPromise.finally(() => {
       this.activeExecutions.delete(runId);
@@ -208,6 +218,7 @@ export class AgentRunner {
     }
 
     const now = new Date().toISOString();
+    this.pausedStepByRun.delete(runId);
     const updatedRun = this.store.updateHandoffRun(runId, {
       status: 'rejected',
       lastError: reason,
@@ -238,7 +249,7 @@ export class AgentRunner {
     initialRun: HandoffRun,
     item: WorkspaceItem,
     handoff: AgentHandoffPayload,
-    approvedForInitialInstructions: boolean,
+    loopOptions: { startStep: number; approvedStep?: number },
   ): Promise<HandoffRun> {
     let run = initialRun;
     const maxSteps = Math.max(1, Math.min(handoff.maxSteps ?? 15, 50));
@@ -247,7 +258,7 @@ export class AgentRunner {
     let lastErrorNorm = '';
     let consecutiveSameErrors = 0;
 
-    for (let step = 1; step <= maxSteps; step++) {
+    for (let step = loopOptions.startStep; step <= maxSteps; step++) {
       let stepResult: AgentStepResult;
       try {
         stepResult = await runWithTimeout(
@@ -261,10 +272,11 @@ export class AgentRunner {
         };
       }
 
-      if (stepResult.proposedCommand && !approvedForInitialInstructions) {
+      if (stepResult.proposedCommand && step !== loopOptions.approvedStep) {
         const hit = detectDestructiveCommand(stepResult.proposedCommand);
         if (hit) {
           const reason = `Destructive step command blocked (${hit})`;
+          this.pausedStepByRun.set(run.runId, step);
           run = this.store.updateHandoffRun(run.runId, {
             status: 'awaiting_approval',
             stepsUsed: step - 1,
@@ -273,6 +285,7 @@ export class AgentRunner {
           this.log(run.runId, item.id, 'warn', reason);
           this.broadcast({ type: 'handoff_status', run });
           this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+          await this.notifyStatusChange(run, item);
           return run;
         }
       }
