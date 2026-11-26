@@ -15,8 +15,8 @@ const PILL_WIDTH: f64 = 76.0;
 const PILL_HEIGHT: f64 = 128.0;
 const MICRO_WIDTH: f64 = 44.0;
 const MICRO_HEIGHT: f64 = 44.0;
-const EXPANDED_WIDTH: f64 = 450.0;
-const EXPANDED_HEIGHT: f64 = 660.0;
+const EXPANDED_WIDTH: f64 = 468.0;
+const EXPANDED_HEIGHT: f64 = 688.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
 
 struct AppState {
