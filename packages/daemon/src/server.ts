@@ -368,6 +368,28 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/items') {
         const rawBody = await readJsonBody(req);
         const input = CreateItemRequestSchema.parse(rawBody);
+        let senderOverride:
+          | { actorId: string; handle: string; kind: 'human' | 'agent' }
+          | undefined;
+        if (
+          input.mode === 'handoff' &&
+          (input.handoff?.sourceActorId || input.handoff?.sourceHandle)
+        ) {
+          const candidate = store.findActorByHandleOrId(
+            input.handoff.sourceActorId ?? input.handoff.sourceHandle!,
+          );
+          if (
+            candidate &&
+            candidate.trustLevel === 'self' &&
+            (candidate.kind === 'human' || candidate.kind === 'agent')
+          ) {
+            senderOverride = {
+              actorId: candidate.actorId,
+              handle: candidate.handle,
+              kind: candidate.kind,
+            };
+          }
+        }
         if (input.mode === 'handoff') {
           const settings = store.getRuntimeSettings(config);
           const handoffText = [
@@ -387,7 +409,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           });
           if (scan.findings.length > 0) {
             recordSecurityEvent('handoff_input', scan, {
-              actorHandle: store.getSelfIdentity().handle,
+              actorHandle: senderOverride?.handle ?? store.getSelfIdentity().handle,
             });
           }
           if (scan.action === 'block') {
@@ -403,7 +425,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           !input.recipient && input.recipients && input.recipients.length > 0
             ? { ...input, recipient: input.recipients[0] }
             : input;
-        const item = store.createItem(normalizedInput);
+        const item = store.createItem(normalizedInput, senderOverride);
         broadcast({ type: 'item_created', item });
         const allTargets = [
           ...(item.recipient ? [item.recipient] : []),
