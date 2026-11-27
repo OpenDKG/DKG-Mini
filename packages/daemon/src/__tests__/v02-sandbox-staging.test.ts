@@ -137,11 +137,11 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
     const baseUrl = `http://${addr.host}:${addr.port}`;
 
     try {
-      // 1. Health version 1.0.0 & sandbox policy
+      // 1. Health version 1.1.0 & sandbox policy
       const healthRes = await fetch(`${baseUrl}/api/health`);
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
-      expect(health.version).toBe('1.0.0');
+      expect(health.version).toBe('1.1.0');
 
       const policyRes = await fetch(`${baseUrl}/api/sandbox/policy`);
       expect(policyRes.status).toBe(200);

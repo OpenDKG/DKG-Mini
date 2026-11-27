@@ -724,7 +724,7 @@ export function CaptureSideRail({
   dkgConnected = false,
   daemonOnline = false,
   wikiStatus = null,
-  appVersion = '1.0.0',
+  appVersion = '1.1.0',
   hasUpdateAvailable = false,
   onToggleIncludeAudio,
   onCaptureFullScreen,

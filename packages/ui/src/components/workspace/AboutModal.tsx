@@ -218,7 +218,7 @@ export function AboutModal({
                       borderColor: `${modeTheme.accentHex}55`,
                     }}
                   >
-                    v1.0.0
+                    v1.1.0
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-[var(--text-muted)]">
@@ -365,7 +365,7 @@ export function AboutModal({
                   <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-input)] px-2.5 py-2 text-[11px]">
                     <span className="flex items-center gap-1.5 font-medium text-emerald-300">
                       <CheckCircle2 size={13} />
-                      <span>You are up to date (v1.0.0)</span>
+                      <span>You are up to date (v1.1.0)</span>
                     </span>
                     {checkedLabel && (
                       <span className="font-mono-axiom text-[9px] text-[var(--text-muted)]">

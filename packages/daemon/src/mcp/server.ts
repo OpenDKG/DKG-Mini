@@ -25,7 +25,7 @@ import { maxFindingSeverity, type BlackboxGuard } from '../security/blackbox.js'
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const SERVER_NAME = 'dkg-mini-mcp';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 
 export interface McpToolDefinition {
   name: string;

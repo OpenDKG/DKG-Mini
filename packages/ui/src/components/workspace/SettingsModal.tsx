@@ -326,7 +326,7 @@ export function SettingsModal({
               className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.18em]"
               style={{ color: modeTheme.accentHex }}
             >
-              OBSIDIAN WORKSPACE · V1.0.0
+              OBSIDIAN WORKSPACE · V1.1.0
             </p>
             <h3 className="text-sm font-bold text-[var(--text-primary)]">
               Appearance, Daemon, Sandbox & OpenDKG
