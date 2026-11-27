@@ -367,6 +367,8 @@ export const RegisteredUserAccountSchema = z.object({
   displayName: z.string().min(1),
   email: z.string().email().optional(),
   emailVerified: z.boolean().default(false),
+  publicKey: z.string().optional(),
+  authMethod: z.enum(['ed25519', 'otp', 'local']).optional(),
   createdAt: z.string(),
   lastLoginAt: z.string(),
 });
