@@ -1,6 +1,6 @@
 [package]
 name = "dkg-mini"
-version = "0.2.0"
+version = "1.0.0"
 license = "GPL-3.0"
 description = "DKG Mini — Cozy Edge-Docked AI Companion & OriginTrail DKG V10 Sidecar"
 authors = ["DKG Mini Contributors"]
