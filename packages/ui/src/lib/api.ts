@@ -145,6 +145,26 @@ export interface VerifyOtpResult extends AuthSessionResult {
   inviteCard: string;
 }
 
+export interface RegisterKeyAccountResult extends AuthSessionResult {
+  registered: boolean;
+  inviteCard: string;
+  recoveryPhrase: string;
+  publicKey: string;
+}
+
+export interface KeyLoginResult extends AuthSessionResult {
+  verified: true;
+  inviteCard: string;
+  publicKey: string;
+}
+
+export interface RecoveryPhraseResult {
+  actorId: string;
+  handle: string;
+  publicKey: string;
+  recoveryPhrase: string;
+}
+
 export interface HandleCheckResult {
   valid: boolean;
   available: boolean;
@@ -640,6 +660,20 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  registerKeyAccount: (payload: { handle: string; displayName?: string; email?: string }) =>
+    apiFetch<RegisterKeyAccountResult>('/api/auth/key/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  loginWithRecoveryPhrase: (payload: { recoveryPhrase: string }) =>
+    apiFetch<KeyLoginResult>('/api/auth/key/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getRecoveryPhrase: () => apiFetch<RecoveryPhraseResult>('/api/auth/key/recovery-phrase'),
 
   requestAuthOtp: (payload: {
     email: string;

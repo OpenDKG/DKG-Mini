@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BadgeCheck,
   Ban,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   LogOut,
@@ -16,6 +21,7 @@ import {
   Send,
   Shield,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User,
   UserPlus,
@@ -75,6 +81,69 @@ interface SelfDraft {
   dirty: boolean;
 }
 
+interface HandleCheckState {
+  checking: boolean;
+  handle: string;
+  result?: HandleCheckResult;
+}
+
+function useHandleAvailability(rawHandle: string, daemonOnline: boolean): HandleCheckState {
+  const [state, setState] = useState<HandleCheckState>({ checking: false, handle: '' });
+
+  useEffect(() => {
+    const raw = rawHandle.trim();
+    if (!raw) {
+      setState({ checking: false, handle: '' });
+      return;
+    }
+    const normalized = normalizeHandle(raw, 'human');
+    const localCheck = validateHandle(normalized, 'human');
+    if (!localCheck.valid) {
+      setState({
+        checking: false,
+        handle: normalized,
+        result: {
+          valid: false,
+          available: false,
+          normalizedHandle: normalized,
+          reason: localCheck.reason ?? 'Invalid handle format',
+        },
+      });
+      return;
+    }
+    if (!daemonOnline) {
+      setState({
+        checking: false,
+        handle: normalized,
+        result: { valid: true, available: true, normalizedHandle: normalized },
+      });
+      return;
+    }
+    let cancelled = false;
+    setState({ checking: true, handle: normalized });
+    const timer = setTimeout(() => {
+      void daemonApi
+        .checkHandleAvailability(normalized)
+        .then((result) => {
+          if (!cancelled) {
+            setState({ checking: false, handle: normalized, result });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setState({ checking: false, handle: normalized });
+          }
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [rawHandle, daemonOnline]);
+
+  return state;
+}
+
 export function IdentityDrawer({
   activeMode,
   daemonOnline,
@@ -109,13 +178,33 @@ export function IdentityDrawer({
 
   const [copiedCard, setCopiedCard] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
 
-  // Unified 1-Step 6-Digit Email OTP Sign-In & Permanent Registration
+  // Auth session state & Ed25519 / Email OTP flags
   const isSignedIn = !authSession || authSession.authenticated;
-  const isEmailVerified = Boolean(
-    selfIdentity.emailVerified || authSession?.activeUser?.emailVerified,
-  );
-  const [otpPanelOpen, setOtpPanelOpen] = useState(() => !isSignedIn || !isEmailVerified);
+  const activeUser = authSession?.activeUser;
+  const activePublicKey = activeUser?.publicKey;
+  const isEd25519 = activeUser?.authMethod === 'ed25519' || Boolean(activePublicKey);
+  const isEmailVerified = Boolean(selfIdentity.emailVerified || activeUser?.emailVerified);
+  const isPermanentVerified = isSignedIn && (isEd25519 || isEmailVerified);
+
+  // Primary Zero-Limit Ed25519 Key Auth + 12-Word Recovery Key
+  const [keyPanelOpen, setKeyPanelOpen] = useState(() => !isSignedIn || !isPermanentVerified);
+  const [keyTab, setKeyTab] = useState<'create' | 'restore'>('create');
+  const [keyHandle, setKeyHandle] = useState('');
+  const [keyDisplayName, setKeyDisplayName] = useState('');
+  const [restorePhrase, setRestorePhrase] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [recoveryState, setRecoveryState] = useState<{
+    actorId: string;
+    recoveryPhrase: string;
+    publicKey: string;
+  } | null>(null);
+  const [recoveryVisible, setRecoveryVisible] = useState(false);
+  const [recoveryLoading, setRecoveryLoading] = useState(false);
+
+  // Optional Secondary Backup: 6-Digit Email Code (collapsed by default)
+  const [otpPanelOpen, setOtpPanelOpen] = useState(false);
   const [otpEmail, setOtpEmail] = useState('');
   const [otpHandle, setOtpHandle] = useState('');
   const [otpDisplayName, setOtpDisplayName] = useState('');
@@ -123,11 +212,8 @@ export function IdentityDrawer({
   const [otpCode, setOtpCode] = useState('');
   const [otpRequestBusy, setOtpRequestBusy] = useState(false);
   const [otpVerifyBusy, setOtpVerifyBusy] = useState(false);
-  const [handleCheck, setHandleCheck] = useState<{
-    checking: boolean;
-    handle: string;
-    result?: HandleCheckResult;
-  }>({ checking: false, handle: '' });
+  const keyHandleCheck = useHandleAvailability(keyHandle, daemonOnline);
+  const handleCheck = useHandleAvailability(otpHandle, daemonOnline);
 
   // Persistent session sub-panels (Switch User & Offline Local Handle fallback)
   const [sessionSubPanel, setSessionSubPanel] = useState<'none' | 'switch' | 'offline'>('none');
@@ -173,65 +259,28 @@ export function IdentityDrawer({
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (copyIdTimerRef.current) clearTimeout(copyIdTimerRef.current);
+      if (copyRecoveryTimerRef.current) clearTimeout(copyRecoveryTimerRef.current);
     };
   }, []);
 
-  // Debounced live handle availability check for optional @handle in OTP flow
   useEffect(() => {
-    const raw = otpHandle.trim();
-    if (!raw) {
-      setHandleCheck({ checking: false, handle: '' });
-      return;
+    if (recoveryState && recoveryState.actorId !== selfIdentity.actorId) {
+      setRecoveryState(null);
+      setRecoveryVisible(false);
     }
-    const normalized = normalizeHandle(raw, 'human');
-    const localCheck = validateHandle(normalized, 'human');
-    if (!localCheck.valid) {
-      setHandleCheck({
-        checking: false,
-        handle: normalized,
-        result: {
-          valid: false,
-          available: false,
-          normalizedHandle: normalized,
-          reason: localCheck.reason ?? 'Invalid handle format',
-        },
-      });
-      return;
+  }, [recoveryState, selfIdentity.actorId]);
+
+  useEffect(() => {
+    if (!isSignedIn || !isPermanentVerified) {
+      setKeyPanelOpen(true);
     }
-    if (!daemonOnline) {
-      setHandleCheck({
-        checking: false,
-        handle: normalized,
-        result: { valid: true, available: true, normalizedHandle: normalized },
-      });
-      return;
-    }
-    let cancelled = false;
-    setHandleCheck({ checking: true, handle: normalized });
-    const timer = setTimeout(() => {
-      void daemonApi
-        .checkHandleAvailability(normalized)
-        .then((result) => {
-          if (!cancelled) {
-            setHandleCheck({ checking: false, handle: normalized, result });
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setHandleCheck({ checking: false, handle: normalized });
-          }
-        });
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [otpHandle, daemonOnline]);
+  }, [isSignedIn, isPermanentVerified]);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -267,6 +316,137 @@ export function IdentityDrawer({
     setCopiedCard(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedCard(false), 1800);
+  };
+
+  const handleCopyRecoveryWords = async () => {
+    if (!recoveryState?.recoveryPhrase) return;
+    await navigator.clipboard?.writeText(recoveryState.recoveryPhrase).catch(() => {});
+    setCopiedRecovery(true);
+    if (copyRecoveryTimerRef.current) clearTimeout(copyRecoveryTimerRef.current);
+    copyRecoveryTimerRef.current = setTimeout(() => setCopiedRecovery(false), 1800);
+  };
+
+  const handleToggleRecoveryKey = async () => {
+    if (recoveryVisible) {
+      setRecoveryVisible(false);
+      return;
+    }
+    if (recoveryState && recoveryState.actorId === selfIdentity.actorId) {
+      setRecoveryVisible(true);
+      return;
+    }
+    if (!daemonOnline) {
+      setErrorMsg('Local daemon is offline — start the daemon to reveal your 12-word recovery key.');
+      return;
+    }
+    setErrorMsg(null);
+    setRecoveryLoading(true);
+    try {
+      const res = await daemonApi.getRecoveryPhrase();
+      setRecoveryState({
+        actorId: res.actorId,
+        recoveryPhrase: res.recoveryPhrase,
+        publicKey: res.publicKey,
+      });
+      setRecoveryVisible(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load recovery key');
+    } finally {
+      setRecoveryLoading(false);
+    }
+  };
+
+  const handleCreateKeyAccount = async () => {
+    if (keyBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    if (!daemonOnline) {
+      setErrorMsg('Local daemon is offline — start the daemon to create a permanent account.');
+      return;
+    }
+    const raw = keyHandle.trim();
+    if (!raw) {
+      setErrorMsg('Choose a @handle for your permanent account.');
+      return;
+    }
+    const normalized = normalizeHandle(raw, 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      setErrorMsg(check.reason ?? 'Invalid @handle');
+      return;
+    }
+    setKeyBusy(true);
+    try {
+      const res = await daemonApi.registerKeyAccount({
+        handle: normalized,
+        ...(keyDisplayName.trim() ? { displayName: keyDisplayName.trim() } : {}),
+      });
+      await onAuthSessionChanged(res.session, res.self);
+      onOtpVerified(res.self);
+      clearSelfDraft();
+      setRecoveryState({
+        actorId: res.self.actorId,
+        recoveryPhrase: res.recoveryPhrase,
+        publicKey: res.publicKey,
+      });
+      setRecoveryVisible(true);
+      setKeyHandle('');
+      setKeyDisplayName('');
+      setKeyPanelOpen(false);
+      setOtpPanelOpen(false);
+      setAccountNotice(
+        `Permanent account created: ${res.self.handle} (${res.self.actorId}). Back up your 12-word recovery key!`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'That @handle is already taken. Choose a different @handle.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to create permanent account');
+      }
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleRestoreKeyAccount = async () => {
+    if (keyBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    if (!daemonOnline) {
+      setErrorMsg('Local daemon is offline — start the daemon to restore your permanent account.');
+      return;
+    }
+    const words = restorePhrase
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (words.length !== 12) {
+      setErrorMsg('Enter all 12 words of your recovery phrase separated by spaces.');
+      return;
+    }
+    const normalizedPhrase = words.join(' ');
+    setKeyBusy(true);
+    try {
+      const res = await daemonApi.loginWithRecoveryPhrase({ recoveryPhrase: normalizedPhrase });
+      await onAuthSessionChanged(res.session, res.self);
+      onOtpVerified(res.self);
+      clearSelfDraft();
+      setRecoveryState({
+        actorId: res.self.actorId,
+        recoveryPhrase: normalizedPhrase,
+        publicKey: res.publicKey,
+      });
+      setRecoveryVisible(false);
+      setRestorePhrase('');
+      setKeyPanelOpen(false);
+      setOtpPanelOpen(false);
+      setAccountNotice(`Restored permanent account: ${res.self.handle} (${res.self.actorId}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to restore account with recovery phrase');
+    } finally {
+      setKeyBusy(false);
+    }
   };
 
   const handleRequestOtp = async () => {
@@ -372,7 +552,10 @@ export function IdentityDrawer({
       const res = await daemonApi.logoutAccount();
       await onAuthSessionChanged(res.session);
       setSessionSubPanel('none');
-      setOtpPanelOpen(true);
+      setRecoveryVisible(false);
+      setRecoveryState(null);
+      setKeyPanelOpen(true);
+      setOtpPanelOpen(false);
       setAccountNotice('Logged off. Your saved accounts stay stored locally until you sign back in.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to log off');
@@ -391,7 +574,15 @@ export function IdentityDrawer({
       await onAuthSessionChanged(res.session, res.self);
       clearSelfDraft();
       setSessionSubPanel('none');
-      setOtpPanelOpen(!res.self.emailVerified);
+      setRecoveryVisible(false);
+      setRecoveryState(null);
+      const switchedVerified = Boolean(
+        res.self.emailVerified ||
+          res.session.activeUser?.authMethod === 'ed25519' ||
+          res.session.activeUser?.publicKey,
+      );
+      setKeyPanelOpen(!switchedVerified);
+      setOtpPanelOpen(false);
       setAccountNotice(`Switched active user to ${res.self.handle} (${res.self.actorId}).`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to switch user');
@@ -567,6 +758,35 @@ export function IdentityDrawer({
   };
 
   const savedAccounts = authSession?.savedAccounts ?? [];
+  const activeRecovery =
+    recoveryState && recoveryState.actorId === selfIdentity.actorId ? recoveryState : null;
+  const displayPublicKey = activePublicKey || activeRecovery?.publicKey;
+  const recoveryWords = activeRecovery?.recoveryPhrase
+    ? activeRecovery.recoveryPhrase.trim().split(/\s+/).filter(Boolean)
+    : [];
+
+  const renderHandleStatusPill = (rawValue: string, checkState: HandleCheckState) => {
+    if (rawValue.trim().length === 0) return null;
+    return (
+      <p
+        className={cn(
+          'font-mono-axiom text-[10px]',
+          checkState.checking
+            ? 'text-slate-400'
+            : checkState.result?.valid && checkState.result?.available
+              ? 'text-emerald-300'
+              : 'text-rose-300',
+        )}
+      >
+        {checkState.checking
+          ? `Checking ${checkState.handle}…`
+          : checkState.result?.valid && checkState.result?.available
+            ? `${checkState.result.normalizedHandle} is available`
+            : checkState.result?.reason ??
+              `${checkState.handle} is already taken — choose another @handle`}
+      </p>
+    );
+  };
 
   return (
     <motion.div
@@ -587,7 +807,7 @@ export function IdentityDrawer({
           >
             PERMANENT DKG IDENTITY
           </p>
-          <h2 className="text-sm font-bold text-white">Identity, 6-Digit Email OTP &amp; Friends</h2>
+          <h2 className="text-sm font-bold text-white">Identity, Recovery Key &amp; Friends</h2>
         </div>
         <button
           type="button"
@@ -623,7 +843,7 @@ export function IdentityDrawer({
             border: `1px solid ${
               !isSignedIn
                 ? 'rgba(251, 191, 36, 0.45)'
-                : isEmailVerified
+                : isPermanentVerified
                   ? 'rgba(52, 211, 153, 0.35)'
                   : 'rgba(255, 255, 255, 0.08)'
             }`,
@@ -647,19 +867,23 @@ export function IdentityDrawer({
                     </span>
                   </>
                 )}
-                {isSignedIn && isEmailVerified && (
+                {isSignedIn && isPermanentVerified && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
                     <BadgeCheck size={10} />
-                    <span>Permanent Verified</span>
+                    <span>{isEd25519 ? 'Permanent Key Verified' : 'Permanent Verified'}</span>
                   </span>
                 )}
               </div>
               <p className="mt-1 text-[10px] text-slate-400">
                 {!isSignedIn
-                  ? 'Sign in with your 6-digit email code or switch to a saved account.'
-                  : selfIdentity.email
-                    ? `${selfIdentity.email} · Stays signed in across restarts`
-                    : 'Local session · Stays signed in across restarts'}
+                  ? 'Create an instant permanent handle or restore with your 12-word recovery key.'
+                  : isEd25519
+                    ? selfIdentity.email
+                      ? `${selfIdentity.email} · Ed25519 permanent key`
+                      : 'Ed25519 permanent key · Stays signed in across restarts'
+                    : selfIdentity.email
+                      ? `${selfIdentity.email} · Stays signed in across restarts`
+                      : 'Local session · Stays signed in across restarts'}
               </p>
             </div>
 
@@ -676,7 +900,7 @@ export function IdentityDrawer({
             )}
           </div>
 
-          {/* Permanent DKG ID + 1-click Copy ID & Invite Card */}
+          {/* Permanent DKG ID + Key Fingerprint + 1-click Copy ID & Invite Card */}
           {isSignedIn && (
             <div className="mt-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2 rounded-xl bg-[#111216] px-2.5 py-1.5">
@@ -687,6 +911,11 @@ export function IdentityDrawer({
                   <p className="font-mono-axiom truncate text-[11px] text-slate-100">
                     {selfIdentity.actorId}
                   </p>
+                  {displayPublicKey && (
+                    <p className="font-mono-axiom mt-0.5 truncate text-[10px] text-emerald-300/85">
+                      Ed25519 Key: {displayPublicKey.slice(0, 16)}…
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -711,8 +940,31 @@ export function IdentityDrawer({
                   ) : (
                     <Copy size={11} />
                   )}
-                  <span>{copiedCard ? 'Copied Invite Card!' : 'Copy Invite Card'}</span>
+                  <span>{copiedCard ? 'Copied Invite Card!' : 'Copy Card'}</span>
                 </button>
+
+                {(isEd25519 || Boolean(displayPublicKey)) && (
+                  <button
+                    type="button"
+                    disabled={recoveryLoading}
+                    onClick={() => void handleToggleRecoveryKey()}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45',
+                      recoveryVisible
+                        ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                        : 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20',
+                    )}
+                  >
+                    {recoveryLoading ? (
+                      <Loader2 size={10} className="animate-spin" />
+                    ) : recoveryVisible ? (
+                      <EyeOff size={10} />
+                    ) : (
+                      <Eye size={10} />
+                    )}
+                    <span>{recoveryVisible ? 'Hide Recovery Key' : 'Show Recovery Key'}</span>
+                  </button>
+                )}
 
                 {savedAccounts.length > 0 && (
                   <button
@@ -748,6 +1000,58 @@ export function IdentityDrawer({
                   <span>Offline / Local Handle</span>
                 </button>
               </div>
+
+              {/* 12-Word Recovery Key Reveal Box */}
+              {recoveryVisible && recoveryWords.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-amber-400/40 bg-[#111216] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <KeyRound size={12} className="text-amber-300" />
+                      <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-amber-200">
+                        12-Word Recovery Key
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyRecoveryWords()}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 transition hover:bg-amber-300"
+                      >
+                        {copiedRecovery ? <Check size={10} /> : <Copy size={10} />}
+                        <span>{copiedRecovery ? 'Copied 12 Words!' : 'Copy 12 Words'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRecoveryVisible(false)}
+                        className="cursor-pointer rounded-lg px-2 py-1 text-[10px] font-semibold text-slate-400 hover:text-white"
+                      >
+                        Hide
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {recoveryWords.map((word, index) => (
+                      <div
+                        key={`${index}-${word}`}
+                        className="font-mono-axiom flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#17181f] px-2 py-1 text-[11px] text-white"
+                      >
+                        <span className="text-[9px] text-slate-500">{index + 1}.</span>
+                        <span className="truncate font-semibold">{word}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-200/90">
+                    <AlertTriangle size={12} className="mt-0.5 shrink-0 text-amber-300" />
+                    <span>
+                      Save these 12 words offline. They are the only way to restore your permanent{' '}
+                      <span className="font-mono-axiom text-white">{selfIdentity.handle}</span>{' '}
+                      identity on another device.
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -791,6 +1095,7 @@ export function IdentityDrawer({
               {savedAccounts.map((acc) => {
                 const isCurrent =
                   authSession?.authenticated && authSession.activeUser?.userId === acc.userId;
+                const accIsKey = acc.authMethod === 'ed25519' || Boolean(acc.publicKey);
                 return (
                   <div
                     key={acc.userId}
@@ -802,12 +1107,13 @@ export function IdentityDrawer({
                         <span className="font-mono-axiom text-[10px] text-slate-400">
                           {acc.handle}
                         </span>
-                        {acc.emailVerified && (
+                        {(acc.emailVerified || accIsKey) && (
                           <BadgeCheck size={11} className="shrink-0 text-emerald-400" />
                         )}
                       </p>
                       <p className="font-mono-axiom truncate text-[9px] text-slate-400">
-                        {acc.email ?? 'Offline local handle'} · {acc.actorId}
+                        {acc.email ?? (accIsKey ? 'Ed25519 Permanent Key' : 'Offline local handle')}{' '}
+                        · {acc.actorId}
                       </p>
                     </div>
                     <button
@@ -897,44 +1203,189 @@ export function IdentityDrawer({
           )}
         </section>
 
-        {/* 1-Step 6-Digit Email Code (Permanent ID & Handle) via OpenDKG Auth */}
+        {/* Primary Zero-Limit Auth Card: Ed25519 Permanent Account + 12-Word Recovery Key */}
         <section
           className="rounded-2xl p-3"
           style={{
             background: '#17181f',
             border: `1px solid ${
-              isEmailVerified && isSignedIn ? 'rgba(52, 211, 153, 0.3)' : `${modeTheme.accentHex}50`
+              isPermanentVerified ? 'rgba(52, 211, 153, 0.3)' : `${modeTheme.accentHex}55`
             }`,
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <ShieldCheck
+              <Sparkles
                 size={14}
-                className={isEmailVerified && isSignedIn ? 'text-emerald-400' : undefined}
-                style={
-                  !(isEmailVerified && isSignedIn) ? { color: modeTheme.accentHex } : undefined
-                }
+                className={isPermanentVerified ? 'text-emerald-400' : undefined}
+                style={!isPermanentVerified ? { color: modeTheme.accentHex } : undefined}
               />
               <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-white">
-                6-Digit Email Code (Permanent ID &amp; Handle)
+                Permanent OpenDKG Account (Zero Limits · Instant)
               </span>
             </div>
-            {isEmailVerified && isSignedIn && (
+            {isPermanentVerified && (
               <button
                 type="button"
-                onClick={() => setOtpPanelOpen((o) => !o)}
-                className="cursor-pointer rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
+                onClick={() => setKeyPanelOpen((o) => !o)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
               >
-                {otpPanelOpen ? 'Hide' : 'Switch / Add Email'}
+                <span>{keyPanelOpen ? 'Hide' : 'Create / Restore'}</span>
+                {keyPanelOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
               </button>
             )}
+          </div>
+
+          {(keyPanelOpen || !isPermanentVerified) && (
+            <div className="mt-2 space-y-2.5">
+              <p className="text-[10px] leading-relaxed text-slate-400">
+                No email or rate limits required. Generates a local Ed25519 keypair +{' '}
+                <span className="font-mono-axiom text-slate-200">12-word recovery key</span> to
+                claim your permanent <span className="font-mono-axiom text-slate-200">@handle</span>{' '}
+                &amp; <span className="font-mono-axiom text-slate-200">dkgm_u_...</span> ID
+                instantly.
+              </p>
+
+              {/* 2-Tab Switcher: Create Handle | Restore (12 Words) */}
+              <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.08] bg-[#111216] p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKeyTab('create');
+                    setErrorMsg(null);
+                  }}
+                  className={cn(
+                    'cursor-pointer rounded-lg py-1 text-[10px] font-bold transition',
+                    keyTab === 'create'
+                      ? 'bg-white text-slate-950'
+                      : 'text-slate-400 hover:text-white',
+                  )}
+                >
+                  Create Handle
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKeyTab('restore');
+                    setErrorMsg(null);
+                  }}
+                  className={cn(
+                    'cursor-pointer rounded-lg py-1 text-[10px] font-bold transition',
+                    keyTab === 'restore'
+                      ? 'bg-white text-slate-950'
+                      : 'text-slate-400 hover:text-white',
+                  )}
+                >
+                  Restore (12 Words)
+                </button>
+              </div>
+
+              {keyTab === 'create' && (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={keyHandle}
+                      onChange={(e) => {
+                        setKeyHandle(e.target.value);
+                        setErrorMsg(null);
+                      }}
+                      placeholder="@handle (e.g. @alice)"
+                      className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                      style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                    />
+                    <input
+                      type="text"
+                      value={keyDisplayName}
+                      onChange={(e) => setKeyDisplayName(e.target.value)}
+                      placeholder="Display Name (optional)"
+                      className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                      style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                    />
+                  </div>
+
+                  {renderHandleStatusPill(keyHandle, keyHandleCheck)}
+
+                  <button
+                    type="button"
+                    disabled={keyBusy || !keyHandle.trim() || !daemonOnline}
+                    onClick={() => void handleCreateKeyAccount()}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                    style={{
+                      background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                    }}
+                  >
+                    {keyBusy ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <KeyRound size={12} />
+                    )}
+                    <span>{keyBusy ? 'Creating Account…' : 'Create Permanent Account'}</span>
+                  </button>
+                </div>
+              )}
+
+              {keyTab === 'restore' && (
+                <div className="space-y-1.5">
+                  <textarea
+                    rows={3}
+                    value={restorePhrase}
+                    onChange={(e) => {
+                      setRestorePhrase(e.target.value);
+                      setErrorMsg(null);
+                    }}
+                    placeholder="Enter your 12-word recovery phrase..."
+                    className="font-mono-axiom w-full resize-none rounded-xl bg-[#111216] px-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                  <button
+                    type="button"
+                    disabled={keyBusy || !restorePhrase.trim() || !daemonOnline}
+                    onClick={() => void handleRestoreKeyAccount()}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-400 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {keyBusy ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <KeyRound size={12} />
+                    )}
+                    <span>{keyBusy ? 'Restoring Account…' : 'Restore Permanent Account'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Optional Secondary Backup: 6-Digit Email Code */}
+        <section
+          className="rounded-2xl p-3"
+          style={{
+            background: '#17181f',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck size={14} className="text-slate-400" />
+              <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                6-Digit Email Code (Optional Backup)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOtpPanelOpen((o) => !o)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.12] hover:text-white"
+            >
+              <span>{otpPanelOpen ? 'Hide' : 'Show 6-Digit Email Code (Optional Backup)'}</span>
+              {otpPanelOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            </button>
           </div>
 
           {otpPanelOpen && (
             <div className="mt-2 space-y-2">
               <p className="text-[10px] leading-relaxed text-slate-400">
-                Works with any email (Gmail, Outlook, Proton, iCloud, company email) via{' '}
+                Optional email sign-in via{' '}
                 <span className="font-mono-axiom text-slate-200">auth.opendkg.org</span>. Binds a
                 permanent <span className="font-mono-axiom text-slate-200">@handle</span> &amp;{' '}
                 <span className="font-mono-axiom text-slate-200">dkgm_u_...</span> ID to your email.
@@ -977,34 +1428,13 @@ export function IdentityDrawer({
                 </div>
 
                 {/* Live @handle check hint */}
-                {otpHandle.trim().length > 0 && (
-                  <p
-                    className={cn(
-                      'font-mono-axiom text-[10px]',
-                      handleCheck.checking
-                        ? 'text-slate-400'
-                        : handleCheck.result?.valid && handleCheck.result?.available
-                          ? 'text-emerald-300'
-                          : 'text-rose-300',
-                    )}
-                  >
-                    {handleCheck.checking
-                      ? `Checking ${handleCheck.handle}…`
-                      : handleCheck.result?.valid && handleCheck.result?.available
-                        ? `${handleCheck.result.normalizedHandle} is available`
-                        : handleCheck.result?.reason ??
-                          `${handleCheck.handle} is already taken — choose another @handle`}
-                  </p>
-                )}
+                {renderHandleStatusPill(otpHandle, handleCheck)}
 
                 <button
                   type="button"
                   disabled={otpRequestBusy || otpVerifyBusy || !otpEmail.trim() || !daemonOnline}
                   onClick={() => void handleRequestOtp()}
-                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
-                  style={{
-                    background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-                  }}
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white/[0.12] py-1.5 text-[11px] font-bold text-white transition hover:bg-white/[0.18] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {otpRequestBusy ? (
                     <Loader2 size={12} className="animate-spin" />
