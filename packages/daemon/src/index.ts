@@ -13,6 +13,10 @@ export * from './mail.js';
 export * from './otp.js';
 export * from './sandbox.js';
 export * from './security/blackbox.js';
+export * from './harnesses.js';
+export * from './mcp/server.js';
+export * from './updater.js';
+export * from './wiki.js';
 export * from './server.js';
 
 async function main(): Promise<void> {

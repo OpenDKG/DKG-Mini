@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
-import { URL } from 'node:url';
+import { URL, fileURLToPath } from 'node:url';
 import {
   AddContactRequestSchema,
   AgentHandoffPayloadSchema,
@@ -23,6 +23,7 @@ import {
   UpdateContactRequestSchema,
   UpdateItemRequestSchema,
   UpdateTeamRequestSchema,
+  WorkspaceItemSchema,
   WorkspaceModeSchema,
   encodeInviteCard,
   type CreateItemRequest,
@@ -31,14 +32,16 @@ import {
   type GuardSource,
   type RecipientRef,
   type TrustLevel,
+  type WorkspaceItem,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
 import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
-import { DaemonStore } from './db.js';
+import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
+import { detectHarnesses } from './harnesses.js';
 import {
   ConnectEmailAccountSchema,
   EmailService,
@@ -49,7 +52,15 @@ import {
   type ImapFactory,
   type SmtpFactory,
 } from './mail.js';
-import { OtpError, OtpService, RequestOtpSchema, VerifyOtpSchema } from './otp.js';
+import { DkgMiniMcpServer } from './mcp/server.js';
+import {
+  OtpError,
+  OtpService,
+  RequestLoginOtpSchema,
+  RequestOtpSchema,
+  VerifyLoginOtpSchema,
+  VerifyOtpSchema,
+} from './otp.js';
 import {
   StagingValidationError,
   ensureCapturesDir,
@@ -66,6 +77,8 @@ import {
   maxFindingSeverity,
   sanitizeUntrustedContext,
 } from './security/blackbox.js';
+import { UpdateChecker, type UpdateStatus as CheckerUpdateStatus } from './updater.js';
+import { DkgWikiBridge } from './wiki.js';
 import { WsHub } from './ws.js';
 
 const UpdateSelfSchema = z.object({
@@ -131,6 +144,54 @@ const AddTeamMemberSchema = z.object({
   actorId: z.string().min(1),
 });
 
+const RegisterAccountSchema = z.object({
+  handle: z.string().trim().min(2).max(64),
+  displayName: z.string().trim().min(1).max(64),
+  email: z.string().trim().email().or(z.literal('')).optional(),
+});
+
+const SwitchAccountSchema = z.object({
+  userIdOrHandle: z.string().trim().min(1),
+});
+
+const UpdateCheckSchema = z.object({
+  force: z.boolean().optional(),
+});
+
+const UpdateDismissSchema = z.object({
+  version: z.string().trim().min(1).optional(),
+});
+
+const UpdateCheckerSettingsSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    checkForUpdates: z.boolean().optional(),
+  })
+  .refine((v) => v.enabled !== undefined || v.checkForUpdates !== undefined, {
+    message: 'Either enabled or checkForUpdates boolean is required',
+  });
+
+const UpdateWikiSettingsSchema = z.object({
+  url: z.string().trim().min(1).optional(),
+  token: z.string().optional(),
+  clearToken: z.boolean().optional(),
+});
+
+const WikiPromoteSchema = z
+  .object({
+    itemId: z.string().trim().min(1).optional(),
+    title: z.string().trim().min(1).max(200).optional(),
+    body: z.string().optional(),
+    mode: WorkspaceModeSchema.optional(),
+    workspaceId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    moduleId: z.string().nullable().optional(),
+    status: z.string().trim().min(1).optional(),
+  })
+  .refine((v) => Boolean(v.itemId || v.title), {
+    message: 'Either itemId or title is required',
+  });
+
 export interface CreateDaemonAppOptions {
   config?: DaemonConfig;
   dataDir?: string;
@@ -154,9 +215,44 @@ export interface DaemonApp {
   scheduler: ReminderScheduler;
   emailService: EmailService;
   otpService: OtpService;
+  mcpServer: DkgMiniMcpServer;
+  updateChecker: UpdateChecker;
+  wikiBridge: DkgWikiBridge;
   server: http.Server;
   listen: () => Promise<{ host: string; port: number }>;
   close: () => Promise<void>;
+}
+
+function readDaemonPackageVersion(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, '..', 'package.json'),
+    path.resolve(here, '..', '..', '..', 'package.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8');
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return '0.2.0';
+}
+
+function formatUpdateStatusResponse(status: CheckerUpdateStatus) {
+  const releaseNotesText =
+    status.notes.length > 0 ? status.notes.map((line) => `- ${line}`).join('\n') : undefined;
+  return {
+    ...status,
+    checkForUpdates: status.enabled,
+    ...(status.summary ? { summaryText: status.summary } : {}),
+    ...(releaseNotesText ? { releaseNotesText } : {}),
+    lastCheckSucceeded: !status.error,
+  };
 }
 
 class HttpError extends Error {
@@ -369,6 +465,30 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     broadcast,
   });
 
+  const daemonVersion = readDaemonPackageVersion();
+
+  const mcpServer = new DkgMiniMcpServer({
+    store,
+    config,
+    guard,
+    antiSpam,
+    broadcast,
+    onItemCreated: (item) => dkg.publishItem(item),
+    onHandoffCreated: (item) => runnerRef.startRun(item, { bypassApproval: false }),
+  });
+
+  const updateChecker = new UpdateChecker({
+    store,
+    currentVersion: daemonVersion,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
+  });
+
+  const wikiBridge = new DkgWikiBridge({
+    store,
+    dataDir,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
+  });
+
   const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
     const expected = config.deviceBearerToken;
     if (!expected) return true;
@@ -406,7 +526,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           ok: true,
           service: '@dkg-mini/daemon',
-          version: '0.2.0',
+          version: daemonVersion,
           uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
           dkgConnected: dkgStatus.connected,
           authRequired: Boolean(config.deviceBearerToken),
@@ -425,8 +545,12 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             error: url.searchParams.get('error') ?? undefined,
             errorDescription: url.searchParams.get('error_description') ?? undefined,
           });
-          void result;
-          sendHtml(res, 200, renderOAuthResultPage(true, 'Email connected to DKG Mini! You can close this browser tab.'));
+          const message = result.account.email
+            ? `Email connected to DKG Mini! Connected ${result.account.email} (Mail & Account ready). You can close this browser tab.`
+            : result.session?.activeUser
+              ? `Signed in to DKG Mini as ${result.session.activeUser.handle}. You can close this browser tab.`
+              : 'Email connected to DKG Mini! You can close this browser tab.';
+          sendHtml(res, 200, renderOAuthResultPage(true, message));
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           sendHtml(res, err instanceof MailError ? err.status : 400, renderOAuthResultPage(false, message));
@@ -434,8 +558,120 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
-      if (pathname.startsWith('/api/') && !isAuthorized(req, url, false)) {
+      if ((pathname.startsWith('/api/') || pathname === '/mcp') && !isAuthorized(req, url, false)) {
         sendJson(res, 401, { error: 'Unauthorized: missing or invalid bearer token' });
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // MCP Server & AI Coding Harness Discovery
+      // -----------------------------------------------------------------------
+      if (method === 'POST' && pathname === '/mcp') {
+        const rawBody = await readJsonBody(req);
+        const reply = await mcpServer.handleJsonRpcRequest(rawBody);
+        if (reply === null) {
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
+        sendJson(res, 200, reply);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mcp/info') {
+        sendJson(res, 200, mcpServer.getInfo(resolveOAuthBaseUrl(req)));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/harnesses') {
+        const report = await detectHarnesses({
+          baseUrl: resolveOAuthBaseUrl(req),
+          fetchFn: options.fetchFn as typeof fetch | undefined,
+        });
+        sendJson(res, 200, report);
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Auth Session, Persistent Accounts & Email OTP Login
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/auth/session') {
+        sendJson(res, 200, store.getSessionState());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/register') {
+        const rawBody = await readJsonBody(req);
+        const input = RegisterAccountSchema.parse(rawBody);
+        const session = store.registerUserAccount({
+          handle: input.handle,
+          displayName: input.displayName,
+          ...(input.email ? { email: input.email } : {}),
+        });
+        const self = store.getSelfIdentity();
+        broadcast({ type: 'identity_updated', self });
+        broadcast({
+          type: 'auth_session_changed',
+          authenticated: session.authenticated,
+          ...(session.activeUser
+            ? { userId: session.activeUser.userId, handle: session.activeUser.handle }
+            : {}),
+        });
+        sendJson(res, 201, {
+          session,
+          self,
+          inviteCard: encodeInviteCard(self),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/login/request-otp') {
+        const rawBody = await readJsonBody(req);
+        const input = RequestLoginOtpSchema.parse(rawBody);
+        const result = await otpService.requestLoginOtp(input);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/login/verify-otp') {
+        const rawBody = await readJsonBody(req);
+        const input = VerifyLoginOtpSchema.parse(rawBody);
+        const result = otpService.verifyLoginOtp(input);
+        sendJson(res, 200, {
+          ...result,
+          inviteCard: encodeInviteCard(result.self),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/switch') {
+        const rawBody = await readJsonBody(req);
+        const input = SwitchAccountSchema.parse(rawBody);
+        const session = store.switchUserAccount(input.userIdOrHandle);
+        const self = store.getSelfIdentity();
+        broadcast({ type: 'identity_updated', self });
+        broadcast({
+          type: 'auth_session_changed',
+          authenticated: session.authenticated,
+          ...(session.activeUser
+            ? { userId: session.activeUser.userId, handle: session.activeUser.handle }
+            : {}),
+        });
+        sendJson(res, 200, {
+          session,
+          self,
+          inviteCard: encodeInviteCard(self),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/logout') {
+        const session = store.logoutSession();
+        broadcast({
+          type: 'auth_session_changed',
+          authenticated: false,
+        });
+        sendJson(res, 200, { session });
         return;
       }
 
@@ -1412,10 +1648,103 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      // -----------------------------------------------------------------------
+      // v1.0 Axiom-style GitHub Release Updater
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/updates/status') {
+        sendJson(res, 200, formatUpdateStatusResponse(updateChecker.getStatus()));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/updates/check') {
+        const rawBody = await readJsonBody(req);
+        const input = UpdateCheckSchema.parse(rawBody);
+        const status = await updateChecker.checkForUpdates(input.force ?? true);
+        sendJson(res, 200, formatUpdateStatusResponse(status));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/updates/dismiss') {
+        const rawBody = await readJsonBody(req);
+        const input = UpdateDismissSchema.parse(rawBody);
+        const targetVersion = input.version ?? updateChecker.getStatus().latestVersion;
+        if (!targetVersion) {
+          throw new HttpError(400, 'Missing version to dismiss');
+        }
+        const status = updateChecker.dismissVersion(targetVersion);
+        sendJson(res, 200, formatUpdateStatusResponse(status));
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/updates/settings') {
+        const rawBody = await readJsonBody(req);
+        const input = UpdateCheckerSettingsSchema.parse(rawBody);
+        const enabled = input.enabled ?? input.checkForUpdates!;
+        const status = updateChecker.setEnabled(enabled);
+        sendJson(res, 200, formatUpdateStatusResponse(status));
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // v1.0 DKG-Wiki Advanced Mode Bridge
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/wiki/status') {
+        const status = await wikiBridge.getStatus();
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/wiki/settings') {
+        const rawBody = await readJsonBody(req);
+        const input = UpdateWikiSettingsSchema.parse(rawBody);
+        const status = await wikiBridge.updateSettings(input);
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/wiki/promote') {
+        const rawBody = await readJsonBody(req);
+        const input = WikiPromoteSchema.parse(rawBody);
+        let item: WorkspaceItem;
+        if (input.itemId) {
+          const existing = store.getItemById(input.itemId);
+          if (!existing) throw new HttpError(404, `Item ${input.itemId} not found`);
+          item = existing;
+        } else {
+          const now = new Date().toISOString();
+          const self = store.getSelfIdentity();
+          item = WorkspaceItemSchema.parse({
+            id: `wiki_adhoc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            mode: input.mode ?? 'note',
+            title: input.title!,
+            body: input.body ?? '',
+            status: 'active',
+            senderId: self.actorId,
+            senderHandle: self.handle,
+            senderKind: self.kind,
+            visibility: 'private',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        const result = await wikiBridge.promoteItemToWiki(item, {
+          workspaceId: input.workspaceId,
+          projectId: input.projectId,
+          moduleId: input.moduleId,
+          status: input.status,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
       if (err instanceof HttpError || err instanceof MailError || err instanceof OtpError) {
         sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err instanceof AccountConflictError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
         return;
       }
       if (err instanceof StagingValidationError) {
@@ -1494,6 +1823,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     scheduler,
     emailService,
     otpService,
+    mcpServer,
+    updateChecker,
+    wikiBridge,
     server,
     listen,
     close,
