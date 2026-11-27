@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -100,18 +102,11 @@ import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
 import { ModeBar } from './components/workspace/ModeBar';
 import { MagicInput } from './components/workspace/MagicInput';
-import { DropShelf } from './components/workspace/DropShelf';
 import { ClipboardChip } from './components/workspace/ClipboardChip';
 import { ContextMenu, type ContextMenuState } from './components/workspace/ContextMenu';
 import { NoteWorkspace } from './components/workspace/NoteWorkspace';
-import { StickyWorkspace } from './components/workspace/StickyWorkspace';
-import { ReminderWorkspace } from './components/workspace/ReminderWorkspace';
-import { PlanWorkspace } from './components/workspace/PlanWorkspace';
-import { MessageWorkspace, type MessageWorkspaceTab } from './components/workspace/MessageWorkspace';
-import { HandoffWorkspace, type HandoffLogLine } from './components/workspace/HandoffWorkspace';
-import { IdentityDrawer } from './components/workspace/IdentityDrawer';
-import { CommandPalette } from './components/workspace/CommandPalette';
-import { SettingsModal } from './components/workspace/SettingsModal';
+import type { MessageWorkspaceTab } from './components/workspace/MessageWorkspace';
+import type { HandoffLogLine } from './components/workspace/HandoffWorkspace';
 import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipientPicker';
 import {
   AreaSelectionOverlay,
@@ -119,6 +114,34 @@ import {
   formatRecTime,
   type CapturePillMode,
 } from './components/capture/CaptureControls';
+
+const DropShelf = lazy(() =>
+  import('./components/workspace/DropShelf').then((m) => ({ default: m.DropShelf })),
+);
+const StickyWorkspace = lazy(() =>
+  import('./components/workspace/StickyWorkspace').then((m) => ({ default: m.StickyWorkspace })),
+);
+const ReminderWorkspace = lazy(() =>
+  import('./components/workspace/ReminderWorkspace').then((m) => ({ default: m.ReminderWorkspace })),
+);
+const PlanWorkspace = lazy(() =>
+  import('./components/workspace/PlanWorkspace').then((m) => ({ default: m.PlanWorkspace })),
+);
+const MessageWorkspace = lazy(() =>
+  import('./components/workspace/MessageWorkspace').then((m) => ({ default: m.MessageWorkspace })),
+);
+const HandoffWorkspace = lazy(() =>
+  import('./components/workspace/HandoffWorkspace').then((m) => ({ default: m.HandoffWorkspace })),
+);
+const IdentityDrawer = lazy(() =>
+  import('./components/workspace/IdentityDrawer').then((m) => ({ default: m.IdentityDrawer })),
+);
+const CommandPalette = lazy(() =>
+  import('./components/workspace/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/workspace/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
 
 async function blobToBase64(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
@@ -2543,15 +2566,16 @@ export function App() {
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
                 <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
-                  <AnimatePresence mode="wait">
-                    <motion.div
-                      key={activeMode}
-                      initial={{ opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -6 }}
-                      transition={SPRING_COZY}
-                    >
-                      {activeMode === 'note' && (
+                  <Suspense fallback={null}>
+                    <AnimatePresence mode="wait">
+                      <motion.div
+                        key={activeMode}
+                        initial={{ opacity: 0, y: 8 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -6 }}
+                        transition={SPRING_COZY}
+                      >
+                        {activeMode === 'note' && (
                         <NoteWorkspace
                           items={modeItems}
                           selfIdentity={selfIdentity}
@@ -2668,7 +2692,8 @@ export function App() {
                         />
                       )}
                     </motion.div>
-                  </AnimatePresence>
+                    </AnimatePresence>
+                  </Suspense>
                 </div>
 
                 {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
@@ -2684,27 +2709,29 @@ export function App() {
                     onPopoverOpenChange={setAnyPopoverOpen}
                   />
 
-                  <AnimatePresence>
-                    {dropShelfOpen && (
-                      <DropShelf
-                        open={dropShelfOpen}
-                        activeMode={activeMode}
-                        daemonOnline={daemonOnline}
-                        customization={customization}
-                        stagedAttachments={stagedAttachments}
-                        attachedIds={attachedIds}
-                        incomingFiles={incomingDropFiles}
-                        onClearIncomingFiles={() => setIncomingDropFiles([])}
-                        onStagedChange={setStagedAttachments}
-                        onToggleAttach={(id) =>
-                          setAttachedIds((prev) =>
-                            prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-                          )
-                        }
-                        onClose={() => setDropShelfOpen(false)}
-                      />
-                    )}
-                  </AnimatePresence>
+                  <Suspense fallback={null}>
+                    <AnimatePresence>
+                      {dropShelfOpen && (
+                        <DropShelf
+                          open={dropShelfOpen}
+                          activeMode={activeMode}
+                          daemonOnline={daemonOnline}
+                          customization={customization}
+                          stagedAttachments={stagedAttachments}
+                          attachedIds={attachedIds}
+                          incomingFiles={incomingDropFiles}
+                          onClearIncomingFiles={() => setIncomingDropFiles([])}
+                          onStagedChange={setStagedAttachments}
+                          onToggleAttach={(id) =>
+                            setAttachedIds((prev) =>
+                              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                            )
+                          }
+                          onClose={() => setDropShelfOpen(false)}
+                        />
+                      )}
+                    </AnimatePresence>
+                  </Suspense>
 
                   <MagicInput
                     activeMode={activeMode}
@@ -2764,8 +2791,9 @@ export function App() {
                 )}
 
                 {/* Overlays: Identity Drawer, Command Palette, Settings Modal */}
-                <AnimatePresence>
-                  {identityOpen && (
+                <Suspense fallback={null}>
+                  <AnimatePresence>
+                    {identityOpen && (
                     <IdentityDrawer
                       open={identityOpen}
                       activeMode={activeMode}
@@ -2941,6 +2969,7 @@ export function App() {
                     />
                   )}
                 </AnimatePresence>
+                </Suspense>
               </motion.main>
             )}
           </AnimatePresence>
