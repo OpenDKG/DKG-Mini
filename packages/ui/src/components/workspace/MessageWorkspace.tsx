@@ -28,11 +28,14 @@ import {
   type EmailAccountStatus,
   type EmailMessage,
   type EmailProviderPreset,
+  type OAuthCapabilities,
+  type OAuthEmailProvider,
   type RecipientRef,
   type WorkspaceItem,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { usePersistedDraft, useSessionSecretDraft } from '../../lib/drafts';
+import { openExternalUrl } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
@@ -241,6 +244,106 @@ export function MessageWorkspace({
     } finally {
       setConnecting(false);
     }
+  };
+
+  // OAuth 2.0 PKCE (Connect with Google / Microsoft)
+  const [oauthProviders, setOauthProviders] = useState<OAuthCapabilities | null>(null);
+  const [oauthWait, setOauthWait] = useState<{ provider: OAuthEmailProvider; authUrl: string } | null>(
+    null,
+  );
+  const [oauthBusy, setOauthBusy] = useState<OAuthEmailProvider | null>(null);
+  const [setupProvider, setSetupProvider] = useState<OAuthEmailProvider | null>(null);
+  const [customClientId, setCustomClientId] = usePersistedDraft('mail:oauth-client-id', '');
+  const [customClientSecret, setCustomClientSecret] = useSessionSecretDraft('mail:oauth-client-secret');
+  const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const oauthPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopOAuthPolling = useCallback(() => {
+    if (oauthPollRef.current) {
+      clearInterval(oauthPollRef.current);
+      oauthPollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => stopOAuthPolling, [stopOAuthPolling]);
+
+  useEffect(() => {
+    if (!daemonOnline || account.connected) return;
+    let cancelled = false;
+    void daemonApi
+      .getMailOAuthStatus()
+      .then((res) => {
+        if (!cancelled) setOauthProviders(res.providers);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline, account.connected]);
+
+  const handleStartOAuth = async (target: OAuthEmailProvider) => {
+    if (!daemonOnline) {
+      setMailError('Start the local daemon to connect with Google / Microsoft.');
+      return;
+    }
+    const clientId = customClientId.trim();
+    if (!oauthProviders?.[target]?.configured && !clientId) {
+      setSetupProvider(target);
+      return;
+    }
+    setMailError(null);
+    setMailNotice(null);
+    setOauthBusy(target);
+    stopOAuthPolling();
+    try {
+      const res = await daemonApi.startMailOAuth({
+        provider: target,
+        clientId: clientId || undefined,
+        clientSecret: customClientSecret.trim() || undefined,
+        openBrowser: false,
+      });
+      const opened = await openExternalUrl(res.authUrl).catch(() => false);
+      if (!opened && typeof window !== 'undefined') window.open(res.authUrl, '_blank', 'noopener');
+      setOauthWait({ provider: target, authUrl: res.authUrl });
+      setSetupProvider(null);
+      const startedAt = Date.now();
+      oauthPollRef.current = setInterval(() => {
+        if (Date.now() - startedAt > 90_000) {
+          stopOAuthPolling();
+          setOauthWait(null);
+          setMailError('Browser sign-in timed out. Click Connect again to retry.');
+          return;
+        }
+        void daemonApi
+          .getMailAccount()
+          .then(async (acc) => {
+            if (!acc.connected) return;
+            stopOAuthPolling();
+            setOauthWait(null);
+            setAccount(acc);
+            onMailAccountChange?.(acc);
+            const msgs = await daemonApi.getMailMessages().catch(() => []);
+            setEmails(msgs);
+            setMailNotice(`Connected ${acc.email ?? 'account'} with OAuth 2.0 & synced inbox.`);
+          })
+          .catch(() => {});
+      }, 1500);
+    } catch (err) {
+      setMailError(err instanceof Error ? err.message : 'Failed to start OAuth sign-in');
+    } finally {
+      setOauthBusy(null);
+    }
+  };
+
+  const handleCancelOAuth = () => {
+    stopOAuthPolling();
+    setOauthWait(null);
+  };
+
+  const handleCopyRedirect = async (uri: string) => {
+    await navigator.clipboard?.writeText(uri).catch(() => {});
+    setCopiedRedirect(true);
+    setTimeout(() => setCopiedRedirect(false), 1800);
   };
 
   const handleSyncMail = async () => {
@@ -472,6 +575,137 @@ export function MessageWorkspace({
           )}
 
           {!account.connected ? (
+            <>
+            <div
+              className="rounded-2xl p-3.5"
+              style={{
+                background: '#17181f',
+                border: `1px solid ${theme.accentHex}45`,
+              }}
+            >
+              <p
+                className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em]"
+                style={{ color: theme.accentHex }}
+              >
+                ONE-CLICK SIGN-IN · OAUTH 2.0 PKCE
+              </p>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('google')}
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-white px-2 py-2.5 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <svg width="15" height="15" viewBox="0 0 48 48" aria-hidden="true">
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                  </svg>
+                  <span>Connect with Google</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('microsoft')}
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-white px-2 py-2.5 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <svg width="15" height="15" viewBox="0 0 23 23" aria-hidden="true">
+                    <path fill="#F25022" d="M1 1h10v10H1z" />
+                    <path fill="#7FBA00" d="M12 1h10v10H12z" />
+                    <path fill="#00A4EF" d="M1 12h10v10H1z" />
+                    <path fill="#FFB900" d="M12 12h10v10H12z" />
+                  </svg>
+                  <span>Connect with Microsoft</span>
+                </button>
+              </div>
+
+              {oauthWait && (
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-sky-500/12 px-2.5 py-2 text-[11px] text-sky-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Loader2 size={12} className="animate-spin" />
+                    <span>Waiting for browser sign-in…</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl(oauthWait.authUrl)}
+                      className="cursor-pointer font-semibold underline hover:text-white"
+                    >
+                      Re-open Browser
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCancelOAuth}
+                      className="cursor-pointer font-semibold text-slate-300 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                </div>
+              )}
+
+              {setupProvider && (
+                <div className="mt-2 space-y-1.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
+                  <p className="text-[11px] font-bold text-white">
+                    Desktop OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
+                  </p>
+                  <p className="text-[10px] leading-relaxed text-slate-400">
+                    Create a Desktop / public-client OAuth app and add this redirect URI, then paste
+                    its Client ID below.
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <code className="font-mono-axiom min-w-0 flex-1 truncate rounded-lg bg-[#17181f] px-2 py-1 text-[10px] text-slate-200">
+                      {oauthProviders?.[setupProvider]?.redirectUri ??
+                        'http://127.0.0.1:43110/api/mail/oauth/callback'}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyRedirect(
+                          oauthProviders?.[setupProvider]?.redirectUri ??
+                            'http://127.0.0.1:43110/api/mail/oauth/callback',
+                        )
+                      }
+                      aria-label="Copy redirect URI"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                    >
+                      <span>{copiedRedirect ? 'Copied!' : 'Copy'}</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={customClientId}
+                    onChange={(e) => setCustomClientId(e.target.value)}
+                    placeholder="Client ID"
+                    className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                  <input
+                    type="password"
+                    value={customClientSecret}
+                    onChange={(e) => setCustomClientSecret(e.target.value)}
+                    placeholder="Client Secret (optional)"
+                    className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                  <button
+                    type="button"
+                    disabled={customClientId.trim().length < 4 || oauthBusy !== null}
+                    onClick={() => void handleStartOAuth(setupProvider)}
+                    className="flex w-full cursor-pointer items-center justify-center rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    Save &amp; Continue in Browser
+                  </button>
+                </div>
+              )}
+
+              <div className="mt-3 flex items-center gap-2 text-[10px] text-slate-500">
+                <span className="h-px flex-1 bg-white/[0.08]" />
+                <span>or connect with App Password / IMAP</span>
+                <span className="h-px flex-1 bg-white/[0.08]" />
+              </div>
+            </div>
             <form
               onSubmit={(e) => void handleConnectEmail(e)}
               className="rounded-2xl p-3.5"
@@ -520,6 +754,12 @@ export function MessageWorkspace({
               <p className="mt-2 text-[10px] leading-relaxed text-slate-400">
                 {PROVIDER_DEFAULTS[provider].hint}
               </p>
+              {provider === 'gmail' && (
+                <p className="mt-1.5 rounded-xl border border-amber-400/35 bg-amber-500/12 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200">
+                  Gmail classic login requires a 16-character Google App Password (regular Gmail
+                  passwords are rejected by Google) — or use Connect with Google above.
+                </p>
+              )}
 
               <div className="mt-2.5 space-y-2">
                 <input
@@ -633,6 +873,7 @@ export function MessageWorkspace({
                 </p>
               )}
             </form>
+            </>
           ) : (
             <>
               {/* Connected Email Header */}
@@ -656,6 +897,12 @@ export function MessageWorkspace({
                       ? ` · synced ${new Date(account.lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
                       : ''}
                   </p>
+                  {account.authMethod === 'oauth2' && (
+                    <span className="font-mono-axiom mt-1 inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
+                      <ShieldCheck size={10} />
+                      OAuth 2.0 · {account.oauthProvider === 'microsoft' ? 'Microsoft' : 'Google'}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">

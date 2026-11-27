@@ -18,6 +18,8 @@ import type {
   HandoffRun,
   InboxAckRequest,
   OffboardContactRequest,
+  OAuthCapabilities,
+  OAuthEmailProvider,
   OtpRequestResponse,
   ParseIntentRequest,
   ParseIntentResult,
@@ -280,6 +282,42 @@ export const daemonApi = {
       method: 'POST',
       body: JSON.stringify({ uri, trustLevel }),
     }),
+
+  importContactCard: (
+    uri: string,
+    options: {
+      trustLevel?: 'trusted' | 'known' | 'external';
+      autoAcceptHandoffs?: boolean;
+      handle?: string;
+      displayName?: string;
+    } = {},
+  ) =>
+    apiFetch<{ contact: ActorIdentity }>('/api/contacts/import-card', {
+      method: 'POST',
+      body: JSON.stringify({
+        uri,
+        trustLevel: options.trustLevel ?? 'known',
+        ...(options.autoAcceptHandoffs !== undefined
+          ? { autoAcceptHandoffs: options.autoAcceptHandoffs }
+          : {}),
+        ...(options.handle ? { handle: options.handle } : {}),
+        ...(options.displayName ? { displayName: options.displayName } : {}),
+      }),
+    }),
+
+  getMailOAuthStatus: () =>
+    apiFetch<{ providers: OAuthCapabilities }>('/api/mail/oauth/status'),
+
+  startMailOAuth: (payload: {
+    provider: OAuthEmailProvider;
+    clientId?: string;
+    clientSecret?: string;
+    openBrowser?: boolean;
+  }) =>
+    apiFetch<{ state: string; authUrl: string; redirectUri: string; provider: OAuthEmailProvider }>(
+      '/api/mail/oauth/start',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   deleteContact: (actorId: string) =>
     apiFetch<void>(`/api/contacts/${encodeURIComponent(actorId)}`, {
