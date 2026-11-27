@@ -226,7 +226,7 @@ export function SettingsModal({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       onClick={onClose}
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-md"
+      className="absolute inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm"
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 8 }}
@@ -234,7 +234,7 @@ export function SettingsModal({
         exit={{ opacity: 0, scale: 0.94, y: 8 }}
         transition={SPRING_COZY}
         onClick={(e) => e.stopPropagation()}
-        className="cozy-scroll max-h-[90%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl backdrop-blur-2xl"
+        className="cozy-scroll max-h-[90%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl"
         style={{
           background: 'rgba(10, 12, 22, 0.98)',
           border: `1px solid ${modeTheme.accentHex}60`,

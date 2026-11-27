@@ -33,7 +33,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
-import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
 interface IdentityDrawerProps {
@@ -333,7 +333,7 @@ export function IdentityDrawer({
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="absolute inset-0 z-40 flex flex-col backdrop-blur-2xl"
+      className="absolute inset-0 z-40 flex flex-col"
       style={{
         background: '#111216',
       }}
@@ -842,10 +842,8 @@ export function IdentityDrawer({
           {/* Contacts list */}
           <div className="mt-3 flex flex-col gap-1.5">
             {contacts.map((c) => (
-              <motion.div
+              <div
                 key={c.actorId}
-                layout
-                transition={SPRING_COZY}
                 className="flex items-center justify-between rounded-xl bg-[#111216] px-2.5 py-1.5"
               >
                 <div className="flex min-w-0 items-center gap-2">
@@ -897,7 +895,7 @@ export function IdentityDrawer({
                     <Trash2 size={12} />
                   </button>
                 </div>
-              </motion.div>
+              </div>
             ))}
           </div>
         </section>

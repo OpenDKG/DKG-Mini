@@ -214,7 +214,7 @@ export function EdgePill({
         whileHover={{ scale: 1.09 }}
         whileTap={{ scale: 0.94 }}
         transition={SPRING_COZY}
-        className="select-none-chrome group relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center overflow-visible backdrop-blur-2xl cozy-morph focus:outline-none"
+        className="select-none-chrome group relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center overflow-visible cozy-morph focus:outline-none"
         style={{
           ...shapeStyle,
           background: `radial-gradient(circle at 32% 28%, ${modeTheme.accentHex}30, #111216 74%)`,
@@ -300,7 +300,7 @@ export function EdgePill({
         exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
         transition={SPRING_COZY}
         className={cn(
-          'select-none-chrome relative flex h-[144px] w-[132px] cursor-grab flex-col items-center justify-between p-2.5 text-slate-100 backdrop-blur-2xl active:cursor-grabbing',
+          'select-none-chrome relative flex h-[144px] w-[132px] cursor-grab flex-col items-center justify-between p-2.5 text-slate-100 active:cursor-grabbing',
           isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
         )}
         style={{
@@ -368,7 +368,7 @@ export function EdgePill({
         exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
         transition={SPRING_COZY}
         className={cn(
-          'select-none-chrome relative flex h-[138px] w-[112px] flex-col items-center justify-between p-2 text-slate-100 backdrop-blur-2xl',
+          'select-none-chrome relative flex h-[138px] w-[112px] flex-col items-center justify-between p-2 text-slate-100',
           isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
         )}
         style={{
@@ -456,7 +456,7 @@ export function EdgePill({
       whileTap={{ scale: 0.96 }}
       transition={SPRING_COZY}
       className={cn(
-        'select-none-chrome group relative flex h-[108px] w-[48px] cursor-pointer flex-col items-center justify-between overflow-visible py-2.5 text-slate-100 backdrop-blur-2xl cozy-morph focus:outline-none',
+        'select-none-chrome group relative flex h-[108px] w-[48px] cursor-pointer flex-col items-center justify-between overflow-visible py-2.5 text-slate-100 cozy-morph focus:outline-none',
         isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
       )}
       style={{

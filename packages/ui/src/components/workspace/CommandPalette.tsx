@@ -103,7 +103,7 @@ export function CommandPalette({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       onClick={onClose}
-      className="absolute inset-0 z-50 flex items-start justify-center bg-black/65 p-3 pt-12 backdrop-blur-md"
+      className="absolute inset-0 z-50 flex items-start justify-center bg-black/65 p-3 pt-12 backdrop-blur-sm"
     >
       <motion.div
         initial={{ opacity: 0, y: -12, scale: 0.96 }}
@@ -111,7 +111,7 @@ export function CommandPalette({
         exit={{ opacity: 0, y: -8, scale: 0.96 }}
         transition={SPRING_COZY}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[82%] w-full flex-col overflow-hidden rounded-2xl shadow-2xl backdrop-blur-2xl"
+        className="flex max-h-[82%] w-full flex-col overflow-hidden rounded-2xl shadow-2xl"
         style={{
           background: 'rgba(10, 12, 22, 0.97)',
           border: `1px solid ${modeTheme.accentHex}55`,

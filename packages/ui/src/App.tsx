@@ -2047,7 +2047,7 @@ export function App() {
                 onDragLeave={() => setDraggingFileOver(false)}
                 onDrop={handlePanelDrop}
                 className={cn(
-                  'axiom-grid-bg relative flex flex-col overflow-hidden backdrop-blur-2xl cozy-morph',
+                  'axiom-grid-bg relative flex flex-col overflow-hidden cozy-morph',
                   isFullScreenMobile
                     ? 'h-full w-full rounded-none'
                     : 'h-[668px] max-h-[calc(100vh-14px)] w-[448px] max-w-[calc(100vw-14px)] rounded-[26px]',
