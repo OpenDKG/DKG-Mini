@@ -30,6 +30,7 @@ import {
   type MicroToolResult,
   type RecipientRef,
   type StagedAttachment,
+  type TeamGroup,
   type UiCustomization,
   type Visibility,
   type WorkspaceMode,
@@ -84,6 +85,7 @@ interface MagicInputProps {
   selfIdentity: ActorIdentity;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
+  teams?: TeamGroup[];
   selectedRecipient: RecipientRef;
   selectedRecipients?: RecipientRef[];
   visibility: Visibility;
@@ -131,6 +133,7 @@ export function MagicInput({
   selfIdentity,
   localAgents,
   contacts,
+  teams = [],
   selectedRecipient,
   selectedRecipients,
   visibility,
@@ -157,6 +160,8 @@ export function MagicInput({
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [copiedMicro, setCopiedMicro] = useState(false);
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [customAgentHandle, setCustomAgentHandle] = useState('');
 
   const recipientBtnRef = useRef<HTMLButtonElement | null>(null);
   const recipientMenuRef = useRef<HTMLDivElement | null>(null);
@@ -417,47 +422,234 @@ export function MagicInput({
     setTimeout(() => setCopiedMicro(false), 1400);
   };
 
-  const recipientOptions: Array<{ ref: RecipientRef; badge: string }> = [
-    {
-      ref: {
-        kind: 'self',
-        actorId: selfIdentity.actorId,
-        handle: selfIdentity.handle,
-        displayName: 'Only Me',
-      },
-      badge: 'Self',
-    },
-    {
-      ref: {
-        kind: 'team',
-        handle: '@team',
-        displayName: 'Team SWM',
-      },
-      badge: 'SWM Graph',
-    },
-    ...localAgents
-      .filter((a) => !a.blocked)
-      .map((a) => ({
-        ref: {
-          kind: 'agent' as const,
-          actorId: a.actorId,
-          handle: a.handle,
-          displayName: a.displayName,
-        },
-        badge: a.agentRuntime ?? 'agent',
-      })),
-    ...contacts
-      .filter((c) => !c.blocked)
-      .map((c) => ({
-        ref: {
-          kind: c.kind,
-          actorId: c.actorId,
-          handle: c.handle,
-          displayName: c.displayName,
-        },
-        badge: c.kind === 'agent' ? (c.agentRuntime ?? 'remote agent') : 'human',
-      })),
-  ];
+  const selfRef: RecipientRef = {
+    kind: 'self',
+    actorId: selfIdentity.actorId,
+    handle: selfIdentity.handle,
+    displayName: 'Only Me',
+  };
+
+  const wholeTeamRef: RecipientRef = {
+    kind: 'team',
+    handle: '@team',
+    displayName: 'Whole Team',
+  };
+
+  const activeRecipients = useMemo(
+    () =>
+      selectedRecipients && selectedRecipients.length > 0
+        ? selectedRecipients
+        : [selectedRecipient],
+    [selectedRecipient, selectedRecipients],
+  );
+
+  const localAgentIds = useMemo(
+    () => new Set(localAgents.map((agent) => agent.actorId)),
+    [localAgents],
+  );
+
+  const dedupeActors = (list: ActorIdentity[]): ActorIdentity[] => {
+    const seen = new Set<string>();
+    const out: ActorIdentity[] = [];
+    for (const actor of list) {
+      const key = (actor.actorId || actor.handle).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(actor);
+    }
+    return out;
+  };
+
+  const dedupeRecipients = (list: RecipientRef[]): RecipientRef[] => {
+    const seen = new Set<string>();
+    const out: RecipientRef[] = [];
+    for (const recipient of list) {
+      const key = `${recipient.kind}:${(recipient.actorId || recipient.handle).toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(recipient);
+    }
+    return out;
+  };
+
+  const isSameRecipient = (a: RecipientRef, b: RecipientRef): boolean => {
+    if (a.actorId && b.actorId) return a.actorId.toLowerCase() === b.actorId.toLowerCase();
+    return a.handle.toLowerCase() === b.handle.toLowerCase();
+  };
+
+  const isRecipientSelected = (ref: RecipientRef): boolean =>
+    activeRecipients.some((recipient) => isSameRecipient(recipient, ref));
+
+  const actorToRecipient = (actor: ActorIdentity): RecipientRef => ({
+    kind: actor.kind === 'agent' ? 'agent' : 'human',
+    actorId: actor.actorId,
+    handle: actor.handle,
+    displayName: actor.displayName,
+  });
+
+  const actorRoleLabel = (actor: ActorIdentity): string => {
+    if (localAgentIds.has(actor.actorId)) {
+      return actor.agentRuntime ? `My Agent · ${actor.agentRuntime}` : 'My Agent';
+    }
+    if (actor.kind === 'agent') {
+      return actor.agentRuntime ? `Registered Agent · ${actor.agentRuntime}` : 'Registered Agent';
+    }
+    return 'Human';
+  };
+
+  const actorRoleBadge = (actor: ActorIdentity): string => {
+    if (localAgentIds.has(actor.actorId)) return 'My Agent';
+    if (actor.kind === 'agent') return 'Registered Agent';
+    return 'Human';
+  };
+
+  const applyRecipientSelection = (next: RecipientRef[]) => {
+    const hasNonSelf = next.some((recipient) => recipient.kind !== 'self');
+    const cleaned = hasNonSelf
+      ? next.filter((recipient) => recipient.kind !== 'self')
+      : next;
+    const finalList = dedupeRecipients(cleaned.length > 0 ? cleaned : [selfRef]);
+
+    onChangeRecipient(finalList[0]);
+    onChangeRecipients?.(finalList);
+
+    const onlySelf = finalList.length === 1 && finalList[0].kind === 'self';
+    if (onlySelf) {
+      if (visibility !== 'private') onChangeVisibility('private');
+    } else if (visibility === 'private') {
+      onChangeVisibility('team_swm');
+    }
+  };
+
+  const toggleSpecificRecipient = (ref: RecipientRef) => {
+    const currentSpecific = activeRecipients.filter(
+      (recipient) => recipient.kind === 'human' || recipient.kind === 'agent',
+    );
+    const exists = currentSpecific.some((recipient) => isSameRecipient(recipient, ref));
+    const next = exists
+      ? currentSpecific.filter((recipient) => !isSameRecipient(recipient, ref))
+      : [...currentSpecific, ref];
+    applyRecipientSelection(next.length > 0 ? next : [selfRef]);
+  };
+
+  const availableLocalAgents = localAgents.filter((agent) => !agent.blocked);
+  const humanContacts = contacts.filter(
+    (contact) => !contact.blocked && contact.kind === 'human',
+  );
+  const remoteAgents = contacts.filter(
+    (contact) => !contact.blocked && contact.kind === 'agent',
+  );
+  const allHumans = dedupeActors(humanContacts);
+  const allAgents = dedupeActors([...availableLocalAgents, ...remoteAgents]);
+  const knownActors = dedupeActors([
+    selfIdentity,
+    ...availableLocalAgents,
+    ...contacts.filter((contact) => !contact.blocked),
+  ]);
+
+  const teamSlug = (team: TeamGroup): string => {
+    const raw = team as unknown as Record<string, unknown>;
+    const candidate =
+      typeof raw.slug === 'string'
+        ? raw.slug
+        : typeof raw.handle === 'string'
+          ? raw.handle
+          : team.name;
+    const normalized = candidate
+      .replace(/^@+/, '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return normalized || team.id;
+  };
+
+  const teamToRecipient = (team: TeamGroup): RecipientRef => ({
+    kind: 'team',
+    actorId: team.id,
+    handle: `@${teamSlug(team)}`,
+    displayName: team.name,
+  });
+
+  const resolveTeamMembers = (team: TeamGroup): ActorIdentity[] => {
+    const raw = team as unknown as Record<string, unknown>;
+    const memberSources = [
+      raw.members,
+      raw.memberIds,
+      raw.memberActorIds,
+      raw.memberHandles,
+      raw.actors,
+    ].filter((value): value is unknown[] => Array.isArray(value));
+    if (memberSources.length === 0) return [];
+
+    const keys = new Set<string>();
+    for (const memberList of memberSources) {
+      for (const entry of memberList) {
+        if (typeof entry === 'string') {
+          keys.add(entry.replace(/^@+/, '').toLowerCase());
+          continue;
+        }
+        if (entry && typeof entry === 'object') {
+          const record = entry as Record<string, unknown>;
+          for (const value of [record.actorId, record.handle, record.id]) {
+            if (typeof value === 'string') {
+              keys.add(value.replace(/^@+/, '').toLowerCase());
+            }
+          }
+        }
+      }
+    }
+
+    if (keys.size === 0) return [];
+    return knownActors.filter((actor) =>
+      keys.has(actor.actorId.replace(/^@+/, '').toLowerCase()) ||
+      keys.has(actor.handle.replace(/^@+/, '').toLowerCase()),
+    );
+  };
+
+  const selectTeamMembers = (team: TeamGroup, mode: 'all' | 'humans' | 'agents') => {
+    const refs = resolveTeamMembers(team).map(actorToRecipient);
+    const humans = refs.filter((ref) => ref.kind === 'human');
+    const agents = refs.filter((ref) => ref.kind === 'agent');
+    const selected =
+      mode === 'all'
+        ? refs.length > 0
+          ? [teamToRecipient(team), ...refs]
+          : [teamToRecipient(team)]
+        : mode === 'humans'
+          ? humans
+          : agents;
+    if (selected.length === 0) return;
+    applyRecipientSelection(selected);
+  };
+
+  const addCustomAgentHandle = () => {
+    const normalized = customAgentHandle.trim().replace(/^@+/, '');
+    if (!normalized) return;
+    const handle = `@${normalized}`;
+    const ref: RecipientRef = { kind: 'agent', handle, displayName: handle };
+    const currentSpecific = activeRecipients.filter(
+      (recipient) => recipient.kind === 'human' || recipient.kind === 'agent',
+    );
+    const exists = currentSpecific.some((recipient) => isSameRecipient(recipient, ref));
+    const next = exists ? currentSpecific : [...currentSpecific, ref];
+    applyRecipientSelection(next);
+    setCustomAgentHandle('');
+  };
+
+  const searchTerm = recipientSearch.trim().toLowerCase();
+  const matchesSearch = (actor: ActorIdentity) =>
+    !searchTerm ||
+    (actor.displayName || actor.handle).toLowerCase().includes(searchTerm) ||
+    actor.handle.toLowerCase().includes(searchTerm);
+  const filteredHumans = allHumans.filter(matchesSearch);
+  const filteredAgents = allAgents.filter(matchesSearch);
+  const totalSelectable = allHumans.length + allAgents.length;
+  const teamPreview = knownActors.slice(0, 8);
+  const onlyMeSelected =
+    activeRecipients.length === 1 && activeRecipients[0].kind === 'self';
+
+  const recipientOptions: Array<{ ref: RecipientRef; badge: string }> = [];
 
   const canSend = text.trim().length > 0 && !submitting;
 
@@ -789,7 +981,250 @@ export function MagicInput({
                     }}
                   >
                     <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-slate-400">
-                      Route To Recipients (Multi-Select)
+                      Audience &amp; Recipients
+                    </div>
+                    <div className='space-y-1.5 p-1'>
+                      <button
+                        type='button'
+                        onClick={() => applyRecipientSelection([selfRef])}
+                        className={cn(
+                          'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
+                          onlyMeSelected
+                            ? 'font-semibold text-white'
+                            : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
+                        )}
+                        style={onlyMeSelected ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex } : undefined}
+                      >
+                        <span className='flex min-w-0 items-center gap-2'>
+                          <Lock size={11} className='shrink-0' />
+                          <span className='truncate'>Only Me (Private)</span>
+                        </span>
+                        {onlyMeSelected && <Check size={11} className='shrink-0' />}
+                      </button>
+
+                      <button
+                        type='button'
+                        onClick={() => applyRecipientSelection([wholeTeamRef])}
+                        className='flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-300 transition hover:bg-white/[0.06] hover:text-white'
+                      >
+                        <span className='flex min-w-0 items-center gap-2'>
+                          <Users size={11} style={{ color: modeTheme.accentHex }} className='shrink-0' />
+                          <span className='truncate'>Whole Team (@team)</span>
+                        </span>
+                        <span className='font-mono-axiom ml-2 shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>
+                          Team SWM
+                        </span>
+                      </button>
+
+                      <div className='ml-7 flex flex-wrap gap-1 pb-1'>
+                        {teamPreview.map((actor) => (
+                          <span
+                            key={`team-preview-${actor.actorId}`}
+                            className='inline-flex max-w-full items-center gap-1 rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 py-0.5 text-[9px] text-slate-300'
+                          >
+                            <span className='max-w-[94px] truncate'>{actor.displayName || actor.handle}</span>
+                            <span className='font-mono-axiom opacity-65'>{actorRoleBadge(actor)}</span>
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className='grid grid-cols-2 gap-1'>
+                        <button
+                          type='button'
+                          onClick={() => {
+                            if (allHumans.length > 0) applyRecipientSelection(allHumans.map(actorToRecipient));
+                          }}
+                          disabled={allHumans.length === 0}
+                          className='cursor-pointer rounded-xl bg-white/[0.05] px-2 py-1.5 text-left text-[10px] font-medium text-slate-300 transition hover:bg-white/[0.09] hover:text-white disabled:cursor-not-allowed disabled:opacity-40'
+                        >
+                          All Humans ({allHumans.length})
+                        </button>
+                        <button
+                          type='button'
+                          onClick={() => {
+                            if (allAgents.length > 0) applyRecipientSelection(allAgents.map(actorToRecipient));
+                          }}
+                          disabled={allAgents.length === 0}
+                          className='cursor-pointer rounded-xl bg-white/[0.05] px-2 py-1.5 text-left text-[10px] font-medium text-slate-300 transition hover:bg-white/[0.09] hover:text-white disabled:cursor-not-allowed disabled:opacity-40'
+                        >
+                          All Agents ({allAgents.length})
+                        </button>
+                      </div>
+
+                      {teams.length > 0 && (
+                        <div className='space-y-1.5 pt-1'>
+                          <div className='font-mono-axiom px-1 text-[9px] font-bold uppercase tracking-[0.14em] text-slate-500'>
+                            Named Teams
+                          </div>
+                          {teams.map((team) => {
+                            const members = resolveTeamMembers(team);
+                            const teamRef = teamToRecipient(team);
+                            const teamSelected = isRecipientSelected(teamRef);
+                            return (
+                              <div
+                                key={`named-team-${team.id}`}
+                                className='rounded-xl border border-white/[0.06] bg-white/[0.025] p-2'
+                                style={teamSelected ? { borderColor: `${modeTheme.accentHex}55`, background: modeTheme.softTintRgba } : undefined}
+                              >
+                                <div className='flex items-center justify-between gap-2'>
+                                  <span className='truncate text-[11px] font-semibold text-white'>{team.name}</span>
+                                  <span className='font-mono-axiom shrink-0 text-[9px] text-slate-400'>{members.length} members</span>
+                                </div>
+                                <div className='mt-1 flex flex-wrap gap-1'>
+                                  {members.slice(0, 6).map((actor) => (
+                                    <span
+                                      key={`team-member-${team.id}-${actor.actorId}`}
+                                      className='inline-flex max-w-full items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300'
+                                    >
+                                      <span className='max-w-[86px] truncate'>{actor.displayName || actor.handle}</span>
+                                      <span className='font-mono-axiom opacity-65'>{actorRoleBadge(actor)}</span>
+                                    </span>
+                                  ))}
+                                  {members.length === 0 && (
+                                    <span className='text-[9px] text-slate-500'>No resolved members</span>
+                                  )}
+                                </div>
+                                <div className='mt-1.5 grid grid-cols-3 gap-1'>
+                                  <button
+                                    type='button'
+                                    onClick={() => selectTeamMembers(team, 'all')}
+                                    className='cursor-pointer rounded-lg bg-white/[0.06] px-1.5 py-1 text-[9px] font-semibold text-slate-300 transition hover:bg-white/[0.1] hover:text-white'
+                                  >
+                                    All
+                                  </button>
+                                  <button
+                                    type='button'
+                                    onClick={() => selectTeamMembers(team, 'humans')}
+                                    className='cursor-pointer rounded-lg bg-white/[0.06] px-1.5 py-1 text-[9px] font-semibold text-slate-300 transition hover:bg-white/[0.1] hover:text-white'
+                                  >
+                                    Humans
+                                  </button>
+                                  <button
+                                    type='button'
+                                    onClick={() => selectTeamMembers(team, 'agents')}
+                                    className='cursor-pointer rounded-lg bg-white/[0.06] px-1.5 py-1 text-[9px] font-semibold text-slate-300 transition hover:bg-white/[0.1] hover:text-white'
+                                  >
+                                    Agents
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className='space-y-1 pt-1'>
+                        <div className='font-mono-axiom px-1 text-[9px] font-bold uppercase tracking-[0.14em] text-slate-500'>
+                          Pick Specific People &amp; Agents
+                        </div>
+                        {totalSelectable >= 4 && (
+                          <input
+                            value={recipientSearch}
+                            onChange={(event) => setRecipientSearch(event.target.value)}
+                            placeholder='Filter people or agents…'
+                            className='w-full rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[10px] text-white placeholder:text-slate-500 focus:outline-none'
+                          />
+                        )}
+                        {filteredHumans.map((actor) => {
+                          const ref = actorToRecipient(actor);
+                          const selected = isRecipientSelected(ref);
+                          return (
+                            <button
+                              key={`human-${actor.actorId}`}
+                              type='button'
+                              onClick={() => toggleSpecificRecipient(ref)}
+                              className={cn(
+                                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2 py-1.5 text-left text-[11px] transition',
+                                selected
+                                  ? 'font-semibold text-white'
+                                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
+                              )}
+                              style={selected ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex } : undefined}
+                            >
+                              <span className='flex min-w-0 items-center gap-2'>
+                                <span
+                                  className='flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border'
+                                  style={{
+                                    borderColor: selected ? modeTheme.accentHex : 'rgba(255,255,255,0.28)',
+                                    backgroundColor: selected ? modeTheme.accentHex : 'transparent',
+                                  }}
+                                >
+                                  {selected && <Check size={9} className='text-slate-950' strokeWidth={3} />}
+                                </span>
+                                <span className='truncate'>{actor.displayName || actor.handle}</span>
+                                <span className='font-mono-axiom truncate text-[9px] opacity-60'>{actor.handle}</span>
+                              </span>
+                              <span className='font-mono-axiom shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>
+                                {actorRoleLabel(actor)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {filteredAgents.map((actor) => {
+                          const ref = actorToRecipient(actor);
+                          const selected = isRecipientSelected(ref);
+                          return (
+                            <button
+                              key={`agent-${actor.actorId}`}
+                              type='button'
+                              onClick={() => toggleSpecificRecipient(ref)}
+                              className={cn(
+                                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2 py-1.5 text-left text-[11px] transition',
+                                selected
+                                  ? 'font-semibold text-white'
+                                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white',
+                              )}
+                              style={selected ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex } : undefined}
+                            >
+                              <span className='flex min-w-0 items-center gap-2'>
+                                <span
+                                  className='flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border'
+                                  style={{
+                                    borderColor: selected ? modeTheme.accentHex : 'rgba(255,255,255,0.28)',
+                                    backgroundColor: selected ? modeTheme.accentHex : 'transparent',
+                                  }}
+                                >
+                                  {selected && <Check size={9} className='text-slate-950' strokeWidth={3} />}
+                                </span>
+                                <span className='truncate'>{actor.displayName || actor.handle}</span>
+                                <span className='font-mono-axiom truncate text-[9px] opacity-60'>{actor.handle}</span>
+                              </span>
+                              <span className='font-mono-axiom shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>
+                                {actorRoleLabel(actor)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {totalSelectable === 0 && (
+                          <p className='px-1 text-[9px] text-slate-500'>No contacts or local agents available yet.</p>
+                        )}
+                      </div>
+
+                      <div className='flex items-center gap-1 pt-1'>
+                        <input
+                          value={customAgentHandle}
+                          onChange={(event) => setCustomAgentHandle(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              addCustomAgentHandle();
+                            }
+                          }}
+                          placeholder='@user/agent'
+                          className='min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-white placeholder:text-slate-500 focus:outline-none'
+                        />
+                        <button
+                          type='button'
+                          onClick={addCustomAgentHandle}
+                          disabled={!customAgentHandle.trim()}
+                          className='cursor-pointer rounded-xl px-2 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40'
+                          style={{ background: modeTheme.softTintRgba, color: modeTheme.accentHex }}
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ display: 'none' }}>
                     </div>
                     {recipientOptions.map((opt) => {
                       const activeList =

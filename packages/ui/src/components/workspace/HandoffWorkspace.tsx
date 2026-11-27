@@ -1,5 +1,5 @@
 import { usePersistedDraft } from '../../lib/drafts';
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -9,7 +9,9 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Globe,
   GripVertical,
+  Lock,
   Maximize2,
   Minimize2,
   Play,
@@ -20,6 +22,8 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  User,
+  Users,
   XCircle,
 } from 'lucide-react';
 import {
@@ -30,7 +34,9 @@ import {
   type GuardScanResult,
   type GuardVerdictAction,
   type HandoffRun,
+  type RecipientRef,
   type TeamGroup,
+  type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
@@ -38,6 +44,11 @@ import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar } from './AiAssistBar';
+import {
+  TeamRecipientPicker,
+  classifyActorRole,
+  type TeamRecipientPickerValue,
+} from './TeamRecipientPicker';
 
 export interface HandoffLogLine {
   runId: string;
@@ -47,19 +58,44 @@ export interface HandoffLogLine {
   timestamp: string;
 }
 
+const NO_ACTORS: ActorIdentity[] = [];
+const NO_TEAMS: TeamGroup[] = [];
+
+function teamSlug(name: string, fallbackId: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || fallbackId;
+}
+
+function selectionKey(value: TeamRecipientPickerValue): string {
+  return `${value.visibility}|${value.recipients
+    .map((r) => `${r.kind}:${(r.actorId ?? '').toLowerCase()}:${r.handle.toLowerCase()}`)
+    .join(',')}`;
+}
+
 interface HandoffWorkspaceProps {
   items: WorkspaceItem[];
   runs: HandoffRun[];
   logsByRun: Record<string, HandoffLogLine[]>;
-  agents: ActorIdentity[];
+  selfIdentity: ActorIdentity;
+  localAgents: ActorIdentity[];
+  contacts: ActorIdentity[];
+  /** Optional legacy fallback, only used when `localAgents` is empty. */
+  agents?: ActorIdentity[];
   teams?: TeamGroup[];
   guardMode?: GuardMode;
   daemonOnline?: boolean;
-  onCreateHandoff: (input: {
+  onCreateHandoff: (payload: {
+    instructions: string;
     targetHandle: string;
     targetActorId?: string;
     targetRuntime: AgentRuntime;
-    instructions: string;
+    recipients: RecipientRef[];
+    visibility: Visibility;
+    hasLocalTarget: boolean;
+    hasRemoteTarget: boolean;
     maxSteps: number;
     requireApproval: boolean;
   }) => Promise<void>;
@@ -124,7 +160,11 @@ export function HandoffWorkspace({
   items,
   runs,
   logsByRun,
+  selfIdentity,
+  localAgents,
+  contacts,
   agents,
+  teams,
   guardMode = 'strict',
   daemonOnline = true,
   onCreateHandoff,
@@ -134,10 +174,6 @@ export function HandoffWorkspace({
   onReorderItems,
   onDeleteItem,
 }: HandoffWorkspaceProps) {
-  const [targetHandle, setTargetHandle] = usePersistedDraft(
-    'handoff:targetHandle',
-    agents[0]?.handle ?? '@owner/opencode',
-  );
   const [instructions, setInstructions] = usePersistedDraft('handoff:instructions', '');
   const [maxSteps, setMaxSteps] = usePersistedDraft('handoff:maxSteps', 15);
   const [requireApproval, setRequireApproval] = usePersistedDraft('handoff:requireApproval', true);
@@ -159,6 +195,215 @@ export function HandoffWorkspace({
   const [dragDisabled, setDragDisabled] = useState(false);
 
   const theme = MODE_THEMES.handoff;
+
+  const legacyAgents = agents ?? NO_ACTORS;
+  const teamList = teams ?? NO_TEAMS;
+
+  /** Local agents only — `agents` is a legacy fallback for callers that haven't split them out. */
+  const effectiveLocalAgents = useMemo(
+    () => (localAgents.length > 0 ? localAgents : legacyAgents),
+    [localAgents, legacyAgents],
+  );
+
+  const defaultSelection = useMemo<TeamRecipientPickerValue>(() => {
+    const firstLocal = effectiveLocalAgents.find((a) => a.blocked !== true);
+    if (firstLocal) {
+      return {
+        visibility: 'private',
+        recipients: [
+          {
+            kind: 'agent',
+            actorId: firstLocal.actorId,
+            handle: firstLocal.handle,
+            displayName: firstLocal.displayName,
+          },
+        ],
+      };
+    }
+    const firstContact = contacts.find((c) => c.blocked !== true);
+    if (firstContact) {
+      return {
+        visibility: 'team_swm',
+        recipients: [
+          {
+            kind: firstContact.kind,
+            actorId: firstContact.actorId,
+            handle: firstContact.handle,
+            displayName: firstContact.displayName,
+          },
+        ],
+      };
+    }
+    const firstTeam = teamList[0];
+    if (firstTeam) {
+      return {
+        visibility: 'team_swm',
+        recipients: [
+          {
+            kind: 'team',
+            actorId: firstTeam.id,
+            handle: `@${teamSlug(firstTeam.name, firstTeam.id)}`,
+            displayName: `${firstTeam.name} (${firstTeam.memberActorIds.length})`,
+          },
+        ],
+      };
+    }
+    return {
+      visibility: 'team_swm',
+      recipients: [{ kind: 'agent', handle: '@owner/opencode', displayName: 'opencode' }],
+    };
+  }, [effectiveLocalAgents, contacts, teamList]);
+
+  const [selection, setSelection] = useState<TeamRecipientPickerValue>(defaultSelection);
+  const selectionTouchedRef = useRef(false);
+  const lastDefaultKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const key = selectionKey(defaultSelection);
+    if (lastDefaultKeyRef.current === key) return;
+    lastDefaultKeyRef.current = key;
+    if (selectionTouchedRef.current) return;
+    setSelection(defaultSelection);
+  }, [defaultSelection]);
+
+  const handleSelectionChange = (next: TeamRecipientPickerValue) => {
+    selectionTouchedRef.current = true;
+    setSelection(next);
+  };
+
+  const localAgentIds = useMemo(
+    () => new Set(effectiveLocalAgents.map((a) => a.actorId)),
+    [effectiveLocalAgents],
+  );
+
+  const findActor = (ref: RecipientRef): ActorIdentity | undefined => {
+    if (ref.kind === 'team' || ref.kind === 'self') return undefined;
+    const lowerHandle = ref.handle.toLowerCase();
+    if (ref.actorId) {
+      const inLocal = effectiveLocalAgents.find((a) => a.actorId === ref.actorId);
+      if (inLocal) return inLocal;
+      const inContacts = contacts.find((c) => c.actorId === ref.actorId);
+      if (inContacts) return inContacts;
+    }
+    return (
+      effectiveLocalAgents.find((a) => a.handle.toLowerCase() === lowerHandle) ??
+      contacts.find((c) => c.handle.toLowerCase() === lowerHandle)
+    );
+  };
+
+  const isLocalRecipient = (ref: RecipientRef): boolean => {
+    if (ref.kind !== 'agent') return false;
+    if (ref.actorId && localAgentIds.has(ref.actorId)) return true;
+    const actor = findActor(ref);
+    if (actor) return localAgentIds.has(actor.actorId);
+    return effectiveLocalAgents.some((a) => a.handle.toLowerCase() === ref.handle.toLowerCase());
+  };
+
+  const isRemoteRecipient = (ref: RecipientRef): boolean => {
+    if (ref.kind === 'team' || ref.kind === 'human') return true;
+    if (ref.kind === 'self') return false;
+    return !isLocalRecipient(ref);
+  };
+
+  type RecipientRole = {
+    label: string;
+    category: 'human' | 'my_agent' | 'remote_agent' | 'team' | 'self';
+    runtime?: string;
+  };
+
+  const roleForRecipient = (ref: RecipientRef): RecipientRole => {
+    if (ref.kind === 'team') return { label: 'Team', category: 'team' };
+    if (ref.kind === 'self') return { label: 'Only Me', category: 'self' };
+    const actor = findActor(ref);
+    if (actor) {
+      const role = classifyActorRole(actor, localAgentIds);
+      return { label: role.label, category: role.category, runtime: role.runtime };
+    }
+    return ref.kind === 'agent'
+      ? { label: 'Registered Agent', category: 'remote_agent' }
+      : { label: 'Human', category: 'human' };
+  };
+
+  /** Team refs expand to resolvable members so routing + SWM recipient ids stay accurate. */
+  const expandedRecipients = useMemo<RecipientRef[]>(() => {
+    const out: RecipientRef[] = [];
+    const seen = new Set<string>();
+    const push = (ref: RecipientRef) => {
+      const key = (ref.actorId ?? ref.handle).toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(ref);
+    };
+    for (const ref of selection.recipients) {
+      if (ref.kind === 'team' && ref.actorId) {
+        const team = teamList.find((t) => t.id === ref.actorId);
+        if (team) {
+          for (const actorId of team.memberActorIds) {
+            const member =
+              effectiveLocalAgents.find((a) => a.actorId === actorId) ??
+              contacts.find((c) => c.actorId === actorId);
+            if (!member || member.blocked === true) continue;
+            push({
+              kind: member.kind,
+              actorId: member.actorId,
+              handle: member.handle,
+              displayName: member.displayName,
+            });
+          }
+        }
+      }
+      push(ref);
+    }
+    return out;
+  }, [selection.recipients, teamList, effectiveLocalAgents, contacts]);
+
+  const hasLocalTarget = expandedRecipients.some(isLocalRecipient);
+  const hasRemoteTarget = expandedRecipients.some(isRemoteRecipient);
+
+  const hasOnlyLocalTargets =
+    expandedRecipients.length > 0 &&
+    expandedRecipients.every(
+      (ref) => ref.kind !== 'team' && ref.kind !== 'self' && isLocalRecipient(ref),
+    );
+
+  const primaryAgentRef = expandedRecipients.find((r) => r.kind === 'agent');
+  const primaryAgentActor = primaryAgentRef ? findActor(primaryAgentRef) : undefined;
+
+  const targetHandle =
+    primaryAgentActor?.handle ?? primaryAgentRef?.handle ?? expandedRecipients[0]?.handle ?? '@team';
+  const targetActorId =
+    primaryAgentActor?.actorId ?? primaryAgentRef?.actorId ?? expandedRecipients[0]?.actorId;
+  const targetRuntime: AgentRuntime = primaryAgentActor?.agentRuntime ?? 'opencode';
+
+  /** `private` only survives for own-agent-only handoffs; any remote target needs SWM. */
+  const effectiveVisibility: Visibility = hasOnlyLocalTargets
+    ? selection.visibility === 'team_swm' || selection.visibility === 'private'
+      ? 'private'
+      : selection.visibility
+    : selection.visibility === 'private'
+      ? expandedRecipients.some((ref) => ref.kind !== 'self' && !isLocalRecipient(ref))
+        ? 'team_swm'
+        : 'private'
+      : selection.visibility;
+
+  const routingLabel =
+    hasLocalTarget && hasRemoteTarget
+      ? 'Local + Remote SWM'
+      : hasLocalTarget
+        ? 'Local Agent Run'
+        : 'Remote SWM Handoff';
+
+  const previewRecipients = expandedRecipients.slice(0, 3);
+  const hiddenRecipientCount = Math.max(0, expandedRecipients.length - previewRecipients.length);
+
+  const targetSummary =
+    expandedRecipients.length === 0
+      ? 'No target'
+      : expandedRecipients.length === 1
+        ? expandedRecipients[0].displayName || expandedRecipients[0].handle
+        : `${expandedRecipients[0].displayName || expandedRecipients[0].handle} +${
+            expandedRecipients.length - 1
+          }`;
 
   useEffect(() => {
     if (!userToggledComposerRef.current) {
@@ -191,8 +436,6 @@ export function HandoffWorkspace({
     return orderedItems.length === 1 || item.id === firstActivePriorityId;
   };
 
-  const selectedAgent = agents.find((a) => a.handle === targetHandle);
-
   const handleQuickScan = async () => {
     const trimmed = instructions.trim();
     if (!trimmed) return;
@@ -217,14 +460,22 @@ export function HandoffWorkspace({
 
   const handleDispatch = async () => {
     if (!instructions.trim()) return;
+    if (expandedRecipients.length === 0) {
+      setDispatchError('Pick at least one handoff target: your agent, a teammate, or a team.');
+      return;
+    }
     setSubmitting(true);
     setDispatchError(null);
     try {
       await onCreateHandoff({
-        targetHandle,
-        targetActorId: selectedAgent?.actorId,
-        targetRuntime: selectedAgent?.agentRuntime ?? 'opencode',
         instructions: instructions.trim(),
+        targetHandle,
+        targetActorId,
+        targetRuntime,
+        recipients: expandedRecipients,
+        visibility: effectiveVisibility,
+        hasLocalTarget,
+        hasRemoteTarget,
         maxSteps,
         requireApproval,
       });
@@ -312,8 +563,8 @@ export function HandoffWorkspace({
             <span className="text-xs font-bold text-[var(--text-primary)]">
               New Handoff
             </span>
-            <span className="font-mono-axiom truncate rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-              {targetHandle}
+            <span className="font-mono-axiom max-w-[170px] truncate rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
+              {targetSummary}
             </span>
           </div>
 
@@ -343,28 +594,19 @@ export function HandoffWorkspace({
             >
               <div className="mt-2.5 border-t border-white/[0.08] pt-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Bot size={14} style={{ color: theme.accentHex }} />
-                    <select
-                      value={targetHandle}
-                      onChange={(e) => setTargetHandle(e.target.value)}
-                      className="font-mono-axiom cursor-pointer rounded-lg bg-[var(--surface-input)] px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] focus:outline-none"
-                      style={{ border: '1px solid var(--border-subtle)' }}
-                    >
-                      {agents.length > 0 ? (
-                        agents.map((a) => (
-                          <option key={a.actorId} value={a.handle}>
-                            {a.handle} ({a.agentRuntime ?? 'agent'})
-                          </option>
-                        ))
-                      ) : (
-                        <>
-                          <option value="@owner/opencode">@owner/opencode</option>
-                          <option value="@owner/antigravity">@owner/antigravity</option>
-                          <option value="@owner/claude-code">@owner/claude-code</option>
-                        </>
-                      )}
-                    </select>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Bot size={14} style={{ color: theme.accentHex }} className="shrink-0" />
+                    <TeamRecipientPicker
+                      mode="handoff"
+                      allowPrivate={false}
+                      selfIdentity={selfIdentity}
+                      contacts={contacts}
+                      localAgents={effectiveLocalAgents}
+                      teams={teamList}
+                      value={selection}
+                      onChange={handleSelectionChange}
+                      compact
+                    />
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -408,6 +650,85 @@ export function HandoffWorkspace({
                       {requireApproval ? 'HITL Guard' : 'Auto Run'}
                     </button>
                   </div>
+                </div>
+
+                {/* Target & Routing Preview Bar */}
+                <div
+                  className="mt-2 flex flex-wrap items-center gap-1.5 rounded-xl px-2 py-1.5"
+                  style={{
+                    background: 'rgba(255,255,255,0.03)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <span
+                    className="font-mono-axiom inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider"
+                    style={
+                      hasRemoteTarget
+                        ? {
+                            background: 'rgba(167,139,250,0.18)',
+                            color: '#c4b5fd',
+                            border: '1px solid rgba(167,139,250,0.45)',
+                          }
+                        : {
+                            background: 'rgba(52,211,153,0.16)',
+                            color: '#34d399',
+                            border: '1px solid rgba(52,211,153,0.42)',
+                          }
+                    }
+                    title={routingLabel}
+                  >
+                    {hasRemoteTarget ? <Globe size={9} /> : <Lock size={9} />}
+                    <span>{hasRemoteTarget ? 'Encrypted Team SWM' : 'Local Only'}</span>
+                  </span>
+
+                  {previewRecipients.map((ref, idx) => {
+                    const role = roleForRecipient(ref);
+                    const localRun = isLocalRecipient(ref);
+                    return (
+                      <span
+                        key={`${ref.kind}-${ref.actorId ?? ref.handle}-${idx}`}
+                        className="inline-flex min-w-0 items-center gap-1 rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                        title={`${ref.displayName || ref.handle} · ${role.label}`}
+                      >
+                        {ref.kind === 'team' ? (
+                          <Users size={9} style={{ color: theme.accentHex }} className="shrink-0" />
+                        ) : ref.kind === 'agent' ? (
+                          <Bot size={9} style={{ color: theme.accentHex }} className="shrink-0" />
+                        ) : (
+                          <User size={9} style={{ color: theme.accentHex }} className="shrink-0" />
+                        )}
+                        <span className="max-w-[110px] truncate">
+                          {ref.displayName || ref.handle}
+                        </span>
+                        <span className="font-mono-axiom shrink-0 rounded bg-white/[0.08] px-1 py-0.5 text-[8px] font-bold uppercase tracking-wide text-slate-400">
+                          {role.label}
+                          {role.runtime ? ` · ${role.runtime}` : ''}
+                        </span>
+                        {ref.kind === 'agent' && (
+                          <span
+                            className="font-mono-axiom shrink-0 rounded px-1 py-0.5 text-[8px] font-semibold"
+                            style={
+                              localRun
+                                ? { background: 'rgba(52,211,153,0.16)', color: '#34d399' }
+                                : { background: 'rgba(167,139,250,0.18)', color: '#c4b5fd' }
+                            }
+                          >
+                            {localRun ? 'Runs Locally on This PC' : 'Remote Encrypted SWM Handoff'}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+
+                  {hiddenRecipientCount > 0 && (
+                    <span className="font-mono-axiom shrink-0 rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                      +{hiddenRecipientCount} more
+                    </span>
+                  )}
+
+                  <span className="font-mono-axiom ml-auto shrink-0 text-[9px] font-semibold text-[var(--text-muted)]">
+                    {routingLabel}
+                  </span>
                 </div>
 
                 <textarea

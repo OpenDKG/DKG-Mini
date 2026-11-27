@@ -1612,6 +1612,10 @@ export function App() {
     const effectiveRecipients =
       selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient];
     const primaryRecipient = effectiveRecipients[0] ?? selectedRecipient;
+    const effectiveVisibility: Visibility =
+      effectiveRecipients.some((r) => r.kind !== 'self') && visibility === 'private'
+        ? 'team_swm'
+        : visibility;
     try {
       if (daemonOnline) {
         if (attachmentsToSend) {
@@ -1620,7 +1624,7 @@ export function App() {
             preferredMode: activeMode,
             recipient: primaryRecipient,
             recipients: effectiveRecipients,
-            visibility,
+            visibility: effectiveVisibility,
             autoSave: false,
           });
           const createdItem = await daemonApi.createItem({
@@ -1636,7 +1640,7 @@ export function App() {
               ? { color: parsedRes.parsed.stickyColor, pinned: false }
               : undefined,
             attachments: attachmentsToSend,
-            visibility,
+            visibility: effectiveVisibility,
           });
           setBotMood('sending');
           playChimeIfAllowed(playSendChime);
@@ -1649,7 +1653,7 @@ export function App() {
             preferredMode: activeMode,
             recipient: primaryRecipient,
             recipients: effectiveRecipients,
-            visibility,
+            visibility: effectiveVisibility,
             autoSave: true,
           });
           setBotMood('sending');
@@ -1680,7 +1684,7 @@ export function App() {
           recipients: effectiveRecipients,
           attachments: attachmentsToSend,
           status: 'active',
-          visibility,
+          visibility: effectiveVisibility,
           ...(activeMode === 'sticky' ? { sticky: { color: 'sun', pinned: false } } : {}),
           ...(activeMode === 'plan'
             ? {
@@ -2081,43 +2085,74 @@ export function App() {
     flashMood('happy', 1500);
   };
 
-  const handleCreateHandoff = async (input: {
+  const handleCreateHandoff = async (payload: {
+    instructions: string;
     targetHandle: string;
     targetActorId?: string;
     targetRuntime: AgentRuntime;
-    instructions: string;
+    recipients: RecipientRef[];
+    visibility: Visibility;
+    hasLocalTarget: boolean;
+    hasRemoteTarget: boolean;
     maxSteps: number;
     requireApproval: boolean;
   }) => {
     const taskId = `task_${Date.now().toString(36)}`;
-    const item = await createLocalOrDaemonItem('handoff', {
-      title: input.instructions.slice(0, 64),
-      body: input.instructions,
-      recipient: {
+    const primaryRecipient: RecipientRef =
+      payload.recipients[0] ?? {
         kind: 'agent',
-        actorId: input.targetActorId,
-        handle: input.targetHandle,
-      },
-      targetAgent: input.targetRuntime,
-      handoff: {
-        taskId,
-        sourceActorId: selfIdentity.actorId,
-        sourceHandle: selfIdentity.handle,
-        targetActorId: input.targetActorId,
-        targetHandle: input.targetHandle,
-        targetAgentRuntime: input.targetRuntime,
-        instructions: input.instructions,
-        contextNotes: [],
-        maxSteps: input.maxSteps,
-        stepTimeoutMs: 60000,
-        requireApproval: input.requireApproval,
-      },
-      visibility: 'team_swm',
-    });
+        actorId: payload.targetActorId,
+        handle: payload.targetHandle,
+      };
+    const targetRuntime: AgentRuntime = payload.targetRuntime;
+    const effectiveVisibility: Visibility =
+      payload.hasRemoteTarget && payload.visibility === 'private'
+        ? 'team_swm'
+        : payload.visibility;
+    const handoff = {
+      taskId,
+      sourceActorId: selfIdentity.actorId,
+      sourceHandle: selfIdentity.handle,
+      targetActorId: payload.targetActorId,
+      targetHandle: payload.targetHandle,
+      targetAgentRuntime: targetRuntime,
+      instructions: payload.instructions,
+      contextNotes: [],
+      maxSteps: payload.maxSteps,
+      stepTimeoutMs: 60000,
+      requireApproval: payload.requireApproval,
+    };
 
-    if (daemonOnline && !item.id.startsWith('local_')) {
+    let item: WorkspaceItem;
+    if (daemonOnline) {
+      item = await daemonApi.createItem({
+        mode: 'handoff',
+        title: payload.instructions.slice(0, 64),
+        body: payload.instructions,
+        recipient: primaryRecipient,
+        recipients: payload.recipients,
+        targetAgent: targetRuntime,
+        handoff,
+        visibility: effectiveVisibility,
+      });
+      setItems((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
+    } else {
+      item = await createLocalOrDaemonItem('handoff', {
+        title: payload.instructions.slice(0, 64),
+        body: payload.instructions,
+        recipient: primaryRecipient,
+        recipients: payload.recipients,
+        targetAgent: targetRuntime,
+        handoff,
+        visibility: effectiveVisibility,
+      });
+    }
+
+    if (payload.hasLocalTarget && daemonOnline && !item.id.startsWith('local_')) {
       const { run } = await daemonApi.runHandoff(item.id);
       setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+    } else if (!payload.hasLocalTarget) {
+      showBanner(`Handoff dispatched via Team SWM to ${payload.targetHandle}`);
     }
     playChimeIfAllowed(playSendChime);
     flashMood('sending', 1500);
@@ -3150,6 +3185,9 @@ export function App() {
                           items={modeItems}
                           runs={runs}
                           logsByRun={logsByRun}
+                          selfIdentity={selfIdentity}
+                          localAgents={localAgents}
+                          contacts={contacts}
                           agents={[
                             ...localAgents,
                             ...contacts.filter((c) => c.kind === 'agent'),
@@ -3233,6 +3271,7 @@ export function App() {
                     selectedRecipient={selectedRecipient}
                     selectedRecipients={selectedRecipients}
                     visibility={visibility}
+                    teams={teams}
                     submitting={submitting}
                     customization={customization}
                     attachedFiles={attachedFiles}

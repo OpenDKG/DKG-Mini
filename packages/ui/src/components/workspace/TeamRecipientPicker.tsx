@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
-import { Bot, Check, ChevronDown, Lock, User, Users } from 'lucide-react';
+import { Bot, Check, ChevronDown, Lock, Plus, Search, User, Users } from 'lucide-react';
 import {
   MODE_THEMES,
   type ActorIdentity,
@@ -18,6 +18,12 @@ export interface TeamRecipientPickerValue {
   recipients: RecipientRef[];
 }
 
+export interface ActorRoleInfo {
+  label: string;
+  category: 'human' | 'my_agent' | 'remote_agent';
+  runtime?: string;
+}
+
 interface TeamRecipientPickerProps {
   mode: WorkspaceMode;
   selfIdentity: ActorIdentity;
@@ -28,7 +34,13 @@ interface TeamRecipientPickerProps {
   onChange: (next: TeamRecipientPickerValue) => void;
   onPopoverOpenChange?: (open: boolean) => void;
   compact?: boolean;
+  allowPrivate?: boolean;
 }
+
+const MENU_WIDTH = 300;
+const PREVIEW_LIMIT = 8;
+const TEAM_CHIP_LIMIT = 12;
+const SEARCH_THRESHOLD = 4;
 
 export function formatRecipientSummary(
   visibility: Visibility,
@@ -43,6 +55,43 @@ export function formatRecipientSummary(
   return `${recipients[0].displayName || recipients[0].handle} +${recipients.length - 1}`;
 }
 
+export function classifyActorRole(
+  actor: ActorIdentity,
+  localAgentIds: Set<string>,
+): ActorRoleInfo {
+  if (actor.actorId && localAgentIds.has(actor.actorId)) {
+    return { label: 'My Agent', category: 'my_agent', runtime: actor.agentRuntime };
+  }
+  if (actor.kind === 'agent') {
+    return { label: 'Registered Agent', category: 'remote_agent', runtime: actor.agentRuntime };
+  }
+  return { label: 'Human', category: 'human' };
+}
+
+function roleBadgeLabel(role: ActorRoleInfo): string {
+  if (role.category === 'human') return 'Human';
+  return role.runtime ? `${role.label} · ${role.runtime}` : role.label;
+}
+
+function slugifyTeam(team: TeamGroup): string {
+  const explicit = (team as TeamGroup & { slug?: string }).slug;
+  if (typeof explicit === 'string' && explicit.trim().length > 0) {
+    return explicit.trim().replace(/^@+/, '').toLowerCase();
+  }
+  const base = (team.name || team.id || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || (team.id || 'team').toLowerCase();
+}
+
+interface SelectableRow {
+  key: string;
+  ref: RecipientRef;
+  role: ActorRoleInfo;
+}
+
 export function TeamRecipientPicker({
   mode,
   selfIdentity,
@@ -53,14 +102,17 @@ export function TeamRecipientPicker({
   onChange,
   onPopoverOpenChange,
   compact = true,
+  allowPrivate = true,
 }: TeamRecipientPickerProps) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [draftHandle, setDraftHandle] = useState('');
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ top?: number; bottom?: number; left: number; width: number }>({
     top: 120,
     left: 24,
-    width: 268,
+    width: MENU_WIDTH,
   });
 
   const theme = MODE_THEMES[mode];
@@ -72,12 +124,12 @@ export function TeamRecipientPicker({
   useLayoutEffect(() => {
     if (!open || !btnRef.current || typeof window === 'undefined') return;
     const rect = btnRef.current.getBoundingClientRect();
-    const width = 268;
+    const width = MENU_WIDTH;
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const spaceBelow = window.innerHeight - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
 
-    if (spaceBelow >= 180 || spaceBelow >= spaceAbove) {
+    if (spaceBelow >= 200 || spaceBelow >= spaceAbove) {
       setCoords({ top: rect.bottom + 6, left, width });
     } else {
       setCoords({ bottom: window.innerHeight - rect.top + 6, left, width });
@@ -102,107 +154,205 @@ export function TeamRecipientPicker({
     };
   }, [open]);
 
-  const activeContacts = contacts.filter((c) => c.blocked !== true);
+  const localAgentIds = new Set(localAgents.map((a) => a.actorId));
 
-  const members: Array<{ ref: RecipientRef; badge: string }> = [
-    ...activeContacts.map((c) => ({
-      ref: {
-        kind: c.kind,
-        actorId: c.actorId,
-        handle: c.handle,
-        displayName: c.displayName,
-      },
-      badge: c.kind === 'agent' ? (c.agentRuntime ?? 'agent') : 'member',
-    })),
-    ...localAgents.map((a) => ({
-      ref: {
-        kind: 'agent' as const,
-        actorId: a.actorId,
-        handle: a.handle,
-        displayName: a.displayName,
-      },
-      badge: a.agentRuntime ?? 'agent',
-    })),
-  ];
+  const selfRef: RecipientRef = {
+    kind: 'self',
+    actorId: selfIdentity.actorId,
+    handle: selfIdentity.handle,
+    displayName: selfIdentity.displayName || 'Only Me',
+  };
 
-  const resolveTeamRecipients = (team: TeamGroup): RecipientRef[] => {
-    const out: RecipientRef[] = [];
-    for (const actorId of team.memberActorIds) {
-      const contact = activeContacts.find((c) => c.actorId === actorId);
-      if (contact) {
-        out.push({
-          kind: contact.kind,
-          actorId: contact.actorId,
-          handle: contact.handle,
-          displayName: contact.displayName,
-        });
-        continue;
-      }
-      const agent = localAgents.find((a) => a.actorId === actorId);
-      if (agent) {
-        out.push({
-          kind: 'agent',
-          actorId: agent.actorId,
-          handle: agent.handle,
-          displayName: agent.displayName,
-        });
-      }
+  const activeContacts = contacts.filter(
+    (c) => c.blocked !== true && c.actorId !== selfIdentity.actorId,
+  );
+  const humanContacts = activeContacts.filter((c) => c.kind !== 'agent');
+  const remoteAgents = activeContacts.filter((c) => c.kind === 'agent');
+
+  const refFromContact = (c: ActorIdentity): RecipientRef => ({
+    kind: c.kind,
+    actorId: c.actorId,
+    handle: c.handle,
+    displayName: c.displayName,
+  });
+
+  const refFromLocalAgent = (a: ActorIdentity): RecipientRef => ({
+    kind: 'agent',
+    actorId: a.actorId,
+    handle: a.handle,
+    displayName: a.displayName,
+  });
+
+  const findActor = (idOrHandle: string): ActorIdentity | undefined => {
+    const needle = (idOrHandle || '').trim();
+    if (!needle) return undefined;
+    const lower = needle.toLowerCase();
+    return (
+      localAgents.find((a) => a.actorId === needle) ??
+      activeContacts.find((c) => c.actorId === needle) ??
+      (selfIdentity.actorId === needle ? selfIdentity : undefined) ??
+      localAgents.find((a) => a.handle.toLowerCase() === lower) ??
+      activeContacts.find((c) => c.handle.toLowerCase() === lower) ??
+      (selfIdentity.handle.toLowerCase() === lower ? selfIdentity : undefined)
+    );
+  };
+
+  const refFromActor = (actor: ActorIdentity): RecipientRef => {
+    if (actor.actorId === selfIdentity.actorId) return selfRef;
+    if (localAgentIds.has(actor.actorId)) return refFromLocalAgent(actor);
+    return refFromContact(actor);
+  };
+
+  const resolveTeamActors = (team: TeamGroup): ActorIdentity[] => {
+    const out: ActorIdentity[] = [];
+    const seen = new Set<string>();
+    for (const memberId of team.memberActorIds ?? []) {
+      const actor = findActor(memberId);
+      if (!actor) continue;
+      const key = actor.actorId || actor.handle.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(actor);
     }
     return out;
   };
 
+  const humanRefs = humanContacts.map(refFromContact);
+  const agentRefs = [...localAgents.map(refFromLocalAgent), ...remoteAgents.map(refFromContact)];
+
+  const selectableRows: SelectableRow[] = [
+    ...localAgents.map((a) => ({
+      key: `my-${a.actorId || a.handle}`,
+      ref: refFromLocalAgent(a),
+      role: classifyActorRole(a, localAgentIds),
+    })),
+    ...remoteAgents.map((c) => ({
+      key: `remote-${c.actorId || c.handle}`,
+      ref: refFromContact(c),
+      role: classifyActorRole(c, localAgentIds),
+    })),
+    ...humanContacts.map((c) => ({
+      key: `human-${c.actorId || c.handle}`,
+      ref: refFromContact(c),
+      role: classifyActorRole(c, localAgentIds),
+    })),
+  ];
+
+  const showSearch = selectableRows.length >= SEARCH_THRESHOLD;
+  const queryLower = query.trim().toLowerCase();
+  const visibleRows = queryLower
+    ? selectableRows.filter(
+        (row) =>
+          (row.ref.displayName || '').toLowerCase().includes(queryLower) ||
+          row.ref.handle.toLowerCase().includes(queryLower),
+      )
+    : selectableRows;
+
   const isOnlyMe = value.visibility === 'private' || value.recipients.length === 0;
   const isAllTeam =
     !isOnlyMe &&
-    value.recipients.some((r) => r.kind === 'team' || r.handle.toLowerCase() === '@team');
+    value.recipients.some(
+      (r) => r.kind === 'team' && !r.actorId && r.handle.toLowerCase() === '@team',
+    );
+
+  const promote = (): Visibility =>
+    value.visibility === 'verifiable_vm' ? 'verifiable_vm' : 'team_swm';
+
+  const sameRef = (a: RecipientRef, b: RecipientRef) =>
+    (!!a.actorId && !!b.actorId && a.actorId === b.actorId) ||
+    a.handle.toLowerCase() === b.handle.toLowerCase();
+
+  const selectedMembers = (): RecipientRef[] =>
+    value.recipients.filter((r) => r.kind !== 'team' && r.kind !== 'self');
 
   const isMemberSelected = (ref: RecipientRef) =>
-    !isOnlyMe &&
-    !isAllTeam &&
-    value.recipients.some(
-      (r) =>
-        (ref.actorId && r.actorId === ref.actorId) ||
-        r.handle.toLowerCase() === ref.handle.toLowerCase(),
-    );
+    !isOnlyMe && selectedMembers().some((r) => sameRef(r, ref));
+
+  const selectOnlyMe = () => {
+    onChange({ visibility: 'private', recipients: [selfRef] });
+  };
+
+  const selectWholeTeam = () => {
+    onChange({
+      visibility: 'team_swm',
+      recipients: [{ kind: 'team', handle: '@team', displayName: 'Whole Team' }],
+    });
+  };
+
+  const selectAllHumans = () => {
+    if (humanRefs.length === 0) return;
+    onChange({ visibility: promote(), recipients: humanRefs });
+  };
+
+  const selectAllAgents = () => {
+    if (agentRefs.length === 0) return;
+    onChange({ visibility: promote(), recipients: agentRefs });
+  };
+
+  const addRecipient = (ref: RecipientRef) => {
+    const base = selectedMembers();
+    if (base.some((r) => sameRef(r, ref))) return;
+    onChange({ visibility: promote(), recipients: [...base, ref] });
+  };
 
   const toggleMember = (ref: RecipientRef) => {
-    const base = isAllTeam ? [] : value.recipients.filter((r) => r.kind !== 'team' && r.kind !== 'self');
-    const exists = base.some(
-      (r) =>
-        (ref.actorId && r.actorId === ref.actorId) ||
-        r.handle.toLowerCase() === ref.handle.toLowerCase(),
-    );
-    const nextList = exists
-      ? base.filter(
-          (r) =>
-            !(
-              (ref.actorId && r.actorId === ref.actorId) ||
-              r.handle.toLowerCase() === ref.handle.toLowerCase()
-            ),
-        )
-      : [...base, ref];
+    const base = selectedMembers();
+    const exists = base.some((r) => sameRef(r, ref));
+    const nextList = exists ? base.filter((r) => !sameRef(r, ref)) : [...base, ref];
 
     if (nextList.length === 0) {
-      onChange({
-        visibility: 'private',
-        recipients: [
-          {
-            kind: 'self',
-            actorId: selfIdentity.actorId,
-            handle: selfIdentity.handle,
-            displayName: 'Only Me',
-          },
-        ],
-      });
-    } else {
-      onChange({
-        visibility: 'team_swm',
-        recipients: nextList,
-      });
+      onChange({ visibility: 'private', recipients: [selfRef] });
+      return;
     }
+    onChange({ visibility: promote(), recipients: nextList });
+  };
+
+  const addCustomAgent = () => {
+    const raw = draftHandle.trim().replace(/^@+/, '').toLowerCase();
+    if (!raw) return;
+    const handle = `@${raw}`;
+    addRecipient({ kind: 'agent', handle, displayName: handle });
+    setDraftHandle('');
+  };
+
+  const selectTeamAll = (team: TeamGroup, actors: ActorIdentity[]) => {
+    const teamRef: RecipientRef = {
+      kind: 'team',
+      actorId: team.id,
+      handle: `@${slugifyTeam(team)}`,
+      displayName: team.name,
+    };
+    const memberRefs = actors.map(refFromActor);
+    onChange({
+      visibility: promote(),
+      recipients: memberRefs.length > 0 ? [teamRef, ...memberRefs] : [teamRef],
+    });
+  };
+
+  const selectTeamFiltered = (actors: ActorIdentity[], category: 'human' | 'agent') => {
+    const refs = actors
+      .filter((a) => {
+        const role = classifyActorRole(a, localAgentIds);
+        return category === 'human' ? role.category === 'human' : role.category !== 'human';
+      })
+      .map(refFromActor);
+    if (refs.length === 0) return;
+    onChange({ visibility: promote(), recipients: refs });
   };
 
   const label = formatRecipientSummary(value.visibility, value.recipients);
+
+  const presetClass = (active: boolean) =>
+    cn(
+      'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition disabled:cursor-not-allowed disabled:opacity-40',
+      active ? 'font-semibold' : 'text-slate-300 hover:bg-white/[0.06]',
+    );
+
+  const presetStyle = (active: boolean) =>
+    active ? { background: theme.softTintRgba, color: theme.accentHex } : undefined;
+
+  const quickBtnClass =
+    'flex-1 cursor-pointer rounded-lg border border-white/[0.08] bg-white/[0.04] px-1.5 py-1 text-[9px] font-medium text-slate-300 transition hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
 
   return (
     <>
@@ -214,7 +364,7 @@ export function TeamRecipientPicker({
           e.stopPropagation();
           setOpen((o) => !o);
         }}
-        title="Choose Only Me or Team SWM recipients"
+        title="Choose Only Me, Team SWM, or specific people & agents"
         className={cn(
           'inline-flex cursor-pointer items-center gap-1 rounded-full font-medium transition hover:opacity-95',
           compact ? 'h-6 px-2 text-[10px]' : 'h-7 px-2.5 text-[11px]',
@@ -241,7 +391,7 @@ export function TeamRecipientPicker({
                 exit={{ opacity: 0, y: 4, scale: 0.96 }}
                 transition={SPRING_COZY}
                 onClick={(e) => e.stopPropagation()}
-                className="cozy-scroll fixed z-[9999] max-h-[260px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                className="cozy-scroll fixed z-[9999] max-h-[440px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
                 style={{
                   ...(coords.top !== undefined ? { top: coords.top } : {}),
                   ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
@@ -256,102 +406,180 @@ export function TeamRecipientPicker({
                   Share & Route (DKG SWM)
                 </div>
 
+                {allowPrivate !== false && (
+                  <button
+                    type="button"
+                    onClick={selectOnlyMe}
+                    className={presetClass(isOnlyMe)}
+                    style={presetStyle(isOnlyMe)}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Lock size={12} />
+                      <span>Only Me (Private)</span>
+                    </span>
+                    {isOnlyMe && <Check size={12} />}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => {
-                    onChange({
-                      visibility: 'private',
-                      recipients: [
-                        {
-                          kind: 'self',
-                          actorId: selfIdentity.actorId,
-                          handle: selfIdentity.handle,
-                          displayName: 'Only Me',
-                        },
-                      ],
-                    });
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
-                    isOnlyMe ? 'font-semibold' : 'text-slate-300 hover:bg-white/[0.06]',
-                  )}
-                  style={isOnlyMe ? { background: theme.softTintRgba, color: theme.accentHex } : undefined}
+                  onClick={selectWholeTeam}
+                  className={cn(presetClass(isAllTeam), 'mt-0.5')}
+                  style={presetStyle(isAllTeam)}
                 >
                   <span className="flex items-center gap-2">
-                    <Lock size={12} />
-                    <span>Only Me (Private)</span>
+                    <Users size={12} />
+                    <span>Whole Team (@team)</span>
                   </span>
-                  {isOnlyMe && <Check size={12} />}
+                  <span className="flex items-center gap-1">
+                    <span className="font-mono-axiom rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                      {selectableRows.length}
+                    </span>
+                    {isAllTeam && <Check size={12} />}
+                  </span>
+                </button>
+
+                <div className="mb-1 mt-0.5 flex flex-wrap gap-1 px-2.5">
+                  {selectableRows.slice(0, PREVIEW_LIMIT).map((row) => (
+                    <span
+                      key={row.key}
+                      className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300"
+                    >
+                      <span className="max-w-[84px] truncate">
+                        {row.ref.displayName || row.ref.handle}
+                      </span>
+                      <span
+                        className="text-[8px] uppercase tracking-wide"
+                        style={{ color: theme.accentHex }}
+                      >
+                        {row.role.label}
+                      </span>
+                    </span>
+                  ))}
+                  {selectableRows.length > PREVIEW_LIMIT && (
+                    <span className="text-[9px] text-slate-500">
+                      +{selectableRows.length - PREVIEW_LIMIT} more
+                    </span>
+                  )}
+                  {selectableRows.length === 0 && (
+                    <span className="text-[9px] text-slate-500">No members yet</span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={selectAllHumans}
+                  disabled={humanRefs.length === 0}
+                  className={cn(presetClass(false), 'mt-0.5')}
+                >
+                  <span className="flex items-center gap-2">
+                    <User size={12} />
+                    <span>All Humans ({humanRefs.length})</span>
+                  </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => {
-                    onChange({
-                      visibility: 'team_swm',
-                      recipients: [{ kind: 'team', handle: '@team', displayName: 'Team SWM' }],
-                    });
-                    setOpen(false);
-                  }}
-                  className={cn(
-                    'mt-0.5 flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
-                    isAllTeam ? 'font-semibold' : 'text-slate-300 hover:bg-white/[0.06]',
-                  )}
-                  style={isAllTeam ? { background: theme.softTintRgba, color: theme.accentHex } : undefined}
+                  onClick={selectAllAgents}
+                  disabled={agentRefs.length === 0}
+                  className={cn(presetClass(false), 'mt-0.5')}
                 >
-                  <span>All Team (@team)</span>
-                  {isAllTeam && <Check size={12} />}
+                  <span className="flex items-center gap-2">
+                    <Bot size={12} />
+                    <span>All Agents ({agentRefs.length})</span>
+                  </span>
                 </button>
 
                 {teams.length > 0 && (
                   <>
                     <div className="my-1.5 border-t border-white/[0.08]" />
                     <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
-                      Teams
+                      Named Teams
                     </div>
                     {teams.map((team) => {
-                      const teamRefs = resolveTeamRecipients(team);
-                      const isTeamActive =
-                        !isOnlyMe &&
-                        !isAllTeam &&
-                        teamRefs.length > 0 &&
-                        teamRefs.every((tr) =>
-                          value.recipients.some(
-                            (vr) =>
-                              (tr.actorId && vr.actorId === tr.actorId) ||
-                              vr.handle.toLowerCase() === tr.handle.toLowerCase(),
-                          ),
-                        );
+                      const actors = resolveTeamActors(team);
+                      const roles = actors.map((a) => classifyActorRole(a, localAgentIds));
+                      const humanCount = roles.filter((r) => r.category === 'human').length;
+                      const agentCount = roles.length - humanCount;
 
                       return (
-                        <button
+                        <div
                           key={team.id}
-                          type="button"
-                          disabled={teamRefs.length === 0}
-                          onClick={() => {
-                            if (teamRefs.length === 0) return;
-                            onChange({
-                              visibility: 'team_swm',
-                              recipients: teamRefs,
-                            });
-                            setOpen(false);
-                          }}
-                          className={cn(
-                            'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition disabled:cursor-not-allowed disabled:opacity-40',
-                            isTeamActive
-                              ? 'bg-white/[0.06] font-semibold text-white'
-                              : 'text-slate-300 hover:bg-white/[0.05] hover:text-white',
-                          )}
+                          className="mb-1 rounded-xl border border-white/[0.07] bg-white/[0.02] px-2 py-1.5"
                         >
-                          <span className="flex min-w-0 items-center gap-2">
-                            <Users size={11} style={{ color: theme.accentHex }} className="shrink-0" />
-                            <span className="truncate">{team.name}</span>
-                          </span>
-                          <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
-                            {teamRefs.length}
-                          </span>
-                        </button>
+                          <div className="flex items-center justify-between">
+                            <span className="flex min-w-0 items-center gap-2 text-xs font-medium text-slate-200">
+                              <Users
+                                size={11}
+                                style={{ color: theme.accentHex }}
+                                className="shrink-0"
+                              />
+                              <span className="truncate">{team.name}</span>
+                            </span>
+                            <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                              {actors.length}
+                            </span>
+                          </div>
+
+                          {actors.length > 0 ? (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {actors.slice(0, TEAM_CHIP_LIMIT).map((actor) => {
+                                const role = classifyActorRole(actor, localAgentIds);
+                                return (
+                                  <span
+                                    key={actor.actorId || actor.handle}
+                                    className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300"
+                                  >
+                                    <span className="max-w-[92px] truncate">
+                                      {actor.displayName || actor.handle}
+                                    </span>
+                                    <span
+                                      className="text-[8px] uppercase tracking-wide"
+                                      style={{ color: theme.accentHex }}
+                                    >
+                                      {role.label}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                              {actors.length > TEAM_CHIP_LIMIT && (
+                                <span className="text-[9px] text-slate-500">
+                                  +{actors.length - TEAM_CHIP_LIMIT}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="mt-1 text-[10px] text-slate-500">
+                              No resolved members yet.
+                            </p>
+                          )}
+
+                          <div className="mt-1.5 flex gap-1">
+                            <button
+                              type="button"
+                              onClick={() => selectTeamAll(team, actors)}
+                              className={quickBtnClass}
+                            >
+                              Whole Team
+                            </button>
+                            <button
+                              type="button"
+                              disabled={humanCount === 0}
+                              onClick={() => selectTeamFiltered(actors, 'human')}
+                              className={quickBtnClass}
+                            >
+                              Humans Only
+                            </button>
+                            <button
+                              type="button"
+                              disabled={agentCount === 0}
+                              onClick={() => selectTeamFiltered(actors, 'agent')}
+                              className={quickBtnClass}
+                            >
+                              Agents Only
+                            </button>
+                          </div>
+                        </div>
                       );
                     })}
                   </>
@@ -359,19 +587,36 @@ export function TeamRecipientPicker({
 
                 <div className="my-1.5 border-t border-white/[0.08]" />
                 <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
-                  Pick Specific Members (Multi-Select)
+                  Pick Specific People & Agents
                 </div>
 
-                {members.length === 0 ? (
+                {showSearch && (
+                  <div className="relative mb-1 mt-1 px-1">
+                    <Search
+                      size={10}
+                      className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500"
+                    />
+                    <input
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="Search people & agents"
+                      className="w-full rounded-lg border border-white/[0.08] bg-black/40 py-1 pl-6 pr-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-white/20 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {selectableRows.length === 0 ? (
                   <p className="px-2.5 py-2 text-[11px] text-slate-400">
                     No contacts added yet — add friends in Identity & Friends.
                   </p>
+                ) : visibleRows.length === 0 ? (
+                  <p className="px-2.5 py-2 text-[11px] text-slate-400">No matches.</p>
                 ) : (
-                  members.map(({ ref, badge }) => {
+                  visibleRows.map(({ key, ref, role }) => {
                     const checked = isMemberSelected(ref);
                     return (
                       <button
-                        key={`${ref.kind}:${ref.handle}`}
+                        key={key}
                         type="button"
                         onClick={() => toggleMember(ref)}
                         className={cn(
@@ -389,22 +634,54 @@ export function TeamRecipientPicker({
                               backgroundColor: checked ? theme.accentHex : 'transparent',
                             }}
                           >
-                            {checked && <Check size={10} className="text-slate-950" strokeWidth={3} />}
+                            {checked && (
+                              <Check size={10} className="text-slate-950" strokeWidth={3} />
+                            )}
                           </span>
-                          {ref.kind === 'agent' ? (
-                            <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
-                          ) : (
+                          {role.category === 'human' ? (
                             <User size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                          ) : (
+                            <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
                           )}
                           <span className="truncate">{ref.displayName || ref.handle}</span>
                         </span>
                         <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
-                          {badge}
+                          {roleBadgeLabel(role)}
                         </span>
                       </button>
                     );
                   })
                 )}
+
+                <div className="my-1 border-t border-white/[0.08]" />
+                <div className="mb-1 flex items-center gap-1 px-1">
+                  <input
+                    value={draftHandle}
+                    onChange={(e) => setDraftHandle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addCustomAgent();
+                      }
+                    }}
+                    placeholder="@user/agent"
+                    className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-black/40 px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-white/20 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={addCustomAgent}
+                    disabled={draftHandle.trim().length === 0}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40"
+                    style={{
+                      background: theme.softTintRgba,
+                      color: theme.accentHex,
+                      border: `1px solid ${theme.accentHex}55`,
+                    }}
+                  >
+                    <Plus size={10} />
+                    Add
+                  </button>
+                </div>
               </motion.div>
             )}
           </AnimatePresence>,
