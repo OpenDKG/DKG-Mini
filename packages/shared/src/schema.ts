@@ -135,6 +135,7 @@ export const WINDOW_DISPLAY_MODES = [
   'micro',
   'hidden',
   'capture_overlay',
+  'capture_picker',
 ] as const;
 export const WindowDisplayModeSchema = z.enum(WINDOW_DISPLAY_MODES);
 export type WindowDisplayMode = z.infer<typeof WindowDisplayModeSchema>;
