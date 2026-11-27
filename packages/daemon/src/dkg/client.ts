@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   DkgStatusSchema,
   WorkspaceItemSchema,
+  type ActorIdentity,
   type DaemonWsEvent,
   type DkgStatus,
   type HandoffRun,
@@ -240,12 +241,21 @@ export class DkgBridge {
       ...(item.recipients ?? []),
     ];
     const primaryRecipient = allRecipients[0];
-    const recipientIds = Array.from(
-      new Set(allRecipients.map((r) => r.actorId).filter((id): id is string => Boolean(id))),
-    );
-    const recipientHandles = Array.from(
-      new Set(allRecipients.map((r) => r.handle).filter((h): h is string => Boolean(h))),
-    );
+    const recipientIdSet = new Set<string>();
+    const recipientHandlesByKey = new Map<string, string>();
+    for (const recipient of allRecipients) {
+      if (recipient.actorId) {
+        recipientIdSet.add(recipient.actorId);
+      }
+      if (recipient.handle) {
+        const handleKey = recipient.handle.toLowerCase();
+        if (!recipientHandlesByKey.has(handleKey)) {
+          recipientHandlesByKey.set(handleKey, recipient.handle);
+        }
+      }
+    }
+    const recipientIds = Array.from(recipientIdSet);
+    const recipientHandles = Array.from(recipientHandlesByKey.values());
 
     return SwmWirePacketSchema.parse({
       packetId: `swm_${item.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
@@ -651,19 +661,104 @@ export class DkgBridge {
   private maybeAutoAcceptHandoff(item: WorkspaceItem): void {
     if (!this.onAutoAcceptHandoff) return;
 
-    const sender = this.store.findActorByHandleOrId(item.senderId) ??
+    const senderActor =
+      this.store.findActorByHandleOrId(item.senderId) ??
       this.store.findActorByHandleOrId(item.senderHandle);
-    const target = item.handoff?.targetActorId
-      ? this.store.getActorById(item.handoff.targetActorId)
-      : item.handoff?.targetHandle
-        ? this.store.findActorByHandleOrId(item.handoff.targetHandle)
-        : undefined;
+    const trustedSender = Boolean(
+      senderActor && senderActor.trustLevel === 'trusted' && senderActor.autoAcceptHandoffs,
+    );
 
-    const trustedSender = Boolean(sender && sender.trustLevel === 'trusted' && sender.autoAcceptHandoffs);
-    const autoTarget = Boolean(target && target.autoAcceptHandoffs);
+    const localAgents = this.store.listLocalAgents();
+    if (localAgents.length === 0) return;
 
-    if (trustedSender || autoTarget) {
-      this.onAutoAcceptHandoff(item);
+    const matchesAgent = (
+      agent: ActorIdentity,
+      actorId?: string,
+      handle?: string,
+    ): boolean => {
+      if (actorId && agent.actorId === actorId) return true;
+      if (handle && agent.handle.toLowerCase() === handle.toLowerCase()) return true;
+      return false;
+    };
+
+    const allRecipients = [
+      ...(item.recipient ? [item.recipient] : []),
+      ...(item.recipients ?? []),
+    ];
+    const matchedActorIds = new Set<string>();
+    const addMatch = (agent: ActorIdentity): void => {
+      matchedActorIds.add(agent.actorId);
+    };
+
+    const handoffTargetActorId = item.handoff?.targetActorId;
+    const handoffTargetHandle = item.handoff?.targetHandle;
+    if (handoffTargetActorId || handoffTargetHandle) {
+      const targetMatch = localAgents.find((agent) =>
+        matchesAgent(agent, handoffTargetActorId, handoffTargetHandle),
+      );
+      if (targetMatch) {
+        addMatch(targetMatch);
+      }
+    }
+
+    if (matchedActorIds.size === 0) {
+      const agentRecipients = allRecipients.filter((recipient) => recipient.kind === 'agent');
+      for (const agent of localAgents) {
+        if (
+          agentRecipients.some((recipient) =>
+            matchesAgent(agent, recipient.actorId, recipient.handle),
+          )
+        ) {
+          addMatch(agent);
+        }
+      }
+    }
+
+    if (matchedActorIds.size === 0) {
+      const isTeamBroadcast =
+        item.recipient?.kind === 'team' ||
+        item.recipient?.handle?.toLowerCase() === '@team' ||
+        (item.recipients ?? []).some(
+          (recipient) =>
+            recipient.kind === 'team' || recipient.handle?.toLowerCase() === '@team',
+        );
+
+      if (isTeamBroadcast) {
+        const autoAcceptingAgents = localAgents.filter(
+          (agent) => agent.autoAcceptHandoffs === true,
+        );
+        if (autoAcceptingAgents.length > 0) {
+          for (const agent of autoAcceptingAgents) {
+            addMatch(agent);
+          }
+        } else if (trustedSender) {
+          addMatch(localAgents[0]);
+        }
+      }
+    }
+
+    const matchedAgents = localAgents.filter((agent) => matchedActorIds.has(agent.actorId));
+    for (const matchedAgent of matchedAgents) {
+      if (!trustedSender && !matchedAgent.autoAcceptHandoffs) continue;
+
+      let itemForAgent = item;
+      if (item.handoff) {
+        const targetIdMatches = item.handoff.targetActorId === matchedAgent.actorId;
+        const targetHandleMatches =
+          item.handoff.targetHandle.toLowerCase() === matchedAgent.handle.toLowerCase();
+        if (!targetIdMatches || !targetHandleMatches) {
+          itemForAgent = {
+            ...item,
+            handoff: {
+              ...item.handoff,
+              targetActorId: matchedAgent.actorId,
+              targetHandle: matchedAgent.handle,
+            },
+          };
+        }
+      }
+
+      this.onAutoAcceptHandoff(itemForAgent);
     }
   }
 

@@ -1840,6 +1840,10 @@ export class DaemonStore {
       existing.senderHandle.toLowerCase() === item.recipient?.handle.toLowerCase();
 
     const nextRecipient = isStatusReplyToOriginalSender ? existing.recipient : item.recipient;
+    // Keep recipients intact: an inbound update without a recipient list must not wipe the stored one.
+    const nextRecipients = item.recipients ?? existing.recipients;
+    // Preserve newly checked checklist updates from either side of the SWM sync.
+    const nextChecklist = this.mergeChecklistUpdates(existing.checklist, item.checklist);
 
     this.db
       .prepare(
@@ -1856,9 +1860,9 @@ export class DaemonStore {
         item.body,
         item.dueAt ?? null,
         nextRecipient ? JSON.stringify(nextRecipient) : null,
-        item.recipients ? JSON.stringify(item.recipients) : null,
+        nextRecipients ? JSON.stringify(nextRecipients) : null,
         item.targetAgent ?? null,
-        item.checklist ? JSON.stringify(item.checklist) : null,
+        nextChecklist ? JSON.stringify(nextChecklist) : null,
         item.sticky ? JSON.stringify(item.sticky) : null,
         item.handoff ? JSON.stringify(item.handoff) : null,
         item.attachments ? JSON.stringify(item.attachments) : null,
@@ -1871,6 +1875,26 @@ export class DaemonStore {
       );
 
     return { item: this.getItemById(item.id)!, created: false };
+  }
+
+  /**
+   * Merges an inbound checklist into the locally stored one so newly checked steps survive in both
+   * directions: remotely checked steps land with their completedBy/completedAt metadata, while
+   * steps checked locally are never reset by a stale remote copy.
+   */
+  private mergeChecklistUpdates(
+    existing: ChecklistStep[] | undefined,
+    incoming: ChecklistStep[] | undefined,
+  ): ChecklistStep[] | undefined {
+    if (incoming === undefined) return existing;
+    if (existing === undefined || existing.length === 0) return incoming;
+    const existingById = new Map(existing.map((step) => [step.id, step]));
+    return incoming.map((step) => {
+      const local = existingById.get(step.id);
+      if (!local) return step;
+      if (step.done) return step;
+      return local.done ? local : step;
+    });
   }
 
   private insertItemRecord(item: WorkspaceItem): void {
@@ -1922,6 +1946,7 @@ export class DaemonStore {
     if (parsed.kind === 'team') {
       return {
         kind: 'team',
+        ...(parsed.actorId ? { actorId: parsed.actorId } : {}),
         handle: parsed.handle || '@team',
         displayName: parsed.displayName ?? 'Team SWM',
       };
@@ -2107,11 +2132,27 @@ export class DaemonStore {
       actor?.handle ?? (decoded.startsWith('@') ? decoded : `@${decoded}`)
     ).toLowerCase();
 
+    const teams = this.listTeams();
+
     const allItems = this.listItems({
       mode: filter.mode,
       status: filter.status,
       limit: 500,
     });
+
+    const namedTeamMatch = (ref?: RecipientRef): boolean => {
+      if (!ref || ref.kind !== 'team') return false;
+      const refHandle = ref.handle.toLowerCase();
+      if (!ref.actorId && refHandle === '@team') return false;
+      const refName = ref.displayName?.trim().toLowerCase();
+      const team = teams.find((t) => {
+        if (ref.actorId && t.id === ref.actorId) return true;
+        if (refName && t.name.trim().toLowerCase() === refName) return true;
+        const slug = `@${t.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
+        return refHandle !== '@team' && slug === refHandle;
+      });
+      return Boolean(team && team.memberActorIds.includes(targetId));
+    };
 
     const matched = allItems.filter((item) => {
       if (targetHandle === '@team') {
@@ -2129,8 +2170,8 @@ export class DaemonStore {
         return false;
       };
 
-      if (matchesRef(item.recipient)) return true;
-      if (item.recipients?.some(matchesRef)) return true;
+      if (matchesRef(item.recipient) || namedTeamMatch(item.recipient)) return true;
+      if (item.recipients?.some((ref) => matchesRef(ref) || namedTeamMatch(ref))) return true;
       if (item.handoff) {
         if (item.handoff.targetActorId && item.handoff.targetActorId === targetId) return true;
         if (item.handoff.targetHandle.toLowerCase() === targetHandle) return true;
