@@ -5,6 +5,7 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
   EyeOff,
   Inbox,
@@ -35,7 +36,7 @@ import {
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { usePersistedDraft, useSessionSecretDraft } from '../../lib/drafts';
-import { openExternalUrl } from '../../lib/tauri';
+import { isTauriRuntime, openExternalUrl } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
@@ -296,14 +297,20 @@ export function MessageWorkspace({
     setOauthBusy(target);
     stopOAuthPolling();
     try {
+      const tauri = isTauriRuntime();
       const res = await daemonApi.startMailOAuth({
         provider: target,
+        intent: 'auth_and_mail',
+        ...(selfIdentity.handle && selfIdentity.handle !== '@owner'
+          ? { preferredHandle: selfIdentity.handle }
+          : {}),
         clientId: clientId || undefined,
         clientSecret: customClientSecret.trim() || undefined,
-        openBrowser: false,
+        openBrowser: !tauri,
       });
-      const opened = await openExternalUrl(res.authUrl).catch(() => false);
-      if (!opened && typeof window !== 'undefined') window.open(res.authUrl, '_blank', 'noopener');
+      if (tauri) {
+        await openExternalUrl(res.authUrl).catch(() => false);
+      }
       setOauthWait({ provider: target, authUrl: res.authUrl });
       setSetupProvider(null);
       const startedAt = Date.now();
@@ -602,7 +609,7 @@ export function MessageWorkspace({
                     <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
                     <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
                   </svg>
-                  <span>Connect with Google</span>
+                  <span>Continue with Google</span>
                 </button>
                 <button
                   type="button"
@@ -616,7 +623,7 @@ export function MessageWorkspace({
                     <path fill="#00A4EF" d="M1 12h10v10H1z" />
                     <path fill="#FFB900" d="M12 12h10v10H12z" />
                   </svg>
-                  <span>Connect with Microsoft</span>
+                  <span>Continue with Microsoft</span>
                 </button>
               </div>
 
@@ -647,9 +654,27 @@ export function MessageWorkspace({
 
               {setupProvider && (
                 <div className="mt-2 space-y-1.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
-                  <p className="text-[11px] font-bold text-white">
-                    Desktop OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-bold text-white">
+                      1-Time OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openExternalUrl(
+                          setupProvider === 'google'
+                            ? 'https://console.cloud.google.com/apis/credentials'
+                            : 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+                        )
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:text-white"
+                    >
+                      <ExternalLink size={10} />
+                      <span>
+                        {setupProvider === 'google' ? 'Google Cloud Console' : 'Microsoft Entra'}
+                      </span>
+                    </button>
+                  </div>
                   <p className="text-[10px] leading-relaxed text-slate-400">
                     Create a Desktop / public-client OAuth app and add this redirect URI, then paste
                     its Client ID below.
@@ -695,7 +720,7 @@ export function MessageWorkspace({
                     onClick={() => void handleStartOAuth(setupProvider)}
                     className="flex w-full cursor-pointer items-center justify-center rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    Save &amp; Continue in Browser
+                    Save &amp; Open Browser
                   </button>
                 </div>
               )}

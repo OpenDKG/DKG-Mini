@@ -1,13 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  ArrowLeftRight,
   BadgeCheck,
   Ban,
   Bot,
   Check,
   Copy,
   Download,
+  ExternalLink,
   KeyRound,
+  Loader2,
+  LogOut,
   Mail,
   Plus,
   Send,
@@ -28,14 +32,18 @@ import {
   type ActorKind,
   type AddContactRequest,
   type AgentRuntime,
+  type AuthSessionState,
+  type OAuthCapabilities,
+  type OAuthEmailProvider,
   type OtpRequestResponse,
   type RecipientRef,
   type RegisterAgentRequest,
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { daemonApi } from '../../lib/api';
-import { usePersistedDraft } from '../../lib/drafts';
+import { ApiError, daemonApi } from '../../lib/api';
+import { usePersistedDraft, useSessionSecretDraft } from '../../lib/drafts';
+import { isTauriRuntime, openExternalUrl } from '../../lib/tauri';
 import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
@@ -45,9 +53,11 @@ interface IdentityDrawerProps {
   daemonOnline: boolean;
   customization: UiCustomization;
   selfIdentity: ActorIdentity;
+  authSession: AuthSessionState | null;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
   onClose: () => void;
+  onAuthSessionChanged: (session: AuthSessionState, self?: ActorIdentity) => Promise<void> | void;
   onUpdateSelf: (payload: { handle: string; displayName: string; email?: string }) => Promise<void>;
   onOtpVerified: (self: ActorIdentity) => void;
   onOpenRealEmailTab: () => void;
@@ -76,9 +86,11 @@ export function IdentityDrawer({
   daemonOnline,
   customization,
   selfIdentity,
+  authSession,
   localAgents,
   contacts,
   onClose,
+  onAuthSessionChanged,
   onUpdateSelf,
   onOtpVerified,
   onOpenRealEmailTab,
@@ -160,15 +172,75 @@ export function IdentityDrawer({
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Account Session, OAuth, Email OTP Login & Registration (v1.0)
+  const [accountPanel, setAccountPanel] = useState<'none' | 'create' | 'otp' | 'switch'>('none');
+  const [regHandle, setRegHandle] = useState('');
+  const [regDisplayName, setRegDisplayName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
+
+  const [loginOtpEmail, setLoginOtpEmail] = useState('');
+  const [loginOtpHandle, setLoginOtpHandle] = useState('');
+  const [loginOtpChallenge, setLoginOtpChallenge] = useState<OtpRequestResponse | null>(null);
+  const [loginOtpCode, setLoginOtpCode] = useState('');
+
+  const [oauthProviders, setOauthProviders] = useState<OAuthCapabilities | null>(null);
+  const [oauthBusy, setOauthBusy] = useState<OAuthEmailProvider | null>(null);
+  const [oauthWait, setOauthWait] = useState<{
+    provider: OAuthEmailProvider;
+    authUrl: string;
+  } | null>(null);
+  const [setupProvider, setSetupProvider] = useState<OAuthEmailProvider | null>(null);
+  const [customClientId, setCustomClientId] = usePersistedDraft('mail:oauth-client-id', '');
+  const [customClientSecret, setCustomClientSecret] = useSessionSecretDraft(
+    'mail:oauth-client-secret',
+  );
+  const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const oauthPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const stopOAuthPolling = useCallback(() => {
+    if (oauthPollRef.current) {
+      clearInterval(oauthPollRef.current);
+      oauthPollRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (copyIdTimerRef.current) clearTimeout(copyIdTimerRef.current);
+      stopOAuthPolling();
     };
-  }, []);
+  }, [stopOAuthPolling]);
+
+  useEffect(() => {
+    if (!daemonOnline) return;
+    let cancelled = false;
+    void daemonApi
+      .getMailOAuthStatus()
+      .then((res) => {
+        if (!cancelled) setOauthProviders(res.providers);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline]);
+
+  useEffect(() => {
+    if (oauthWait && authSession?.authenticated && authSession.activeUser?.oauthProvider === oauthWait.provider) {
+      stopOAuthPolling();
+      setOauthWait(null);
+      setAccountNotice(
+        `Signed in as ${authSession.activeUser.handle}${authSession.activeUser.email ? ` (${authSession.activeUser.email})` : ''}.`,
+      );
+    }
+  }, [authSession, oauthWait, stopOAuthPolling]);
 
   useEffect(() => {
     setOtpHandle(selfIdentity.handle);
@@ -373,6 +445,202 @@ export function IdentityDrawer({
     }
   };
 
+  const handleStartOAuth = async (target: OAuthEmailProvider) => {
+    if (!daemonOnline) {
+      setErrorMsg('Local daemon is offline — start the daemon to sign in with Google or Microsoft.');
+      return;
+    }
+    const clientId = customClientId.trim();
+    if (!oauthProviders?.[target]?.configured && !clientId) {
+      setSetupProvider(target);
+      return;
+    }
+    setErrorMsg(null);
+    setAccountNotice(null);
+    setOauthBusy(target);
+    stopOAuthPolling();
+    try {
+      const tauri = isTauriRuntime();
+      const preferred =
+        selfIdentity.handle && selfIdentity.handle !== '@owner' ? selfIdentity.handle : undefined;
+      const res = await daemonApi.startMailOAuth({
+        provider: target,
+        intent: 'auth_and_mail',
+        ...(preferred ? { preferredHandle: preferred } : {}),
+        clientId: clientId || undefined,
+        clientSecret: customClientSecret.trim() || undefined,
+        openBrowser: !tauri,
+      });
+      if (tauri) {
+        await openExternalUrl(res.authUrl).catch(() => false);
+      }
+      setOauthWait({ provider: target, authUrl: res.authUrl });
+      setSetupProvider(null);
+      const startedAt = Date.now();
+      oauthPollRef.current = setInterval(() => {
+        if (Date.now() - startedAt > 90_000) {
+          stopOAuthPolling();
+          setOauthWait(null);
+          setErrorMsg('Browser sign-in timed out. Click Continue again to retry.');
+          return;
+        }
+        void daemonApi
+          .getAuthSession()
+          .then(async (session) => {
+            if (!session.authenticated || !session.activeUser) return;
+            if (session.activeUser.oauthProvider !== target) return;
+            stopOAuthPolling();
+            setOauthWait(null);
+            const selfRes = await daemonApi.getSelfIdentity().catch(() => null);
+            await onAuthSessionChanged(session, selfRes?.self);
+            setAccountNotice(
+              `Signed in as ${session.activeUser.handle}${session.activeUser.email ? ` (${session.activeUser.email})` : ''}.`,
+            );
+          })
+          .catch(() => {});
+      }, 1500);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to start OAuth sign-in');
+    } finally {
+      setOauthBusy(null);
+    }
+  };
+
+  const handleCopyRedirect = async (uri: string) => {
+    await navigator.clipboard?.writeText(uri).catch(() => {});
+    setCopiedRedirect(true);
+    setTimeout(() => setCopiedRedirect(false), 1800);
+  };
+
+  const handleLogout = async () => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.logoutAccount();
+      await onAuthSessionChanged(res.session);
+      setAccountPanel('none');
+      setAccountNotice('Signed out. Your saved accounts stay stored locally.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to log off');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleSwitchUser = async (userIdOrHandle: string) => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.switchUserAccount(userIdOrHandle);
+      await onAuthSessionChanged(res.session, res.self);
+      clearSelfDraft();
+      setAccountPanel('none');
+      setAccountNotice(`Switched active account to ${res.self.handle}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to switch account');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleRegisterNewAccount = async () => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    const normalized = normalizeHandle(regHandle, 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      setErrorMsg(check.reason ?? 'Invalid @handle');
+      return;
+    }
+    const displayName = regDisplayName.trim() || normalized.replace(/^@/, '');
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.registerAccount({
+        handle: normalized,
+        displayName,
+        ...(regEmail.trim() ? { email: regEmail.trim() } : {}),
+      });
+      await onAuthSessionChanged(res.session, res.self);
+      clearSelfDraft();
+      setRegHandle('');
+      setRegDisplayName('');
+      setRegEmail('');
+      setAccountPanel('none');
+      setAccountNotice(`Created and signed in as ${res.self.handle}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'That @handle or email is already taken.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to register account');
+      }
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleRequestLoginOtp = async () => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    const emailTrimmed = loginOtpEmail.trim();
+    if (!emailTrimmed || !emailTrimmed.includes('@')) {
+      setErrorMsg('Enter a valid email address for Email OTP sign-in.');
+      return;
+    }
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.requestLoginOtp({
+        email: emailTrimmed,
+        ...(loginOtpHandle.trim() ? { preferredHandle: loginOtpHandle.trim() } : {}),
+      });
+      setLoginOtpChallenge(res);
+      setLoginOtpCode('');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'Preferred @handle is already taken.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to send login code');
+      }
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleVerifyLoginOtp = async () => {
+    if (!daemonOnline || !loginOtpChallenge || accountBusy) return;
+    const cleaned = loginOtpCode.replace(/\s+/g, '').trim();
+    if (cleaned.length !== 6) {
+      setErrorMsg('Enter the 6-digit login code sent to your email.');
+      return;
+    }
+    setErrorMsg(null);
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.verifyLoginOtp({
+        challengeId: loginOtpChallenge.challengeId,
+        email: loginOtpChallenge.email,
+        code: cleaned,
+      });
+      await onAuthSessionChanged(res.session, res.self);
+      clearSelfDraft();
+      setLoginOtpChallenge(null);
+      setLoginOtpCode('');
+      setLoginOtpEmail('');
+      setLoginOtpHandle('');
+      setAccountPanel('none');
+      setAccountNotice(`Signed in as ${res.self.handle} (${res.self.email ?? ''}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Login code verification failed');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
   const handleManualContact = async () => {
     setErrorMsg(null);
     const normalized = normalizeHandle(manualHandle, manualKind);
@@ -448,6 +716,437 @@ export function IdentityDrawer({
             <span>{otpSuccessMsg}</span>
           </div>
         )}
+
+        {accountNotice && (
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200">
+            <BadgeCheck size={14} className="shrink-0" />
+            <span>{accountNotice}</span>
+          </div>
+        )}
+
+        {/* Persistent Account Session, OAuth, Email OTP Login, Switch User & Log Off */}
+        <section
+          className="rounded-2xl p-3"
+          style={{
+            background: '#17181f',
+            border: `1px solid ${authSession && !authSession.authenticated ? 'rgba(251, 191, 36, 0.45)' : 'rgba(255, 255, 255, 0.08)'}`,
+          }}
+        >
+          {authSession && !authSession.authenticated ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="font-mono-axiom rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-amber-200">
+                    Signed Out
+                  </span>
+                  <h3 className="mt-1.5 text-xs font-bold text-white">Sign in to DKG-Mini</h3>
+                </div>
+                <span className="font-mono-axiom text-[9px] text-slate-400">
+                  Stay signed in across restarts
+                </span>
+              </div>
+
+              {/* 1-Click Google & Microsoft OAuth */}
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('google')}
+                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-2 py-2 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <svg width="13" height="13" viewBox="0 0 48 48" aria-hidden="true">
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                  </svg>
+                  <span>Continue with Google</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('microsoft')}
+                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-2 py-2 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <svg width="13" height="13" viewBox="0 0 23 23" aria-hidden="true">
+                    <path fill="#F25022" d="M1 1h10v10H1z" />
+                    <path fill="#7FBA00" d="M12 1h10v10H12z" />
+                    <path fill="#00A4EF" d="M1 12h10v10H1z" />
+                    <path fill="#FFB900" d="M12 12h10v10H12z" />
+                  </svg>
+                  <span>Continue with Microsoft</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setAccountPanel((p) => (p === 'otp' ? 'none' : 'otp'))}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                    accountPanel === 'otp'
+                      ? 'border-white bg-white text-slate-950'
+                      : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
+                  )}
+                >
+                  <Mail size={11} />
+                  <span>Email OTP Sign In</span>
+                </button>
+                {authSession.savedAccounts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAccountPanel((p) => (p === 'switch' ? 'none' : 'switch'))}
+                    className={cn(
+                      'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                      accountPanel === 'switch'
+                        ? 'border-white bg-white text-slate-950'
+                        : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
+                    )}
+                  >
+                    <ArrowLeftRight size={11} />
+                    <span>Switch to Saved Account ({authSession.savedAccounts.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAccountPanel((p) => (p === 'create' ? 'none' : 'create'))}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                    accountPanel === 'create'
+                      ? 'border-white bg-white text-slate-950'
+                      : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
+                  )}
+                >
+                  <UserPlus size={11} />
+                  <span>Create New Account</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                  <span className="truncate text-xs font-bold text-white">
+                    {authSession?.activeUser?.handle ?? selfIdentity.handle}
+                  </span>
+                  <span className="font-mono-axiom hidden rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[9px] font-semibold text-emerald-300 sm:inline-flex">
+                    Stay signed in across restarts
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!daemonOnline || accountBusy}
+                  onClick={() => void handleLogout()}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-rose-500/15 px-2.5 py-1 text-[10px] font-bold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
+                >
+                  <LogOut size={11} />
+                  <span>Log Off</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('google')}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-100 hover:bg-white/[0.12] disabled:opacity-45"
+                >
+                  <span>Continue with Google</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={oauthBusy !== null || !daemonOnline}
+                  onClick={() => void handleStartOAuth('microsoft')}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-100 hover:bg-white/[0.12] disabled:opacity-45"
+                >
+                  <span>Continue with Microsoft</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAccountPanel((p) => (p === 'switch' ? 'none' : 'switch'))}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                >
+                  <ArrowLeftRight size={10} />
+                  <span>Switch User ({authSession?.savedAccounts?.length ?? 1})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAccountPanel((p) => (p === 'create' ? 'none' : 'create'))}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                >
+                  <UserPlus size={10} />
+                  <span>New Account</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAccountPanel((p) => (p === 'otp' ? 'none' : 'otp'))}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                >
+                  <Mail size={10} />
+                  <span>Email OTP Sign In</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {oauthWait && (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-sky-500/12 px-2.5 py-2 text-[11px] text-sky-200">
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 size={12} className="animate-spin" />
+                <span>Waiting for browser sign-in…</span>
+              </span>
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(oauthWait.authUrl)}
+                  className="cursor-pointer font-semibold underline hover:text-white"
+                >
+                  Re-open Browser
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopOAuthPolling();
+                    setOauthWait(null);
+                  }}
+                  className="cursor-pointer font-semibold text-slate-300 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </span>
+            </div>
+          )}
+
+          {setupProvider && (
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-bold text-white">
+                  1-Time OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(
+                      setupProvider === 'google'
+                        ? 'https://console.cloud.google.com/apis/credentials'
+                        : 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:text-white"
+                >
+                  <ExternalLink size={10} />
+                  <span>
+                    {setupProvider === 'google' ? 'Google Cloud Console' : 'Microsoft Entra'}
+                  </span>
+                </button>
+              </div>
+              <p className="text-[10px] leading-relaxed text-slate-400">
+                Create a Desktop / public-client OAuth app and add this redirect URI, then paste its
+                Client ID below.
+              </p>
+              <div className="flex items-center gap-1.5">
+                <code className="font-mono-axiom min-w-0 flex-1 truncate rounded-lg bg-[#17181f] px-2 py-1 text-[10px] text-slate-200">
+                  {oauthProviders?.[setupProvider]?.redirectUri ??
+                    'http://127.0.0.1:43110/api/mail/oauth/callback'}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyRedirect(
+                      oauthProviders?.[setupProvider]?.redirectUri ??
+                        'http://127.0.0.1:43110/api/mail/oauth/callback',
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                >
+                  <span>{copiedRedirect ? 'Copied!' : 'Copy'}</span>
+                </button>
+              </div>
+              <input
+                type="text"
+                value={customClientId}
+                onChange={(e) => setCustomClientId(e.target.value)}
+                placeholder="Client ID"
+                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <input
+                type="password"
+                value={customClientSecret}
+                onChange={(e) => setCustomClientSecret(e.target.value)}
+                placeholder="Client Secret (optional)"
+                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <button
+                type="button"
+                disabled={customClientId.trim().length < 4 || oauthBusy !== null}
+                onClick={() => void handleStartOAuth(setupProvider)}
+                className="flex w-full cursor-pointer items-center justify-center rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                Save &amp; Open Browser
+              </button>
+            </div>
+          )}
+
+          {accountPanel === 'switch' && (authSession?.savedAccounts?.length ?? 0) > 0 && (
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
+              <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Saved Accounts
+              </p>
+              {authSession!.savedAccounts.map((acc) => {
+                const isCurrent =
+                  authSession?.authenticated && authSession.activeUser?.userId === acc.userId;
+                return (
+                  <div
+                    key={acc.userId}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[#17181f] px-2.5 py-1.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[11px] font-semibold text-white">
+                        {acc.displayName}{' '}
+                        <span className="font-mono-axiom text-[10px] text-slate-400">
+                          {acc.handle}
+                        </span>
+                      </p>
+                      <p className="font-mono-axiom truncate text-[9px] text-slate-400">
+                        {acc.email ?? 'Local DKG identity'}
+                        {acc.oauthProvider ? ` · ${acc.oauthProvider}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCurrent || accountBusy}
+                      onClick={() => void handleSwitchUser(acc.userId)}
+                      className="shrink-0 cursor-pointer rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-slate-300"
+                    >
+                      {isCurrent ? 'Active' : 'Switch'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {accountPanel === 'create' && (
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
+              <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Create New Unique Account
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={regHandle}
+                  onChange={(e) => setRegHandle(e.target.value)}
+                  placeholder="@unique_handle"
+                  className="font-mono-axiom rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+                <input
+                  type="text"
+                  value={regDisplayName}
+                  onChange={(e) => setRegDisplayName(e.target.value)}
+                  placeholder="Display Name"
+                  className="rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                />
+              </div>
+              <input
+                type="email"
+                value={regEmail}
+                onChange={(e) => setRegEmail(e.target.value)}
+                placeholder="Email (optional)"
+                className="w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <button
+                type="button"
+                disabled={!daemonOnline || !regHandle.trim() || accountBusy}
+                onClick={() => void handleRegisterNewAccount()}
+                className="flex w-full cursor-pointer items-center justify-center rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-45"
+                style={{
+                  background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                }}
+              >
+                {accountBusy ? 'Creating…' : 'Create Account & Sign In'}
+              </button>
+            </div>
+          )}
+
+          {accountPanel === 'otp' && (
+            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
+              <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Sign in with Email Code (OTP)
+              </p>
+              <input
+                type="email"
+                value={loginOtpEmail}
+                onChange={(e) => setLoginOtpEmail(e.target.value)}
+                placeholder="account@email.com"
+                className="w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <input
+                type="text"
+                value={loginOtpHandle}
+                onChange={(e) => setLoginOtpHandle(e.target.value)}
+                placeholder="Preferred @handle (if new account)"
+                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+              />
+              <button
+                type="button"
+                disabled={!daemonOnline || !loginOtpEmail.trim() || accountBusy}
+                onClick={() => void handleRequestLoginOtp()}
+                className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-45"
+              >
+                <Mail size={11} />
+                <span>{accountBusy ? 'Sending…' : 'Send 6-Digit Login Code'}</span>
+              </button>
+
+              {loginOtpChallenge?.delivery === 'smtp_required' && (
+                <div className="rounded-lg border border-amber-400/35 bg-amber-500/12 p-2">
+                  <p className="text-[10px] text-amber-200">{loginOtpChallenge.message}</p>
+                  <button
+                    type="button"
+                    onClick={onOpenRealEmailTab}
+                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-slate-950"
+                  >
+                    <Mail size={10} />
+                    <span>Connect Email in Mail Tab</span>
+                  </button>
+                </div>
+              )}
+
+              {loginOtpChallenge?.delivery === 'smtp' && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={loginOtpCode}
+                    onChange={(e) =>
+                      setLoginOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))
+                    }
+                    placeholder="6-digit code"
+                    className="font-mono-axiom flex-1 rounded-xl bg-[#17181f] px-2.5 py-1.5 text-center text-xs font-bold tracking-[0.3em] text-white focus:outline-none"
+                    style={{ border: `1px solid ${modeTheme.accentHex}66` }}
+                  />
+                  <button
+                    type="button"
+                    disabled={loginOtpCode.length !== 6 || accountBusy}
+                    onClick={() => void handleVerifyLoginOtp()}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-300 disabled:opacity-45"
+                  >
+                    <KeyRound size={11} />
+                    <span>Verify</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* Own Identity + Invite Card */}
         <section

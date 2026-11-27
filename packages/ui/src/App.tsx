@@ -45,6 +45,7 @@ import {
   type ActorIdentity,
   type AddContactRequest,
   type AgentRuntime,
+  type AuthSessionState,
   type BotMood,
   type ChecklistStep,
   type ClipboardEntry,
@@ -217,6 +218,7 @@ export function App() {
   const [logsByRun, setLogsByRun] = useState<Record<string, HandoffLogLine[]>>({});
   const [activeAlerts, setActiveAlerts] = useState<WorkspaceItem[]>([]);
   const [selfIdentity, setSelfIdentity] = useState<ActorIdentity>(DEFAULT_SELF);
+  const [authSession, setAuthSession] = useState<AuthSessionState | null>(null);
   const [localAgents, setLocalAgents] = useState<ActorIdentity[]>([]);
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
   const [teams, setTeams] = useState<TeamGroup[]>([]);
@@ -573,6 +575,7 @@ export function App() {
         fetchedTeams,
         fetchedWiki,
         fetchedUpdates,
+        fetchedAuthSession,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
@@ -586,6 +589,7 @@ export function App() {
         daemonApi.getTeams().catch(() => []),
         daemonApi.getWikiStatus().catch(() => null),
         daemonApi.getUpdateStatus().catch(() => null),
+        daemonApi.getAuthSession().catch(() => null),
       ]);
 
       if (health.ok) setDaemonOnline(true);
@@ -594,6 +598,7 @@ export function App() {
       }
       if (fetchedWiki) setWikiStatus(fetchedWiki);
       if (fetchedUpdates) setUpdateStatus(fetchedUpdates);
+      if (fetchedAuthSession) setAuthSession(fetchedAuthSession);
       setItems(fetchedItems);
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
@@ -736,6 +741,31 @@ export function App() {
               playChimeIfAllowed(playAlertChime);
             }
             showBanner(`Blackbox Guard ${event.event.action}: ${event.event.summary}`);
+            break;
+          case 'oauth_completed': {
+            const label = event.provider === 'microsoft' ? 'Microsoft' : 'Google';
+            setMailSyncNonce((n) => n + 1);
+            flashMood('happy', 2200);
+            showBanner(`Signed in with ${label}: ${event.email}`);
+            void Promise.all([
+              daemonApi.getAuthSession().catch(() => null),
+              daemonApi.getSelfIdentity().catch(() => null),
+            ]).then(([session, selfRes]) => {
+              if (session) setAuthSession(session);
+              if (selfRes?.self) setSelfIdentity(selfRes.self);
+            });
+            break;
+          }
+          case 'auth_session_changed':
+            void daemonApi
+              .getAuthSession()
+              .then((session) => {
+                setAuthSession(session);
+                if (session.authenticated) {
+                  void refreshAll();
+                }
+              })
+              .catch(() => {});
             break;
         }
       },
@@ -2587,22 +2617,34 @@ export function App() {
                         <h1 className="truncate text-[14px] font-extrabold tracking-tight text-white">
                           {modeTheme.label}
                         </h1>
-                        <button
-                          type="button"
-                          onClick={() => setIdentityOpen(true)}
-                          aria-label="Open identity and verification drawer"
-                          title={
-                            selfIdentity.emailVerified
-                              ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
-                              : 'Configure identity & Email OTP verification'
-                          }
-                          className="font-mono-axiom inline-flex min-w-0 max-w-[126px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
-                        >
-                          <span className="truncate">{selfIdentity.handle}</span>
-                          {selfIdentity.emailVerified && (
-                            <Check size={10} className="shrink-0 text-emerald-400" />
-                          )}
-                        </button>
+                        {authSession && !authSession.authenticated ? (
+                          <button
+                            type="button"
+                            onClick={() => setIdentityOpen(true)}
+                            aria-label="Signed out — click to sign in"
+                            title="Signed out — click to sign in"
+                            className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200 transition hover:bg-amber-500/25 hover:text-white"
+                          >
+                            <span>Signed Out · Sign In</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setIdentityOpen(true)}
+                            aria-label="Open identity and verification drawer"
+                            title={
+                              selfIdentity.emailVerified
+                                ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
+                                : 'Configure identity & Email OTP verification'
+                            }
+                            className="font-mono-axiom inline-flex min-w-0 max-w-[126px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                          >
+                            <span className="truncate">{selfIdentity.handle}</span>
+                            {selfIdentity.emailVerified && (
+                              <Check size={10} className="shrink-0 text-emerald-400" />
+                            )}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -3273,9 +3315,17 @@ export function App() {
                       daemonOnline={daemonOnline}
                       customization={customization}
                       selfIdentity={selfIdentity}
+                      authSession={authSession}
                       localAgents={localAgents}
                       contacts={contacts}
                       onClose={() => setIdentityOpen(false)}
+                      onAuthSessionChanged={async (session, self) => {
+                        setAuthSession(session);
+                        if (self) setSelfIdentity(self);
+                        if (session.authenticated) {
+                          await refreshAll();
+                        }
+                      }}
                       onUpdateSelf={async (payload) => {
                         if (daemonOnline) {
                           const res = await daemonApi.updateSelfIdentity(payload);
