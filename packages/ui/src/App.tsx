@@ -946,7 +946,7 @@ export function App() {
           kind,
           mimeType,
           base64Data,
-          stageToDropShelf: true,
+          stageToDropShelf: kind === 'screenshot',
         });
         if (res.attachment) {
           setStagedAttachments((prev) => [
@@ -1129,7 +1129,11 @@ export function App() {
 
   const handleStartScreenRecording = useCallback(async () => {
     if (mediaRecorderRef.current) return;
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getDisplayMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
       showBanner('Screen recording is not supported in this runtime.');
       return;
     }
@@ -1190,6 +1194,24 @@ export function App() {
         if (ev.data && ev.data.size > 0) {
           recChunksRef.current.push(ev.data);
         }
+      };
+
+      recorder.onerror = () => {
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        recChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        mediaStreamRef.current = null;
+        setCapturePillMode('idle');
+        setRecordingPaused(false);
+        void setTauriPillSize(76, 128);
+        expandPanel(false);
+        flashMood('error', 2000);
+        playChimeIfAllowed(playErrorChime);
+        showBanner('Screen recorder encountered a media encoding error.');
       };
 
       recorder.onstop = () => {

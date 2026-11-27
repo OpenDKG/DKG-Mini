@@ -47,6 +47,7 @@ import {
   StagingValidationError,
   ensureCapturesDir,
   getSandboxPolicy,
+  isPathInsideDir,
   openCapturesFolder,
   removeStagedFileSafely,
   stageUploadedFile,
@@ -1047,7 +1048,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const buf = Buffer.from(stripped.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
         const capturesDir = ensureCapturesDir(dataDir);
         const targetPath = path.resolve(capturesDir, safeName);
-        if (!targetPath.startsWith(path.resolve(capturesDir))) {
+        if (!isPathInsideDir(capturesDir, targetPath)) {
           throw new HttpError(400, 'Unsafe capture target path');
         }
         fs.writeFileSync(targetPath, buf);
