@@ -15,8 +15,9 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BellRing,
-  Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   CircleDot,
   EyeOff,
   GripHorizontal,
@@ -30,11 +31,13 @@ import {
   Play,
   Search,
   Settings,
+  SlidersHorizontal,
   Square,
   Users,
   Video,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   decodeInviteCard,
@@ -84,6 +87,7 @@ import {
   listenTauriWindowModeChanged,
   notifyUser,
   openTauriCapturesFolder,
+  quitTauriApp,
   setTauriDockSide,
   setTauriPillSize,
   setTauriWindowMode,
@@ -111,7 +115,7 @@ import type { HandoffLogLine } from './components/workspace/HandoffWorkspace';
 import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipientPicker';
 import {
   AreaSelectionOverlay,
-  CaptureMenuPopover,
+  CaptureSideRail,
   formatRecTime,
   type CapturePillMode,
 } from './components/capture/CaptureControls';
@@ -263,7 +267,6 @@ export function App() {
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
   const expandedViaHoverRef = useRef(false);
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
-  const captureBtnRef = useRef<HTMLButtonElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
@@ -2074,10 +2077,10 @@ export function App() {
                 onDragLeave={() => setDraggingFileOver(false)}
                 onDrop={handlePanelDrop}
                 className={cn(
-                  'axiom-grid-bg relative flex flex-col overflow-hidden cozy-morph',
+                  'axiom-grid-bg relative flex flex-row overflow-hidden cozy-morph',
                   isFullScreenMobile
                     ? 'h-full w-full rounded-none'
-                    : 'h-[668px] max-h-[calc(100vh-14px)] w-[448px] max-w-[calc(100vw-14px)] rounded-[26px]',
+                    : 'h-[668px] max-h-[calc(100vh-14px)] w-[476px] max-w-[calc(100vw-14px)] rounded-[26px]',
                 )}
                 style={{
                   background: panelSurfaceBackground,
@@ -2121,14 +2124,40 @@ export function App() {
                   <path d="M13 10V1H4" stroke={modeTheme.accentHex} strokeWidth="1.4" strokeLinecap="round" />
                 </svg>
 
+                {/* Vertical Left Capture Rail */}
+                <CaptureSideRail
+                  activeMode={activeMode}
+                  capturePillMode={capturePillMode}
+                  includeAudio={captureIncludeAudio}
+                  recordingDurationSec={recordingDurationSec}
+                  onToggleIncludeAudio={() => setCaptureIncludeAudio((v) => !v)}
+                  onCaptureFullScreen={() => void handleCaptureFullScreen()}
+                  onStartAreaSelection={handleStartAreaSelection}
+                  onStartScreenRecording={() => void handleStartScreenRecording()}
+                  onStopScreenRecording={handleStopScreenRecording}
+                  onToggleScreenshotPill={() => {
+                    const nextMode = capturePillMode === 'screenshot' ? 'idle' : 'screenshot';
+                    void setTauriPillSize(
+                      nextMode === 'screenshot' ? 148 : 76,
+                      nextMode === 'screenshot' ? 168 : 128,
+                    ).then(() => {
+                      setCapturePillMode(nextMode);
+                      setWindowMode('pill');
+                    });
+                  }}
+                  onOpenCapturesFolder={() => void handleOpenCaptures()}
+                />
+
+                {/* Main Workspace Column */}
+                <div className="flex min-w-0 flex-1 flex-col">
                 {/* Header (supports Free Drag on non-button area) */}
                 <header
                   onPointerDown={handleHeaderDragPointerDown}
                   onPointerMove={handleHeaderDragPointerMove}
                   onPointerUp={handleHeaderDragPointerUp}
-                  className="select-none-chrome pt-safe relative z-10 flex shrink-0 cursor-grab items-center justify-between gap-2 px-3.5 pt-3 pb-2 active:cursor-grabbing"
+                  className="select-none-chrome pt-safe relative z-10 flex shrink-0 cursor-grab items-center justify-between gap-1.5 px-3 pt-3 pb-2 active:cursor-grabbing"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
                     <PocketBot
                       mood={voiceActive ? 'listening' : botMood}
                       mode={activeMode}
@@ -2140,10 +2169,10 @@ export function App() {
                       glowRgba={modeTheme.glowRgba}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1">
                         <GripHorizontal size={11} className="shrink-0 opacity-40" />
                         <span
-                          className="font-mono-axiom truncate text-[9px] font-bold uppercase tracking-[0.18em] cozy-morph"
+                          className="font-mono-axiom truncate text-[9px] font-bold uppercase tracking-[0.13em] cozy-morph"
                           style={{ color: modeTheme.accentHex }}
                         >
                           {modeTheme.eyebrow}
@@ -2178,12 +2207,13 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setIdentityOpen(true)}
+                          aria-label="Open identity and verification drawer"
                           title={
                             selfIdentity.emailVerified
                               ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
                               : 'Configure identity & Email OTP verification'
                           }
-                          className="font-mono-axiom inline-flex min-w-0 max-w-[138px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                          className="font-mono-axiom inline-flex min-w-0 max-w-[126px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
                         >
                           <span className="truncate">{selfIdentity.handle}</span>
                           {selfIdentity.emailVerified && (
@@ -2194,14 +2224,15 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Clean spacious header controls: optional Micro->Pill restore chip + at most 4 circular glass buttons */}
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  {/* Clean spacious header controls */}
+                  <div className="flex shrink-0 items-center gap-1">
                     {!isFullScreenMobile && lastNonExpandedMode === 'micro' && (
                       <button
                         type="button"
                         onClick={collapseToPill}
+                        aria-label="Restore normal edge pill"
                         title="Restore Normal Edge Pill"
-                        className="font-mono-axiom inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[10px] font-bold text-slate-950 shadow-sm transition hover:opacity-95"
+                        className="font-mono-axiom inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-bold text-slate-950 shadow-sm transition hover:opacity-95"
                         style={{
                           background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
                           boxShadow: `0 0 14px -2px ${modeTheme.glowRgba}`,
@@ -2213,56 +2244,11 @@ export function App() {
                     )}
 
                     <button
-                      ref={captureBtnRef}
                       type="button"
-                      title="Screenshot & Screen Recorder"
-                      onClick={() => {
-                        setWindowMenuOpen(false);
-                        setCaptureMenuOpen((o) => !o);
-                      }}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
-                      style={
-                        captureMenuOpen || capturePillMode !== 'idle'
-                          ? {
-                              color: modeTheme.accentHex,
-                              borderColor: `${modeTheme.accentHex}66`,
-                              background: modeTheme.softTintRgba,
-                            }
-                          : undefined
-                      }
-                    >
-                      <Camera size={13} />
-                    </button>
-
-                    <CaptureMenuPopover
-                      open={captureMenuOpen}
-                      anchorEl={captureBtnRef.current}
-                      activeMode={activeMode}
-                      capturePillMode={capturePillMode}
-                      includeAudio={captureIncludeAudio}
-                      onToggleIncludeAudio={() => setCaptureIncludeAudio((v) => !v)}
-                      onClose={() => setCaptureMenuOpen(false)}
-                      onCaptureFullScreen={() => void handleCaptureFullScreen()}
-                      onStartAreaSelection={handleStartAreaSelection}
-                      onStartScreenRecording={() => void handleStartScreenRecording()}
-                      onToggleScreenshotPill={() => {
-                        const nextMode = capturePillMode === 'screenshot' ? 'idle' : 'screenshot';
-                        void setTauriPillSize(
-                          nextMode === 'screenshot' ? 148 : 76,
-                          nextMode === 'screenshot' ? 168 : 128,
-                        ).then(() => {
-                          setCapturePillMode(nextMode);
-                          setWindowMode('pill');
-                        });
-                      }}
-                      onOpenCapturesFolder={() => void handleOpenCaptures()}
-                    />
-
-                    <button
-                      type="button"
+                      aria-label={pinned ? 'Unpin panel' : 'Pin panel open'}
                       title={pinned ? 'Unpin (allow hover auto-collapse)' : 'Pin open'}
                       onClick={handleTogglePin}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                       style={
                         pinned
                           ? {
@@ -2273,33 +2259,36 @@ export function App() {
                           : undefined
                       }
                     >
-                      {pinned ? <Pin size={13} /> : <PinOff size={13} />}
+                      {pinned ? <Pin size={12} /> : <PinOff size={12} />}
                     </button>
 
                     <button
                       type="button"
+                      aria-label="Identity and friends"
                       title="Identity & Friends"
                       onClick={() => setIdentityOpen(true)}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
-                      <Users size={13} />
+                      <Users size={12} />
                     </button>
 
                     <button
                       type="button"
+                      aria-label="Open settings"
                       title="Settings"
                       onClick={() => setSettingsOpen(true)}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
-                      <Settings size={13} />
+                      <Settings size={12} />
                     </button>
 
                     <button
                       ref={windowMenuBtnRef}
                       type="button"
-                      title="Window & Collapse Actions"
+                      aria-label="Window and quick actions"
+                      title="Window & Quick Actions"
                       onClick={() => setWindowMenuOpen((o) => !o)}
-                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                       style={
                         windowMenuOpen
                           ? {
@@ -2310,7 +2299,40 @@ export function App() {
                           : undefined
                       }
                     >
-                      <Minimize2 size={13} />
+                      <SlidersHorizontal size={12} />
+                    </button>
+
+                    {!isFullScreenMobile && (
+                      <button
+                        type="button"
+                        aria-label="Collapse to pill mode"
+                        title="Collapse to Tablet / Pill Mode"
+                        onClick={collapseToPill}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-white/25 hover:bg-white/[0.12]"
+                        style={{ color: modeTheme.accentHex }}
+                      >
+                        {dockSide === 'right' ? (
+                          <ChevronRight size={14} />
+                        ) : (
+                          <ChevronLeft size={14} />
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      aria-label="Close application"
+                      title="Close Application"
+                      onClick={() => {
+                        if (inTauri) {
+                          void quitTauriApp();
+                        } else {
+                          collapseToPill();
+                        }
+                      }}
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-rose-400/50 hover:bg-rose-500/20 hover:text-rose-300"
+                    >
+                      <X size={13} />
                     </button>
 
                     {/* Portaled Window Actions Dropdown */}
@@ -2816,6 +2838,7 @@ export function App() {
                     />
                   </div>
                 )}
+                </div>
 
                 {/* Overlays: Identity Drawer, Command Palette, Settings Modal */}
                 <Suspense fallback={null}>

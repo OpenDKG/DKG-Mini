@@ -354,3 +354,147 @@ export function formatRecTime(seconds: number): string {
 }
 
 export const RecordingStopIcon = Square;
+
+interface CaptureSideRailProps {
+  activeMode: WorkspaceMode;
+  capturePillMode: CapturePillMode;
+  includeAudio: boolean;
+  recordingDurationSec?: number;
+  onToggleIncludeAudio: () => void;
+  onCaptureFullScreen: () => void;
+  onStartAreaSelection: () => void;
+  onStartScreenRecording: () => void;
+  onStopScreenRecording?: () => void;
+  onToggleScreenshotPill: () => void;
+  onOpenCapturesFolder: () => void;
+}
+
+export function CaptureSideRail({
+  activeMode,
+  capturePillMode,
+  includeAudio,
+  recordingDurationSec = 0,
+  onToggleIncludeAudio,
+  onCaptureFullScreen,
+  onStartAreaSelection,
+  onStartScreenRecording,
+  onStopScreenRecording,
+  onToggleScreenshotPill,
+  onOpenCapturesFolder,
+}: CaptureSideRailProps) {
+  const theme = MODE_THEMES[activeMode];
+  const isRecording = capturePillMode === 'recording';
+  const isScreenshotPill = capturePillMode === 'screenshot';
+
+  return (
+    <aside
+      aria-label="Capture tools rail"
+      className="select-none-chrome relative z-10 flex w-[38px] shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#0c0d11]/90 py-3 backdrop-blur-xl"
+    >
+      <div className="flex flex-col items-center gap-1.5">
+        <span
+          className="font-mono-axiom mb-0.5 text-[7px] font-bold uppercase tracking-[0.14em] text-slate-500"
+          title="Capture Tools"
+        >
+          CAP
+        </span>
+
+        <button
+          type="button"
+          onClick={onCaptureFullScreen}
+          aria-label="Capture full screen PNG"
+          title="Capture Full Screen (PNG)"
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+        >
+          <Monitor size={13} style={{ color: theme.accentHex }} />
+        </button>
+
+        <button
+          type="button"
+          onClick={onStartAreaSelection}
+          aria-label="Select area screenshot"
+          title="Select Area (Mouse Drag)"
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+        >
+          <Crop size={13} style={{ color: theme.accentHex }} />
+        </button>
+
+        <div className="my-0.5 h-px w-4 bg-white/[0.08]" />
+
+        <button
+          type="button"
+          onClick={isRecording ? onStopScreenRecording : onStartScreenRecording}
+          aria-label={isRecording ? 'Stop screen recording' : 'Record screen video'}
+          title={isRecording ? 'Stop Recording & Save WebM' : 'Record Screen Video (WebM)'}
+          className={cn(
+            'flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border transition',
+            isRecording
+              ? 'animate-pulse border-rose-400/70 bg-rose-500/25 text-rose-200 hover:bg-rose-500/35'
+              : 'border-white/[0.06] bg-white/[0.04] text-rose-300 hover:bg-rose-500/15 hover:text-rose-200',
+          )}
+        >
+          {isRecording ? <Square size={12} className="fill-current" /> : <Video size={13} />}
+        </button>
+
+        {isRecording && (
+          <span
+            aria-label="Recording duration"
+            className="font-mono-axiom rounded-md border border-rose-400/45 bg-rose-500/20 px-1 py-0.5 text-[8px] font-bold tracking-tight text-rose-200"
+          >
+            {formatRecTime(recordingDurationSec)}
+          </span>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleIncludeAudio}
+          aria-label={includeAudio ? 'Disable audio in video recording' : 'Enable audio in video recording'}
+          title={`Include Audio in Video: ${includeAudio ? 'ON' : 'OFF'}`}
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] transition hover:bg-white/[0.12]"
+          style={
+            includeAudio
+              ? {
+                  borderColor: `${theme.accentHex}55`,
+                  background: theme.softTintRgba,
+                  color: theme.accentHex,
+                }
+              : { color: '#94a3b8' }
+          }
+        >
+          {includeAudio ? <Volume2 size={13} /> : <VolumeX size={13} />}
+        </button>
+
+        <div className="my-0.5 h-px w-4 bg-white/[0.08]" />
+
+        <button
+          type="button"
+          onClick={onToggleScreenshotPill}
+          aria-label="Toggle screenshot pill mode"
+          title="Screenshot Pill Mode"
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+          style={
+            isScreenshotPill
+              ? {
+                  borderColor: `${theme.accentHex}66`,
+                  background: theme.softTintRgba,
+                  color: theme.accentHex,
+                }
+              : undefined
+          }
+        >
+          <Pin size={13} />
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={onOpenCapturesFolder}
+        aria-label="Open captures folder"
+        title="Open Captures Folder"
+        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+      >
+        <FolderOpen size={13} style={{ color: theme.accentHex }} />
+      </button>
+    </aside>
+  );
+}
