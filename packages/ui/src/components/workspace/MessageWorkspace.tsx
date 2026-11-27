@@ -32,6 +32,7 @@ import {
   type WorkspaceItem,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
+import { usePersistedDraft, useSessionSecretDraft } from '../../lib/drafts';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
@@ -126,22 +127,22 @@ export function MessageWorkspace({
   const [mailNotice, setMailNotice] = useState<string | null>(null);
 
   // Login form state
-  const [provider, setProvider] = useState<EmailProviderPreset>('gmail');
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
+  const [provider, setProvider] = usePersistedDraft<EmailProviderPreset>('mail:provider', 'gmail');
+  const [loginEmail, setLoginEmail] = usePersistedDraft('mail:login-email', '');
+  const [loginPassword, setLoginPassword] = useSessionSecretDraft('mail:login-password');
   const [showPassword, setShowPassword] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [imapHost, setImapHost] = useState(PROVIDER_DEFAULTS.gmail.imapHost);
-  const [imapPort, setImapPort] = useState(PROVIDER_DEFAULTS.gmail.imapPort);
-  const [smtpHost, setSmtpHost] = useState(PROVIDER_DEFAULTS.gmail.smtpHost);
-  const [smtpPort, setSmtpPort] = useState(PROVIDER_DEFAULTS.gmail.smtpPort);
+  const [imapHost, setImapHost] = usePersistedDraft('mail:imap-host', PROVIDER_DEFAULTS.gmail.imapHost);
+  const [imapPort, setImapPort] = usePersistedDraft('mail:imap-port', PROVIDER_DEFAULTS.gmail.imapPort);
+  const [smtpHost, setSmtpHost] = usePersistedDraft('mail:smtp-host', PROVIDER_DEFAULTS.gmail.smtpHost);
+  const [smtpPort, setSmtpPort] = usePersistedDraft('mail:smtp-port', PROVIDER_DEFAULTS.gmail.smtpPort);
   const [connecting, setConnecting] = useState(false);
 
   // Compose state
-  const [composeOpen, setComposeOpen] = useState(false);
-  const [composeTo, setComposeTo] = useState('');
-  const [composeSubject, setComposeSubject] = useState('');
-  const [composeBody, setComposeBody] = useState('');
+  const [composeOpen, setComposeOpen] = usePersistedDraft('mail:compose-open', false);
+  const [composeTo, setComposeTo] = usePersistedDraft('mail:compose-to', '');
+  const [composeSubject, setComposeSubject] = usePersistedDraft('mail:compose-subject', '');
+  const [composeBody, setComposeBody] = usePersistedDraft('mail:compose-body', '');
   const [sendingMail, setSendingMail] = useState(false);
   const [replyContext, setReplyContext] = useState<string | undefined>(undefined);
   const [composeAiProvider, setComposeAiProvider] = useState<string | null>(null);

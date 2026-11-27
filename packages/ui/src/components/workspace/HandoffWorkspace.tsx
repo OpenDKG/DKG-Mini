@@ -1,3 +1,4 @@
+import { usePersistedDraft } from '../../lib/drafts';
 import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -133,13 +134,14 @@ export function HandoffWorkspace({
   onReorderItems,
   onDeleteItem,
 }: HandoffWorkspaceProps) {
-  const [targetHandle, setTargetHandle] = useState(
+  const [targetHandle, setTargetHandle] = usePersistedDraft(
+    'handoff:targetHandle',
     agents[0]?.handle ?? '@owner/opencode',
   );
-  const [instructions, setInstructions] = useState('');
-  const [maxSteps, setMaxSteps] = useState(15);
-  const [requireApproval, setRequireApproval] = useState(true);
-  const [composerOpen, setComposerOpen] = useState(items.length === 0);
+  const [instructions, setInstructions] = usePersistedDraft('handoff:instructions', '');
+  const [maxSteps, setMaxSteps] = usePersistedDraft('handoff:maxSteps', 15);
+  const [requireApproval, setRequireApproval] = usePersistedDraft('handoff:requireApproval', true);
+  const [composerOpen, setComposerOpen] = usePersistedDraft('handoff:composerOpen', items.length === 0);
   const userToggledComposerRef = useRef(false);
 
   const [expandedItemIds, setExpandedItemIds] = useState<Record<string, boolean>>({});

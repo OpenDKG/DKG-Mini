@@ -6,6 +6,7 @@ import {
   type DragEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { usePersistedDraft } from '../../lib/drafts';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -99,13 +100,13 @@ export function PlanWorkspace({
   onDelete,
   onPopoverOpenChange,
 }: PlanWorkspaceProps) {
-  const [newSteps, setNewSteps] = useState<Record<string, string>>({});
+  const [newSteps, setNewSteps] = usePersistedDraft<Record<string, string>>('plan:newSteps', {});
   const [generatingStepsId, setGeneratingStepsId] = useState<string | null>(null);
   const [aiStepsError, setAiStepsError] = useState<string | null>(null);
   const [expandedPlanIds, setExpandedPlanIds] = useState<Record<string, boolean>>({});
   const [editDetailsOpenIds, setEditDetailsOpenIds] = useState<Record<string, boolean>>({});
-  const [editingBodies, setEditingBodies] = useState<Record<string, string>>({});
-  const [editingTitles, setEditingTitles] = useState<Record<string, string>>({});
+  const [editingBodies, setEditingBodies] = usePersistedDraft<Record<string, string>>('plan:editingBodies', {});
+  const [editingTitles, setEditingTitles] = usePersistedDraft<Record<string, string>>('plan:editingTitles', {});
   const [savingMetaId, setSavingMetaId] = useState<string | null>(null);
   const [planTarget, setPlanTarget] = useState<TeamRecipientPickerValue>({
     visibility: 'private',

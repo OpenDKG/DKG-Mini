@@ -1,3 +1,4 @@
+import { usePersistedDraft } from '../../lib/drafts';
 import { useEffect, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -85,7 +86,7 @@ export function NoteWorkspace({
   onDelete,
   onPopoverOpenChange,
 }: NoteWorkspaceProps) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = usePersistedDraft('note:query', '');
   const [anchoringId, setAnchoringId] = useState<string | null>(null);
   const [copiedUalId, setCopiedUalId] = useState<string | null>(null);
   const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});

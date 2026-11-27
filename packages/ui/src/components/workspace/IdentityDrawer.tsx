@@ -34,6 +34,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
+import { usePersistedDraft } from '../../lib/drafts';
 import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
@@ -59,6 +60,13 @@ interface IdentityDrawerProps {
 
 type AddFriendMode = 'email' | 'handle' | 'card';
 
+interface SelfDraft {
+  handle?: string;
+  displayName?: string;
+  email?: string;
+  dirty: boolean;
+}
+
 export function IdentityDrawer({
   activeMode,
   daemonOnline,
@@ -77,12 +85,22 @@ export function IdentityDrawer({
   onDeleteContact,
   onRouteToRecipient,
 }: IdentityDrawerProps) {
-  const [selfHandle, setSelfHandle] = useState(selfIdentity.handle);
-  const [selfName, setSelfName] = useState(selfIdentity.displayName);
+  // Unsaved identity edits persist across Tablet/Pill collapse; with no unsaved
+  // edits (dirty=false) the fields always mirror the saved selfIdentity.
+  const [selfDraft, setSelfDraft, clearSelfDraft] = usePersistedDraft<SelfDraft>('identity:self', {
+    dirty: false,
+  });
+  const selfHandle = selfDraft.dirty && selfDraft.handle !== undefined ? selfDraft.handle : selfIdentity.handle;
+  const selfName =
+    selfDraft.dirty && selfDraft.displayName !== undefined ? selfDraft.displayName : selfIdentity.displayName;
+  const otpEmail =
+    selfDraft.dirty && selfDraft.email !== undefined ? selfDraft.email : (selfIdentity.email ?? '');
+  const setSelfHandle = (v: string) => setSelfDraft((d) => ({ ...d, handle: v, dirty: true }));
+  const setSelfName = (v: string) => setSelfDraft((d) => ({ ...d, displayName: v, dirty: true }));
+  const setOtpEmail = (v: string) => setSelfDraft((d) => ({ ...d, email: v, dirty: true }));
   const [copiedCard, setCopiedCard] = useState(false);
 
   // Email OTP Verification states
-  const [otpEmail, setOtpEmail] = useState(selfIdentity.email ?? '');
   const [otpHandle, setOtpHandle] = useState(selfIdentity.handle);
   const [otpDisplayName, setOtpDisplayName] = useState(selfIdentity.displayName);
   const [otpChallenge, setOtpChallenge] = useState<OtpRequestResponse | null>(null);
@@ -92,7 +110,7 @@ export function IdentityDrawer({
   const [otpSuccessMsg, setOtpSuccessMsg] = useState<string | null>(null);
 
   // Local Agent states
-  const [agentHandle, setAgentHandle] = useState(() => {
+  const [agentHandle, setAgentHandle] = usePersistedDraft('identity:agent-handle', () => {
     const owner = selfIdentity.handle.replace(/^@/, '');
     return `@${owner}/opencode`;
   });
@@ -101,10 +119,10 @@ export function IdentityDrawer({
 
   // Friend / Agent add states (Email, @handle, or Invite Card)
   const [addMode, setAddMode] = useState<AddFriendMode>('email');
-  const [friendEmail, setFriendEmail] = useState('');
+  const [friendEmail, setFriendEmail, clearFriendEmail] = usePersistedDraft('identity:friend-email', '');
   const [friendHandle, setFriendHandle] = useState('');
-  const [friendName, setFriendName] = useState('');
-  const [inviteUri, setInviteUri] = useState('');
+  const [friendName, setFriendName, clearFriendName] = usePersistedDraft('identity:friend-name', '');
+  const [inviteUri, setInviteUri] = usePersistedDraft('identity:card-input', '');
   const [manualHandle, setManualHandle] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualKind, setManualKind] = useState<ActorKind>('human');
@@ -120,12 +138,9 @@ export function IdentityDrawer({
   }, []);
 
   useEffect(() => {
-    setSelfHandle(selfIdentity.handle);
-    setSelfName(selfIdentity.displayName);
-    if (selfIdentity.email) setOtpEmail(selfIdentity.email);
     setOtpHandle(selfIdentity.handle);
     setOtpDisplayName(selfIdentity.displayName);
-  }, [selfIdentity.handle, selfIdentity.displayName, selfIdentity.email]);
+  }, [selfIdentity.handle, selfIdentity.displayName]);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -228,6 +243,7 @@ export function IdentityDrawer({
     setSaving(true);
     try {
       await onUpdateSelf({ handle: normalized, displayName: selfName.trim() || normalized });
+      clearSelfDraft();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update identity');
     } finally {
@@ -299,6 +315,8 @@ export function IdentityDrawer({
         autoAcceptHandoffs: false,
       });
       setFriendEmail('');
+      clearFriendEmail();
+      clearFriendName();
       setFriendHandle('');
       setFriendName('');
     } catch (err) {

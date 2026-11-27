@@ -753,13 +753,40 @@ export function App() {
     return () => clearInterval(timer);
   }, [items, triggerReminderAlarm]);
 
+  // Track the last real keystroke in any editable field so hover-collapse can
+  // wait a short grace period after typing instead of being blocked forever.
+  const lastKeystrokeAtRef = useRef<number>(0);
+  useEffect(() => {
+    const isEditable = (t: EventTarget | null): boolean => {
+      if (!(t instanceof HTMLElement)) return false;
+      return (
+        t instanceof HTMLInputElement ||
+        t instanceof HTMLTextAreaElement ||
+        t.isContentEditable ||
+        t.getAttribute('contenteditable') === 'true'
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Escape'].includes(e.key)) return;
+      if (isEditable(e.target)) lastKeystrokeAtRef.current = Date.now();
+    };
+    const onInput = (e: Event) => {
+      if (isEditable(e.target)) lastKeystrokeAtRef.current = Date.now();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('input', onInput, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('input', onInput, true);
+    };
+  }, []);
+
   // Hover leave-intent auto-collapse guard
   const canHoverCollapse =
     customization.hoverExpandEnabled &&
     expanded &&
     !isCollapsing &&
     (!pinned || expandedViaHoverRef.current) &&
-    !isTyping &&
     !voiceActive &&
     !anyPopoverOpen &&
     !windowMenuOpen &&
@@ -792,6 +819,8 @@ export function App() {
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = false;
       closeTransientMenus();
+      // Drafts are persisted synchronously, so dropping focus is safe.
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       if (!expanded || isFullScreenMobile) {
         setIsCollapsing(false);
         setWindowMode(targetMode);
@@ -828,9 +857,16 @@ export function App() {
     if (!canHoverCollapse) return;
     clearLeaveCollapseTimer();
     const delay = customization.hoverCollapseDelayMs ?? 420;
-    leaveCollapseTimerRef.current = setTimeout(() => {
+    const fire = () => {
+      const sinceKey = Date.now() - lastKeystrokeAtRef.current;
+      if (sinceKey < 1200) {
+        // Typed very recently: wait out the grace period, then collapse.
+        leaveCollapseTimerRef.current = setTimeout(fire, 1200 - sinceKey + 20);
+        return;
+      }
       collapseFromHover();
-    }, delay);
+    };
+    leaveCollapseTimerRef.current = setTimeout(fire, delay);
   }, [canHoverCollapse, clearLeaveCollapseTimer, collapseFromHover, customization.hoverCollapseDelayMs]);
 
   useEffect(() => {
@@ -870,7 +906,10 @@ export function App() {
               const now = Date.now();
               if (outsideSinceRef.current === null) {
                 outsideSinceRef.current = now;
-              } else if (now - outsideSinceRef.current >= collapseDelayMs) {
+              } else if (
+                now - outsideSinceRef.current >= collapseDelayMs &&
+                !(Date.now() - lastKeystrokeAtRef.current < 1200)
+              ) {
                 collapseFromHover();
               }
             }
@@ -893,7 +932,10 @@ export function App() {
           const now = Date.now();
           if (outsideSinceRef.current === null) {
             outsideSinceRef.current = now;
-          } else if (now - outsideSinceRef.current >= collapseDelayMs) {
+          } else if (
+            now - outsideSinceRef.current >= collapseDelayMs &&
+            !(Date.now() - lastKeystrokeAtRef.current < 1200)
+          ) {
             collapseFromHover();
           }
         }

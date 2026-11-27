@@ -1,3 +1,4 @@
+import { usePersistedDraft } from '../../lib/drafts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -150,7 +151,7 @@ export function MagicInput({
   onTypingChange,
   onSubmit,
 }: MagicInputProps) {
-  const [text, setText] = useState('');
+  const [text, setText] = usePersistedDraft('magic-input:text', '');
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);

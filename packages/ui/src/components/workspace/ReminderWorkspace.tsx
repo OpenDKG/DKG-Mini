@@ -6,6 +6,7 @@ import {
   type DragEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { usePersistedDraft } from '../../lib/drafts';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlarmClock,
@@ -119,11 +120,11 @@ export function ReminderWorkspace({
   onDelete,
   onPopoverOpenChange,
 }: ReminderWorkspaceProps) {
-  const [title, setTitle] = useState('');
-  const [dueLocal, setDueLocal] = useState(() => toLocalDatetimeInputValue(getQuickDate('5m')));
+  const [title, setTitle] = usePersistedDraft('reminder:title', '');
+  const [dueLocal, setDueLocal] = usePersistedDraft('reminder:dueLocal', () => toLocalDatetimeInputValue(getQuickDate('5m')));
   const [submitting, setSubmitting] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [schedulerOpen, setSchedulerOpen] = useState(items.length === 0);
+  const [schedulerOpen, setSchedulerOpen] = usePersistedDraft('reminder:schedulerOpen', items.length === 0);
   const userToggledSchedulerRef = useRef(false);
   const [target, setTarget] = useState<TeamRecipientPickerValue>({
     visibility: 'private',
