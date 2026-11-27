@@ -462,7 +462,12 @@ export function IdentityDrawer({
     try {
       const tauri = isTauriRuntime();
       const preferred =
-        selfIdentity.handle && selfIdentity.handle !== '@owner' ? selfIdentity.handle : undefined;
+        authSession?.authenticated &&
+        !authSession.activeUser?.email &&
+        selfIdentity.handle &&
+        selfIdentity.handle !== '@owner'
+          ? selfIdentity.handle
+          : undefined;
       const res = await daemonApi.startMailOAuth({
         provider: target,
         intent: 'auth_and_mail',

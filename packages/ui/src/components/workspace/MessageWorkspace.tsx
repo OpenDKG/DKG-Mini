@@ -298,12 +298,14 @@ export function MessageWorkspace({
     stopOAuthPolling();
     try {
       const tauri = isTauriRuntime();
+      const preferred =
+        !selfIdentity.email && selfIdentity.handle && selfIdentity.handle !== '@owner'
+          ? selfIdentity.handle
+          : undefined;
       const res = await daemonApi.startMailOAuth({
         provider: target,
         intent: 'auth_and_mail',
-        ...(selfIdentity.handle && selfIdentity.handle !== '@owner'
-          ? { preferredHandle: selfIdentity.handle }
-          : {}),
+        ...(preferred ? { preferredHandle: preferred } : {}),
         clientId: clientId || undefined,
         clientSecret: customClientSecret.trim() || undefined,
         openBrowser: !tauri,
