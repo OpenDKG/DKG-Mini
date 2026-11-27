@@ -14,6 +14,7 @@ import {
   InboxAckRequestSchema,
   ItemStatusSchema,
   OffboardContactRequestSchema,
+  OAuthStartRequestSchema,
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
   ReorderItemsRequestSchema,
@@ -43,6 +44,7 @@ import {
   EmailService,
   LocalSecretVault,
   MailError,
+  renderOAuthResultPage,
   SendEmailSchema,
   type ImapFactory,
   type SmtpFactory,
@@ -78,7 +80,9 @@ const ImportCardSchema = z.object({
   uri: z.string().min(1),
   trustLevel: TrustLevelSchema.exclude(['self']).optional(),
   autoAcceptHandoffs: z.boolean().optional(),
-});
+  handle: z.string().min(2).max(64).optional(),
+  displayName: z.string().min(1).max(64).optional(),
+}); 
 
 const UpdateSettingsSchema = z.object({
   aiProvider: z
@@ -177,6 +181,13 @@ function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(html);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -329,7 +340,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     broadcast,
     imapFactory: options.imapFactory,
     smtpFactory: options.smtpFactory,
+    config,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
   });
+
+  const resolveOAuthBaseUrl = (req: IncomingMessage): string => {
+    if (config.oauthRedirectBaseUrl) return config.oauthRedirectBaseUrl;
+    const host = req.headers.host;
+    if (typeof host === 'string' && /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i.test(host)) {
+      return `http://${host}`;
+    }
+    return `http://${config.host}:${config.port}`;
+  };
 
   const getPublicSettings = () => {
     const base = store.getRuntimeSettings(config);
@@ -391,6 +413,24 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           host: config.host,
           port: config.port,
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/mail/oauth/callback') {
+        // Unauthenticated by design: protected by single-use state + PKCE verifier.
+        try {
+          const result = await emailService.completeOAuthCallback({
+            code: url.searchParams.get('code') ?? undefined,
+            state: url.searchParams.get('state') ?? undefined,
+            error: url.searchParams.get('error') ?? undefined,
+            errorDescription: url.searchParams.get('error_description') ?? undefined,
+          });
+          void result;
+          sendHtml(res, 200, renderOAuthResultPage(true, 'Email connected to DKG Mini! You can close this browser tab.'));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          sendHtml(res, err instanceof MailError ? err.status : 400, renderOAuthResultPage(false, message));
+        }
         return;
       }
 
@@ -861,6 +901,22 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/mail/oauth/status') {
+        sendJson(res, 200, { providers: emailService.getOAuthCapabilities(resolveOAuthBaseUrl(req)) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/mail/oauth/start') {
+        const rawBody = await readJsonBody(req);
+        const input = OAuthStartRequestSchema.parse(rawBody);
+        const started = await emailService.startOAuthFlow({
+          ...input,
+          baseUrl: resolveOAuthBaseUrl(req),
+        });
+        sendJson(res, 200, started);
+        return;
+      }
+
       if (method === 'DELETE' && pathname === '/api/mail/account') {
         emailService.disconnect();
         sendJson(res, 200, {
@@ -924,10 +980,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/contacts/import-card') {
         const rawBody = await readJsonBody(req);
         const input = ImportCardSchema.parse(rawBody);
-        const contact = store.importContactCard(input.uri, {
-          trustLevel: input.trustLevel,
-          autoAcceptHandoffs: input.autoAcceptHandoffs,
-        });
+        let contact;
+        try {
+          contact = store.importContactCard(input.uri, {
+            trustLevel: input.trustLevel,
+            autoAcceptHandoffs: input.autoAcceptHandoffs,
+            handle: input.handle,
+            displayName: input.displayName,
+          });
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          throw new HttpError(400, err instanceof Error ? err.message : String(err));
+        }
         sendJson(res, 201, { contact });
         return;
       }

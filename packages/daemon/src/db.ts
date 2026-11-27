@@ -27,6 +27,8 @@ import {
   UpdateTeamRequestSchema,
   WorkspaceItemSchema,
   decodeInviteCard,
+  INVITE_CARD_PREFIX,
+  parseRawDkgActorId,
   generateActorId,
   isSensitiveClipboardText,
   normalizeHandle,
@@ -481,6 +483,18 @@ export class DaemonStore {
     }
 
     const actorCols = this.db.prepare(`PRAGMA table_info(actors)`).all() as RawRow[];
+    const emailAcctCols = this.db.prepare(`PRAGMA table_info(email_accounts)`).all() as RawRow[];
+    for (const [col, ddl] of [
+      ['auth_method', `TEXT DEFAULT 'password'`],
+      ['oauth_provider', 'TEXT'],
+      ['encrypted_access_token', 'TEXT'],
+      ['encrypted_refresh_token', 'TEXT'],
+      ['token_expires_at', 'TEXT'],
+    ] as const) {
+      if (!emailAcctCols.some((c) => String(c.name) === col)) {
+        this.db.exec(`ALTER TABLE email_accounts ADD COLUMN ${col} ${ddl};`);
+      }
+    }
     if (!actorCols.some((c) => String(c.name) === 'email')) {
       this.db.exec(`ALTER TABLE actors ADD COLUMN email TEXT;`);
     }
@@ -719,10 +733,19 @@ export class DaemonStore {
   }
 
   public importContactCard(
-    uri: string,
-    options?: { trustLevel?: Exclude<TrustLevel, 'self'>; autoAcceptHandoffs?: boolean },
+    uriOrDkgId: string,
+    options?: {
+      trustLevel?: Exclude<TrustLevel, 'self'>;
+      autoAcceptHandoffs?: boolean;
+      handle?: string;
+      displayName?: string;
+    },
   ): ActorIdentity {
-    const payload = decodeInviteCard(uri);
+    const trimmedInput = (uriOrDkgId ?? '').trim();
+    if (!trimmedInput.startsWith(INVITE_CARD_PREFIX)) {
+      return this.importRawDkgId(trimmedInput, options);
+    }
+    const payload = decodeInviteCard(uriOrDkgId);
     const existing = this.getActorById(payload.actorId);
     if (existing && existing.trustLevel === 'self') {
       return existing;
@@ -770,6 +793,86 @@ export class DaemonStore {
       );
 
     return this.getActorById(payload.actorId)!;
+  }
+
+  private importRawDkgId(
+    raw: string,
+    options?: {
+      trustLevel?: Exclude<TrustLevel, 'self'>;
+      autoAcceptHandoffs?: boolean;
+      handle?: string;
+      displayName?: string;
+    },
+  ): ActorIdentity {
+    const parsed = parseRawDkgActorId(raw);
+    if (!parsed.valid) {
+      throw new Error(
+        'Invalid invite card or DKG ID; expected dkgmini://actor/... or dkgm_u_... / dkgm_a_...',
+      );
+    }
+    const existing = this.getActorById(parsed.actorId);
+    if (existing && existing.trustLevel === 'self') {
+      throw new Error('Cannot import your own local DKG ID as an external contact');
+    }
+
+    const alnum = parsed.actorId.slice(7).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const shortHex = (alnum || crypto.createHash('sha256').update(parsed.actorId).digest('hex')).slice(0, 8);
+
+    let handle: string;
+    if (options?.handle?.trim()) {
+      handle = normalizeHandle(options.handle, parsed.kind);
+      const check = validateHandle(handle, parsed.kind);
+      if (!check.valid) {
+        throw new Error(check.reason ?? `Invalid handle ${handle}`);
+      }
+    } else {
+      handle =
+        existing?.handle ?? (parsed.kind === 'agent' ? `@agent:${shortHex}` : `@dkg-${shortHex}`);
+      if (!validateHandle(handle, parsed.kind).valid) {
+        handle = parsed.kind === 'agent' ? `@agent:dkg-${shortHex}` : `@dkg-${shortHex}`;
+      }
+    }
+    const displayName =
+      options?.displayName?.trim() ||
+      existing?.displayName ||
+      (parsed.kind === 'agent' ? `DKG Agent ${shortHex}` : `DKG Peer ${shortHex}`);
+
+    const now = nowIso();
+    const trustLevel = options?.trustLevel ?? existing?.trustLevel ?? 'known';
+    const autoAccept = options?.autoAcceptHandoffs ?? existing?.autoAcceptHandoffs ?? false;
+
+    this.db
+      .prepare(
+        `INSERT INTO actors (
+          actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
+          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(actor_id) DO UPDATE SET
+          kind = excluded.kind,
+          handle = excluded.handle,
+          display_name = excluded.display_name,
+          trust_level = excluded.trust_level,
+          auto_accept_handoffs = excluded.auto_accept_handoffs,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        parsed.actorId,
+        parsed.kind,
+        handle.toLowerCase(),
+        displayName,
+        existing?.email ?? null,
+        existing?.emailVerified ? 1 : 0,
+        existing?.agentRuntime ?? null,
+        existing?.dkgPeerId ?? null,
+        JSON.stringify(existing?.capabilities ?? []),
+        trustLevel,
+        autoAccept ? 1 : 0,
+        existing?.createdAt ?? now,
+        now,
+      );
+
+    return this.getActorById(parsed.actorId)!;
   }
 
   private removeActorFromAllTeams(actorId: string, now = nowIso()): string[] {
