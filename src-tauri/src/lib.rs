@@ -2,10 +2,11 @@ mod platform;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, WebviewWindow,
+    Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -19,10 +20,26 @@ const EXPANDED_WIDTH: f64 = 468.0;
 const EXPANDED_HEIGHT: f64 = 688.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
 
+#[derive(Debug, Clone, Deserialize)]
+struct CaptureRegion {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CaptureScreenResult {
+    path: String,
+    file_name: String,
+    base64_png: String,
+}
+
 struct AppState {
     window_mode: Mutex<String>,
     dock_side: Mutex<String>,
     custom_pos: Mutex<Option<(i32, i32)>>,
+    pill_size: Mutex<(f64, f64)>,
 }
 
 impl Default for AppState {
@@ -31,6 +48,7 @@ impl Default for AppState {
             window_mode: Mutex::new("pill".to_string()),
             dock_side: Mutex::new("right".to_string()),
             custom_pos: Mutex::new(None),
+            pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
         }
     }
 }
@@ -51,17 +69,18 @@ fn normalize_window_mode(mode: &str) -> Result<String, String> {
         "pill" => Ok("pill".to_string()),
         "micro" => Ok("micro".to_string()),
         "hidden" => Ok("hidden".to_string()),
+        "capture_overlay" => Ok("capture_overlay".to_string()),
         other => Err(format!(
-            "Invalid window_mode '{other}': expected 'expanded', 'pill', 'micro', or 'hidden'"
+            "Invalid window_mode '{other}': expected 'expanded', 'pill', 'micro', 'hidden', or 'capture_overlay'"
         )),
     }
 }
 
-fn mode_logical_size(mode: &str) -> (f64, f64) {
+fn mode_logical_size(mode: &str, pill_size: (f64, f64)) -> (f64, f64) {
     match mode {
         "expanded" => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
         "micro" => (MICRO_WIDTH, MICRO_HEIGHT),
-        _ => (PILL_WIDTH, PILL_HEIGHT),
+        _ => pill_size,
     }
 }
 
@@ -101,6 +120,7 @@ fn apply_window_geometry(
     mode: &str,
     dock_side: &str,
     custom_pos: Option<(i32, i32)>,
+    pill_size: (f64, f64),
 ) -> Result<(), String> {
     if mode == "hidden" {
         window
@@ -109,7 +129,29 @@ fn apply_window_geometry(
         return Ok(());
     }
 
-    let (target_w, target_h) = mode_logical_size(mode);
+    if mode == "capture_overlay" {
+        if let Some(monitor) = active_monitor(window)? {
+            let mon_pos = monitor.position();
+            let mon_size = monitor.size();
+            window
+                .set_size(Size::Physical(PhysicalSize::new(
+                    mon_size.width.max(320),
+                    mon_size.height.max(240),
+                )))
+                .map_err(|e| format!("Failed to size capture overlay: {e}"))?;
+            window
+                .set_position(Position::Physical(PhysicalPosition::new(mon_pos.x, mon_pos.y)))
+                .map_err(|e| format!("Failed to position capture overlay: {e}"))?;
+        }
+        let _ = window.set_always_on_top(true);
+        window
+            .show()
+            .map_err(|e| format!("Failed to show capture overlay: {e}"))?;
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
+    let (target_w, target_h) = mode_logical_size(mode, pill_size);
 
     window
         .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
@@ -144,6 +186,7 @@ fn apply_window_geometry(
             .map_err(|e| format!("Failed to position window: {e}"))?;
     }
 
+    let _ = window.set_always_on_top(true);
     window
         .show()
         .map_err(|e| format!("Failed to show window: {e}"))?;
@@ -151,7 +194,7 @@ fn apply_window_geometry(
     Ok(())
 }
 
-/// Resizes between the collapsed PocketBot pill (76x128) and expanded sidecar panel (450x660),
+/// Resizes between the collapsed PocketBot pill and expanded sidecar panel (468x688),
 /// respecting custom dragged coordinates (clamped to monitor work area) when set.
 #[tauri::command]
 fn set_panel_expanded(
@@ -188,11 +231,18 @@ fn set_panel_expanded(
             .map_err(|_| "State lock poisoned".to_string())?;
         *pos_guard
     };
+    let pill_size = {
+        let pill_guard = state
+            .pill_size
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pill_guard
+    };
 
-    apply_window_geometry(&window, &mode, &side, custom_pos)
+    apply_window_geometry(&window, &mode, &side, custom_pos, pill_size)
 }
 
-/// Switches window display mode between "expanded" (450x660), "pill" (76x128), "micro" (44x44), and "hidden".
+/// Switches window display mode between "expanded", "pill", "micro", "hidden", and "capture_overlay".
 #[tauri::command]
 fn set_window_mode(
     window: WebviewWindow,
@@ -232,8 +282,52 @@ fn set_window_mode(
             .map_err(|_| "State lock poisoned".to_string())?;
         *pos_guard
     };
+    let pill_size = {
+        let pill_guard = state
+            .pill_size
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pill_guard
+    };
 
-    apply_window_geometry(&window, &normalized_mode, &active_side, custom_pos)
+    apply_window_geometry(&window, &normalized_mode, &active_side, custom_pos, pill_size)
+}
+
+/// Updates compact Pill dimensions (for capture / screen-recording controls) and applies immediately if in pill mode.
+#[tauri::command]
+fn set_pill_compact_size(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let clamped = (width.clamp(44.0, 220.0), height.clamp(44.0, 260.0));
+    {
+        let mut pill_guard = state
+            .pill_size
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pill_guard = clamped;
+    }
+
+    let mode = {
+        let guard = state
+            .window_mode
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        guard.clone()
+    };
+    if mode == "pill" {
+        let side = state
+            .dock_side
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "right".to_string());
+        let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+        apply_window_geometry(&window, "pill", &side, custom_pos, clamped)?;
+    }
+
+    Ok(())
 }
 
 /// Docks the sidecar window to the active monitor's "right" or "left" work-area edge and clears custom drag offset.
@@ -265,9 +359,16 @@ fn set_dock_side(
             .map_err(|_| "State lock poisoned".to_string())?;
         *pos_guard = None;
     }
+    let pill_size = {
+        let pill_guard = state
+            .pill_size
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pill_guard
+    };
 
     if mode != "hidden" {
-        apply_window_geometry(&window, &mode, &normalized, None)?;
+        apply_window_geometry(&window, &mode, &normalized, None, pill_size)?;
     }
 
     Ok(())
@@ -310,7 +411,15 @@ fn set_window_position(
         guard.clone()
     };
 
-    let (target_w, target_h) = mode_logical_size(&mode);
+    let pill_size = {
+        let guard = state
+            .pill_size
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *guard
+    };
+
+    let (target_w, target_h) = mode_logical_size(&mode, pill_size);
     let (clamped_x, clamped_y) = if let Some(monitor) = active_monitor(&window)? {
         let scale = monitor.scale_factor();
         let phys_w = (target_w * scale).round() as i32;
@@ -370,6 +479,129 @@ fn read_clipboard_text(app: tauri::AppHandle) -> Result<String, String> {
     app.clipboard()
         .read_text()
         .map_err(|e| format!("Failed to read clipboard text: {e}"))
+}
+
+/// Writes plain text directly to the OS clipboard via `tauri-plugin-clipboard-manager`.
+#[tauri::command]
+fn write_clipboard_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    app.clipboard()
+        .write_text(text)
+        .map_err(|e| format!("Failed to write clipboard text: {e}"))
+}
+
+fn encode_base64(data: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARS[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Captures a PNG screenshot (full active monitor or cropped logical/physical region) and saves it to Captures/.
+#[tauri::command]
+fn capture_screen_png(
+    window: WebviewWindow,
+    region: Option<CaptureRegion>,
+) -> Result<CaptureScreenResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let monitor = active_monitor(&window)?
+            .ok_or_else(|| "USE_WEBVIEW_CAPTURE".to_string())?;
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let scale = monitor.scale_factor();
+
+        let (cap_x, cap_y, cap_w, cap_h) = if let Some(r) = region {
+            let rx = mon_pos.x + (r.x as f64 * scale).round() as i32;
+            let ry = mon_pos.y + (r.y as f64 * scale).round() as i32;
+            let rw = ((r.width.max(8) as f64) * scale).round() as i32;
+            let rh = ((r.height.max(8) as f64) * scale).round() as i32;
+            (rx, ry, rw.max(8), rh.max(8))
+        } else {
+            (
+                mon_pos.x,
+                mon_pos.y,
+                (mon_size.width as i32).max(32),
+                (mon_size.height as i32).max(32),
+            )
+        };
+
+        let captures_dir = resolve_captures_dir(None);
+        std::fs::create_dir_all(&captures_dir)
+            .map_err(|e| format!("Failed to prepare Captures directory: {e}"))?;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let file_name = format!("screenshot-{ts}.png");
+        let out_path = captures_dir.join(&file_name);
+        let out_str = out_path.to_string_lossy().to_string();
+
+        let was_visible = window.is_visible().unwrap_or(true);
+        if was_visible {
+            let _ = window.hide();
+            std::thread::sleep(std::time::Duration::from_millis(140));
+        }
+
+        let ps_script = concat!(
+            "Add-Type -AssemblyName System.Drawing; ",
+            "$x = [int]$env:DKG_CAP_X; $y = [int]$env:DKG_CAP_Y; ",
+            "$w = [int]$env:DKG_CAP_W; $h = [int]$env:DKG_CAP_H; ",
+            "$bmp = New-Object System.Drawing.Bitmap($w, $h); ",
+            "$g = [System.Drawing.Graphics]::FromImage($bmp); ",
+            "$g.CopyFromScreen($x, $y, 0, 0, $bmp.Size); ",
+            "$bmp.Save($env:DKG_CAP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); ",
+            "$g.Dispose(); $bmp.Dispose()"
+        );
+
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("DKG_CAP_X", cap_x.to_string())
+            .env("DKG_CAP_Y", cap_y.to_string())
+            .env("DKG_CAP_W", cap_w.to_string())
+            .env("DKG_CAP_H", cap_h.to_string())
+            .env("DKG_CAP_OUT", &out_str)
+            .status();
+
+        if was_visible {
+            let _ = window.show();
+        }
+
+        match status {
+            Ok(s) if s.success() => {
+                let bytes = std::fs::read(&out_path)
+                    .map_err(|e| format!("Failed to read captured PNG: {e}"))?;
+                Ok(CaptureScreenResult {
+                    path: out_str,
+                    file_name,
+                    base64_png: encode_base64(&bytes),
+                })
+            }
+            _ => Err("USE_WEBVIEW_CAPTURE".to_string()),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, region);
+        Err("USE_WEBVIEW_CAPTURE".to_string())
+    }
 }
 
 fn resolve_captures_dir(path: Option<String>) -> PathBuf {
@@ -447,9 +679,14 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "right".to_string());
         let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+        let pill_size = state
+            .pill_size
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
 
         if let Some(win) = app.get_webview_window("main") {
-            let _ = apply_window_geometry(&win, &normalized, &side, custom_pos);
+            let _ = apply_window_geometry(&win, &normalized, &side, custom_pos, pill_size);
             if normalized != "hidden" {
                 let _ = win.set_focus();
             }
@@ -492,9 +729,14 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
         if let Ok(mut pos_guard) = state.custom_pos.lock() {
             *pos_guard = None;
         }
+        let pill_size = state
+            .pill_size
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
         if mode != "hidden" {
             if let Some(win) = app.get_webview_window("main") {
-                let _ = apply_window_geometry(&win, &mode, &normalized, None);
+                let _ = apply_window_geometry(&win, &mode, &normalized, None, pill_size);
             }
         }
         let _ = app.emit("dock-side-changed", normalized);
@@ -524,19 +766,22 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_panel_expanded,
             set_window_mode,
+            set_pill_compact_size,
             set_dock_side,
             start_window_drag,
             set_window_position,
             get_window_position,
             hide_to_tray,
             read_clipboard_text,
+            write_clipboard_text,
+            capture_screen_png,
             open_captures_folder,
             notify_user
         ])
         .setup(move |app| {
             // Position collapsed PocketBot pill cleanly on the right edge on startup.
             if let Some(main_win) = app.get_webview_window("main") {
-                let _ = apply_window_geometry(&main_win, "pill", "right", None);
+                let _ = apply_window_geometry(&main_win, "pill", "right", None, (PILL_WIDTH, PILL_HEIGHT));
             }
 
             // Register global shortcut: Alt+Space, falling back to Ctrl+Shift+Space.
