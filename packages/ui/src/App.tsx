@@ -915,6 +915,10 @@ export function App() {
           ]);
         }
         void writeTauriClipboardText(res.path);
+        const opened = await openTauriCapturesFolder(res.path);
+        if (!opened && daemonOnline) {
+          void daemonApi.openCaptures(true).catch(() => {});
+        }
         showBanner(`Saved ${res.fileName} to Captures/`);
         return;
       }
@@ -933,6 +937,24 @@ export function App() {
     [daemonOnline, showBanner],
   );
 
+  const stageNativeScreenshot = useCallback(
+    (fileName: string, base64Png: string) => {
+      if (!daemonOnline || !base64Png) return;
+      void daemonApi
+        .uploadStaging({
+          name: fileName,
+          mimeType: 'image/png',
+          base64Data: base64Png,
+          exifStripped: false,
+        })
+        .then((att) => {
+          setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+        })
+        .catch(() => {});
+    },
+    [daemonOnline],
+  );
+
   const handleCaptureFullScreen = useCallback(async () => {
     try {
       if (windowMode === 'capture_overlay') {
@@ -945,6 +967,10 @@ export function App() {
         const native = await captureTauriScreenPng();
         if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
           void writeTauriClipboardText(native.path);
+          void openTauriCapturesFolder(native.path).then((opened) => {
+            if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
+          });
+          stageNativeScreenshot(native.fileName, native.base64Png);
           flashMood('happy', 1500);
           playChimeIfAllowed(playSuccessChime);
           showBanner(`Screenshot saved: ${native.fileName}`);
@@ -964,10 +990,12 @@ export function App() {
     }
   }, [
     captureWebDisplayFrame,
+    daemonOnline,
     flashMood,
     persistCapturedAsset,
     playChimeIfAllowed,
     showBanner,
+    stageNativeScreenshot,
     windowMode,
   ]);
 
@@ -989,15 +1017,18 @@ export function App() {
       await new Promise((r) => setTimeout(r, 160));
       try {
         if (isTauriRuntime()) {
-          const dpr = window.devicePixelRatio || 1;
           const native = await captureTauriScreenPng({
-            x: Math.round(region.x * dpr),
-            y: Math.round(region.y * dpr),
-            width: Math.max(1, Math.round(region.width * dpr)),
-            height: Math.max(1, Math.round(region.height * dpr)),
+            x: Math.round(region.x),
+            y: Math.round(region.y),
+            width: Math.max(1, Math.round(region.width)),
+            height: Math.max(1, Math.round(region.height)),
           });
           if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
             void writeTauriClipboardText(native.path);
+            void openTauriCapturesFolder(native.path).then((opened) => {
+              if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
+            });
+            stageNativeScreenshot(native.fileName, native.base64Png);
             flashMood('happy', 1500);
             playChimeIfAllowed(playSuccessChime);
             showBanner(`Area screenshot saved: ${native.fileName}`);
@@ -1018,11 +1049,13 @@ export function App() {
     },
     [
       captureWebDisplayFrame,
+      daemonOnline,
       flashMood,
       handleCancelAreaSelection,
       persistCapturedAsset,
       playChimeIfAllowed,
       showBanner,
+      stageNativeScreenshot,
     ],
   );
 
