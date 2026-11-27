@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type Poin
 import { motion } from 'motion/react';
 import { Camera, Crop, Monitor, Pause, Play, Square, X } from 'lucide-react';
 import type { BotMood, UiCustomization, WorkspaceMode } from '@dkg-mini/shared';
-import { isTauriRuntime, setTauriPillSize, startTauriWindowDrag, type DockSide } from '../../lib/tauri';
+import { isTauriRuntime, setTauriPillSize, snapTauriAfterDrag, startTauriWindowDrag, type DockSide } from '../../lib/tauri';
 import { getIconShapeStyle, resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { formatRecTime, type CapturePillMode } from '../capture/CaptureControls';
@@ -28,6 +28,7 @@ interface EdgePillProps {
   onExpand: (viaHover?: boolean) => void;
   onDragExpand: (files?: File[]) => void;
   onPreviewDragDelta?: (dx: number, dy: number) => void;
+  onDockSideSnapped?: (side: DockSide) => void;
   onContextMenu?: (e: MouseEvent) => void;
 }
 
@@ -51,6 +52,7 @@ export function EdgePill({
   onExpand,
   onDragExpand,
   onPreviewDragDelta,
+  onDockSideSnapped,
   onContextMenu,
 }: EdgePillProps) {
   const [hovered, setHovered] = useState(false);
@@ -139,7 +141,12 @@ export function EdgePill({
       if (isTauriRuntime()) {
         st.active = false;
         setDraggingPointer(false);
-        void startTauriWindowDrag();
+        void startTauriWindowDrag().then(async () => {
+          const anchor = await snapTauriAfterDrag();
+          if (anchor) {
+            onDockSideSnapped?.(anchor.dockSide);
+          }
+        });
         return;
       }
       try {
@@ -174,6 +181,10 @@ export function EdgePill({
     if (!wasDrag) {
       clearHoverTimer();
       onExpand(false);
+    } else if (!isTauriRuntime() && typeof window !== 'undefined') {
+      const midX = window.innerWidth / 2;
+      const nextSide: DockSide = e.clientX < midX ? 'left' : 'right';
+      onDockSideSnapped?.(nextSide);
     }
   };
 
@@ -292,7 +303,12 @@ export function EdgePill({
         onContextMenu={onContextMenu}
         onPointerDown={(e) => {
           if (e.button === 0 && !(e.target as HTMLElement).closest('button') && isTauriRuntime()) {
-            void startTauriWindowDrag();
+            void startTauriWindowDrag().then(async () => {
+              const anchor = await snapTauriAfterDrag();
+              if (anchor) {
+                onDockSideSnapped?.(anchor.dockSide);
+              }
+            });
           }
         }}
         initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}

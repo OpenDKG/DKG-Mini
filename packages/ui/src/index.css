@@ -75,6 +75,15 @@ button {
   color-scheme: dark;
 }
 
+.theme-dark input[type='datetime-local']::-webkit-calendar-picker-indicator {
+  filter: invert(0.88);
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
 .theme-dark option {
   background-color: #0d1020;
   color: #f8fafc;

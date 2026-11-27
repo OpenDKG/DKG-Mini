@@ -7,7 +7,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
+  type ComponentType,
   type DragEvent,
+  type LazyExoticComponent,
   type MouseEvent,
   type PointerEvent,
 } from 'react';
@@ -79,7 +82,9 @@ import {
 } from './lib/sound';
 import {
   captureTauriScreenPng,
+  getTauriWindowAnchorState,
   hideTauriToTray,
+  isCursorInsideTauriWindow,
   isTauriRuntime,
   listenTauriDockSideChanged,
   listenTauriOpenCaptures,
@@ -91,6 +96,7 @@ import {
   setTauriDockSide,
   setTauriPillSize,
   setTauriWindowMode,
+  snapTauriAfterDrag,
   startTauriWindowDrag,
   writeTauriClipboardText,
   type DockSide,
@@ -120,24 +126,58 @@ import {
   type CapturePillMode,
 } from './components/capture/CaptureControls';
 
+// Extended workspace props implemented by v07-coder-4
+interface SharedWorkspaceTeamProps {
+  teams?: TeamGroup[];
+  onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
+}
+
+interface StickyWorkspaceTeamProps extends SharedWorkspaceTeamProps {
+  onSendSticky?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
+}
+
+const NoteWorkspacePanel = NoteWorkspace as unknown as ComponentType<
+  ComponentProps<typeof NoteWorkspace> & SharedWorkspaceTeamProps
+>;
+
 const DropShelf = lazy(() =>
   import('./components/workspace/DropShelf').then((m) => ({ default: m.DropShelf })),
 );
 const StickyWorkspace = lazy(() =>
   import('./components/workspace/StickyWorkspace').then((m) => ({ default: m.StickyWorkspace })),
-);
+) as unknown as LazyExoticComponent<
+  ComponentType<
+    ComponentProps<typeof import('./components/workspace/StickyWorkspace').StickyWorkspace> &
+      StickyWorkspaceTeamProps
+  >
+>;
 const ReminderWorkspace = lazy(() =>
   import('./components/workspace/ReminderWorkspace').then((m) => ({ default: m.ReminderWorkspace })),
-);
+) as unknown as LazyExoticComponent<
+  ComponentType<
+    ComponentProps<typeof import('./components/workspace/ReminderWorkspace').ReminderWorkspace> &
+      SharedWorkspaceTeamProps
+  >
+>;
 const PlanWorkspace = lazy(() =>
   import('./components/workspace/PlanWorkspace').then((m) => ({ default: m.PlanWorkspace })),
-);
+) as unknown as LazyExoticComponent<
+  ComponentType<
+    ComponentProps<typeof import('./components/workspace/PlanWorkspace').PlanWorkspace> &
+      SharedWorkspaceTeamProps
+  >
+>;
 const MessageWorkspace = lazy(() =>
   import('./components/workspace/MessageWorkspace').then((m) => ({ default: m.MessageWorkspace })),
 );
 const HandoffWorkspace = lazy(() =>
   import('./components/workspace/HandoffWorkspace').then((m) => ({ default: m.HandoffWorkspace })),
-);
+) as unknown as LazyExoticComponent<
+  ComponentType<
+    ComponentProps<typeof import('./components/workspace/HandoffWorkspace').HandoffWorkspace> &
+      SharedWorkspaceTeamProps
+  >
+>;
 const IdentityDrawer = lazy(() =>
   import('./components/workspace/IdentityDrawer').then((m) => ({ default: m.IdentityDrawer })),
 );
@@ -258,12 +298,17 @@ export function App() {
     right: 16,
   });
   const [lastNonExpandedMode, setLastNonExpandedMode] = useState<'pill' | 'micro'>('pill');
+  const [isCollapsing, setIsCollapsing] = useState(false);
   const [messageTab, setMessageTab] = useState<MessageWorkspaceTab>('email');
   const [mailSyncNonce, setMailSyncNonce] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const collapseAnimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outsideSinceRef = useRef<number | null>(null);
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
   const expandedViaHoverRef = useRef(false);
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
@@ -434,6 +479,28 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
+  // Sync initial Tauri anchor dockSide on mount & clean up timers
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      let cancelled = false;
+      void getTauriWindowAnchorState().then((anchor) => {
+        if (cancelled || !anchor) return;
+        setDockSide(anchor.dockSide);
+        window.localStorage.setItem(DOCK_STORAGE_KEY, anchor.dockSide);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (collapseAnimTimerRef.current) clearTimeout(collapseAnimTimerRef.current);
+    };
+  }, []);
+
   // Sync Tauri window mode
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -451,8 +518,16 @@ export function App() {
     void listenTauriTogglePanel(() => {
       setWindowMode((prev) => {
         const next = prev === 'expanded' ? lastNonExpandedModeRef.current : 'expanded';
-        if (next === 'expanded') playChimeIfAllowed(playOpenChime);
-        else playChimeIfAllowed(playCloseChime);
+        if (next === 'expanded') {
+          setIsCollapsing(false);
+          playChimeIfAllowed(playOpenChime);
+        } else {
+          setWindowMenuOpen(false);
+          setCaptureMenuOpen(false);
+          setAnyPopoverOpen(false);
+          setContextMenu((m) => (m.open ? { ...m, open: false } : m));
+          playChimeIfAllowed(playCloseChime);
+        }
         return next;
       });
     }).then((fn) => {
@@ -713,6 +788,7 @@ export function App() {
   const canHoverCollapse =
     customization.hoverExpandEnabled &&
     expanded &&
+    !isCollapsing &&
     (!pinned || expandedViaHoverRef.current) &&
     !isTyping &&
     !voiceActive &&
@@ -727,38 +803,151 @@ export function App() {
     !contextMenu.open &&
     !isFullScreenMobile;
 
+  const closeTransientMenus = useCallback(() => {
+    setWindowMenuOpen(false);
+    setCaptureMenuOpen(false);
+    setAnyPopoverOpen(false);
+    setContextMenu((m) => (m.open ? { ...m, open: false } : m));
+  }, []);
+
   const clearLeaveCollapseTimer = useCallback(() => {
+    outsideSinceRef.current = null;
     if (leaveCollapseTimerRef.current) {
       clearTimeout(leaveCollapseTimerRef.current);
       leaveCollapseTimerRef.current = null;
     }
   }, []);
 
+  const beginCollapse = useCallback(
+    (targetMode: 'pill' | 'micro') => {
+      clearLeaveCollapseTimer();
+      expandedViaHoverRef.current = false;
+      closeTransientMenus();
+      if (!expanded || isFullScreenMobile) {
+        setIsCollapsing(false);
+        setWindowMode(targetMode);
+        playChimeIfAllowed(playCloseChime);
+        return;
+      }
+      if (isCollapsing) return;
+      if (collapseAnimTimerRef.current) {
+        clearTimeout(collapseAnimTimerRef.current);
+      }
+      setIsCollapsing(true);
+      playChimeIfAllowed(playCloseChime);
+      collapseAnimTimerRef.current = setTimeout(() => {
+        setWindowMode(targetMode);
+        setIsCollapsing(false);
+        collapseAnimTimerRef.current = null;
+      }, 175);
+    },
+    [
+      clearLeaveCollapseTimer,
+      closeTransientMenus,
+      expanded,
+      isCollapsing,
+      isFullScreenMobile,
+      playChimeIfAllowed,
+    ],
+  );
+
+  const collapseFromHover = useCallback(() => {
+    beginCollapse(lastNonExpandedModeRef.current);
+  }, [beginCollapse]);
+
   const scheduleLeaveCollapse = useCallback(() => {
     if (!canHoverCollapse) return;
     clearLeaveCollapseTimer();
     const delay = customization.hoverCollapseDelayMs ?? 420;
     leaveCollapseTimerRef.current = setTimeout(() => {
-      expandedViaHoverRef.current = false;
-      setWindowMode(lastNonExpandedModeRef.current);
+      collapseFromHover();
     }, delay);
-  }, [canHoverCollapse, clearLeaveCollapseTimer, customization.hoverCollapseDelayMs]);
+  }, [canHoverCollapse, clearLeaveCollapseTimer, collapseFromHover, customization.hoverCollapseDelayMs]);
 
   useEffect(() => {
     if (!canHoverCollapse) {
       clearLeaveCollapseTimer();
       return;
     }
-    const onDocMouseLeave = () => scheduleLeaveCollapse();
+
+    const collapseDelayMs = customization.hoverCollapseDelayMs ?? 420;
+    const onDocMouseLeave = () => {
+      lastPointerPosRef.current = { x: -9999, y: -9999 };
+      scheduleLeaveCollapse();
+    };
     const onWindowBlur = () => scheduleLeaveCollapse();
+    const onPointerMove = (e: globalThis.PointerEvent) => {
+      lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+    };
+
     document.addEventListener('mouseleave', onDocMouseLeave);
     window.addEventListener('blur', onWindowBlur);
+    if (!isTauriRuntime()) {
+      window.addEventListener('pointermove', onPointerMove, { passive: true });
+    }
+
+    let cancelled = false;
+    let checking = false;
+    const interval = setInterval(() => {
+      if (cancelled || checking) return;
+      if (isTauriRuntime()) {
+        checking = true;
+        void isCursorInsideTauriWindow(8)
+          .then((inside) => {
+            if (cancelled) return;
+            if (inside) {
+              outsideSinceRef.current = null;
+            } else {
+              const now = Date.now();
+              if (outsideSinceRef.current === null) {
+                outsideSinceRef.current = now;
+              } else if (now - outsideSinceRef.current >= collapseDelayMs) {
+                collapseFromHover();
+              }
+            }
+          })
+          .finally(() => {
+            checking = false;
+          });
+      } else {
+        const pt = lastPointerPosRef.current;
+        const rect = panelRef.current?.getBoundingClientRect();
+        if (!rect || !pt) return;
+        const inside =
+          pt.x >= rect.left - 8 &&
+          pt.x <= rect.right + 8 &&
+          pt.y >= rect.top - 8 &&
+          pt.y <= rect.bottom + 8;
+        if (inside) {
+          outsideSinceRef.current = null;
+        } else {
+          const now = Date.now();
+          if (outsideSinceRef.current === null) {
+            outsideSinceRef.current = now;
+          } else if (now - outsideSinceRef.current >= collapseDelayMs) {
+            collapseFromHover();
+          }
+        }
+      }
+    }, 180);
+
     return () => {
+      cancelled = true;
+      clearInterval(interval);
       clearLeaveCollapseTimer();
       document.removeEventListener('mouseleave', onDocMouseLeave);
       window.removeEventListener('blur', onWindowBlur);
+      if (!isTauriRuntime()) {
+        window.removeEventListener('pointermove', onPointerMove);
+      }
     };
-  }, [canHoverCollapse, clearLeaveCollapseTimer, scheduleLeaveCollapse]);
+  }, [
+    canHoverCollapse,
+    clearLeaveCollapseTimer,
+    collapseFromHover,
+    customization.hoverCollapseDelayMs,
+    scheduleLeaveCollapse,
+  ]);
 
   const handlePanelMouseEnter = () => {
     clearLeaveCollapseTimer();
@@ -812,6 +1001,11 @@ export function App() {
 
   const expandPanel = useCallback(
     (viaHover?: boolean) => {
+      if (collapseAnimTimerRef.current) {
+        clearTimeout(collapseAnimTimerRef.current);
+        collapseAnimTimerRef.current = null;
+      }
+      setIsCollapsing(false);
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = Boolean(viaHover);
       setWindowMode('expanded');
@@ -821,22 +1015,22 @@ export function App() {
   );
 
   const collapseToPill = useCallback(() => {
-    clearLeaveCollapseTimer();
-    expandedViaHoverRef.current = false;
-    setWindowMode('pill');
-    playChimeIfAllowed(playCloseChime);
-  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+    beginCollapse('pill');
+  }, [beginCollapse]);
 
   const minimizeToMicro = useCallback(() => {
-    clearLeaveCollapseTimer();
-    expandedViaHoverRef.current = false;
-    setWindowMode('micro');
-    playChimeIfAllowed(playCloseChime);
-  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+    beginCollapse('micro');
+  }, [beginCollapse]);
 
   const handleHideToTray = useCallback(() => {
+    if (collapseAnimTimerRef.current) {
+      clearTimeout(collapseAnimTimerRef.current);
+      collapseAnimTimerRef.current = null;
+    }
+    setIsCollapsing(false);
     clearLeaveCollapseTimer();
     expandedViaHoverRef.current = false;
+    closeTransientMenus();
     if (isTauriRuntime()) {
       void hideTauriToTray();
       setWindowMode('hidden');
@@ -844,7 +1038,7 @@ export function App() {
       setWindowMode(lastNonExpandedModeRef.current);
       showBanner('Hidden to tray (in desktop mode)');
     }
-  }, [clearLeaveCollapseTimer, showBanner]);
+  }, [clearLeaveCollapseTimer, closeTransientMenus, showBanner]);
 
   const handleTogglePin = useCallback(() => {
     expandedViaHoverRef.current = false;
@@ -1655,6 +1849,45 @@ export function App() {
     flashMood('happy', 1400);
   };
 
+  const handleReorderItems = useCallback(
+    async (mode: WorkspaceMode, orderedIds: string[]) => {
+      const orderMap = new Map<string, number>();
+      orderedIds.forEach((id, idx) => orderMap.set(id, idx));
+
+      setItems((prev) =>
+        prev.map((item) => {
+          if (item.mode !== mode) return item;
+          const nextOrder = orderMap.get(item.id);
+          return nextOrder !== undefined ? { ...item, sortOrder: nextOrder } : item;
+        }),
+      );
+
+      if (daemonOnline) {
+        const remoteIds = orderedIds.filter((id) => !id.startsWith('local_'));
+        if (remoteIds.length > 0) {
+          const res = await daemonApi.reorderItems(mode, remoteIds);
+          if (res.items?.length) {
+            const updatedById = new Map(res.items.map((i) => [i.id, i]));
+            setItems((prev) => prev.map((i) => updatedById.get(i.id) ?? i));
+          }
+        }
+      }
+    },
+    [daemonOnline],
+  );
+
+  const handleSendSticky = async (itemId: string, target: TeamRecipientPickerValue) => {
+    const patch = resolveTargetPatch(target);
+    await handleUpdateItemText(itemId, patch);
+    const targetLabel =
+      patch.visibility === 'private'
+        ? 'Only Me'
+        : patch.recipients.length === 1
+          ? patch.recipients[0].displayName || patch.recipients[0].handle
+          : `${patch.recipients[0]?.displayName || patch.recipients[0]?.handle} +${patch.recipients.length - 1}`;
+    showBanner(`Sticky sent to ${targetLabel}`);
+  };
+
   const handleCreateAiPlan = async (
     title: string,
     body: string,
@@ -1858,7 +2091,13 @@ export function App() {
     if (e.button !== 0 || isFullScreenMobile) return;
     if ((e.target as HTMLElement).closest('button, input, select, textarea')) return;
     if (isTauriRuntime()) {
-      void startTauriWindowDrag();
+      void startTauriWindowDrag().then(async () => {
+        const anchor = await snapTauriAfterDrag();
+        if (anchor) {
+          setDockSide(anchor.dockSide);
+          window.localStorage.setItem(DOCK_STORAGE_KEY, anchor.dockSide);
+        }
+      });
       return;
     }
     panelDragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
@@ -1907,7 +2146,20 @@ export function App() {
   };
 
   const modeItems = useMemo(() => {
-    const filtered = items.filter((i) => i.mode === activeMode);
+    const filtered = items
+      .filter((i) => i.mode === activeMode)
+      .sort((a, b) => {
+        const ao = a.sortOrder ?? null;
+        const bo = b.sortOrder ?? null;
+        if (ao !== null && bo !== null) {
+          if (ao !== bo) return ao - bo;
+        } else if (ao !== null) {
+          return -1;
+        } else if (bo !== null) {
+          return 1;
+        }
+        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      });
     if (!focusedItemId) return filtered;
     const target = filtered.find((i) => i.id === focusedItemId);
     if (!target) return filtered;
@@ -1977,7 +2229,7 @@ export function App() {
               : undefined
           }
         >
-          <AnimatePresence mode="wait">
+          <AnimatePresence>
             {windowMode === 'capture_overlay' ? (
               <AreaSelectionOverlay
                 key="area-selection-overlay"
@@ -2053,24 +2305,37 @@ export function App() {
                   onPreviewDragDelta={(dx, dy) =>
                     setPreviewOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }))
                   }
+                  onDockSideSnapped={(side) => {
+                    setDockSide(side);
+                    window.localStorage.setItem(DOCK_STORAGE_KEY, side);
+                    if (!inTauri) {
+                      setPreviewOffset((prev) => ({ x: 0, y: prev.y }));
+                    }
+                  }}
                   onContextMenu={handleContextMenu}
                 />
               )
             ) : (
               <motion.main
+                ref={panelRef}
                 key="sidecar-panel"
                 initial={
                   isFullScreenMobile
-                    ? { opacity: 0 }
-                    : { opacity: 0, scale: 0.9, x: dockSide === 'right' ? 32 : -32 }
+                    ? { opacity: 0.25 }
+                    : { opacity: 0.25, scale: 0.92, x: dockSide === 'right' ? 42 : -42 }
                 }
-                animate={{ opacity: 1, scale: 1, x: 0 }}
-                exit={
-                  isFullScreenMobile
-                    ? { opacity: 0 }
-                    : { opacity: 0, scale: 0.9, x: dockSide === 'right' ? 32 : -32 }
+                animate={
+                  isCollapsing
+                    ? isFullScreenMobile
+                      ? { opacity: 0 }
+                      : { opacity: 0, scale: 0.9, x: dockSide === 'right' ? 56 : -56 }
+                    : { opacity: 1, scale: 1, x: 0 }
                 }
-                transition={SPRING_COZY}
+                transition={
+                  isCollapsing
+                    ? { duration: 0.17, ease: [0.4, 0, 1, 1] }
+                    : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
+                }
                 onMouseEnter={handlePanelMouseEnter}
                 onMouseLeave={handlePanelMouseLeave}
                 onDragOver={handlePanelDragOver}
@@ -2625,14 +2890,16 @@ export function App() {
                         transition={SPRING_COZY}
                       >
                         {activeMode === 'note' && (
-                        <NoteWorkspace
+                        <NoteWorkspacePanel
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
+                          teams={teams}
                           daemonOnline={daemonOnline}
                           onCreateNote={handleCreateNote}
                           onUpdateNote={handleUpdateItemText}
+                          onReorderItems={handleReorderItems}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
                           onPopoverOpenChange={setAnyPopoverOpen}
@@ -2644,11 +2911,14 @@ export function App() {
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
+                          teams={teams}
                           daemonOnline={daemonOnline}
                           onUpdateSticky={handleUpdateSticky}
                           onUpdateStickyContent={(id, title, body) =>
                             handleUpdateItemText(id, { title, body })
                           }
+                          onSendSticky={handleSendSticky}
+                          onReorderItems={handleReorderItems}
                           onQuickCreate={handleQuickSticky}
                           onCreateAiSticky={handleCreateAiSticky}
                           onDelete={handleDeleteItem}
@@ -2662,8 +2932,10 @@ export function App() {
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
+                          teams={teams}
                           daemonOnline={daemonOnline}
                           onCreateReminder={handleCreateReminder}
+                          onReorderItems={handleReorderItems}
                           onDismissAlert={handleDismissAlert}
                           onSnoozeAlert={handleSnoozeAlert}
                           onToggleDone={handleToggleReminderDone}
@@ -2677,10 +2949,12 @@ export function App() {
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
+                          teams={teams}
                           daemonOnline={daemonOnline}
                           onCreatePlan={handleCreateAiPlan}
                           onUpdatePlan={handleUpdateItemText}
                           onUpdateChecklist={handleUpdateChecklist}
+                          onReorderItems={handleReorderItems}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
                           onPopoverOpenChange={setAnyPopoverOpen}
@@ -2714,6 +2988,8 @@ export function App() {
                             ...localAgents,
                             ...contacts.filter((c) => c.kind === 'agent'),
                           ]}
+                          teams={teams}
+                          onReorderItems={handleReorderItems}
                           guardMode={guardMode}
                           daemonOnline={daemonOnline}
                           onCreateHandoff={handleCreateHandoff}
