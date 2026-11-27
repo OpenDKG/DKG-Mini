@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bot,
@@ -54,6 +54,8 @@ interface MessageWorkspaceProps {
 
 type MailFilter = 'all' | 'inbox' | 'sent';
 
+let initialMailTabResolved = false;
+
 const PROVIDER_DEFAULTS: Record<
   EmailProviderPreset,
   { label: string; imapHost: string; imapPort: string; smtpHost: string; smtpPort: string; hint: string }
@@ -105,12 +107,8 @@ export function MessageWorkspace({
   onDelete,
   onMailAccountChange,
 }: MessageWorkspaceProps) {
-  const [internalTab, setInternalTab] = useState<MessageWorkspaceTab>('email');
-  const activeTab = controlledTab ?? internalTab;
-  const setActiveTab = (next: MessageWorkspaceTab) => {
-    setInternalTab(next);
-    onTabChange?.(next);
-  };
+  const [internalTab, setInternalTab] = useState<MessageWorkspaceTab>('swm');
+  const userPickedTabRef = useRef(false);
 
   // SWM Mail state
   const [filter, setFilter] = useState<MailFilter>('all');
@@ -152,13 +150,41 @@ export function MessageWorkspace({
 
   const theme = MODE_THEMES.message;
 
+  const setActiveTab = useCallback(
+    (next: MessageWorkspaceTab, userInitiated = false) => {
+      if (userInitiated) {
+        userPickedTabRef.current = true;
+        initialMailTabResolved = true;
+      }
+      setInternalTab(next);
+      onTabChange?.(next);
+    },
+    [onTabChange],
+  );
+
+  // Default to DKG SWM Mail when Real Email IMAP/SMTP is not connected
+  const activeTab: MessageWorkspaceTab =
+    !initialMailTabResolved && !userPickedTabRef.current && !account.connected
+      ? 'swm'
+      : (controlledTab ?? internalTab);
+
   const loadMailState = useCallback(async () => {
-    if (!daemonOnline) return;
+    if (!daemonOnline) {
+      if (!initialMailTabResolved && !userPickedTabRef.current) {
+        initialMailTabResolved = true;
+        setActiveTab('swm');
+      }
+      return;
+    }
     setLoadingMail(true);
     try {
       const acc = await daemonApi.getMailAccount();
       setAccount(acc);
       onMailAccountChange?.(acc);
+      if (!initialMailTabResolved && !userPickedTabRef.current) {
+        initialMailTabResolved = true;
+        setActiveTab(acc.connected ? 'email' : 'swm');
+      }
       if (acc.connected) {
         const msgs = await daemonApi.getMailMessages();
         setEmails(msgs);
@@ -166,11 +192,14 @@ export function MessageWorkspace({
         setEmails([]);
       }
     } catch {
-      // Ignore transient errors on initial load
+      if (!initialMailTabResolved && !userPickedTabRef.current) {
+        initialMailTabResolved = true;
+        setActiveTab('swm');
+      }
     } finally {
       setLoadingMail(false);
     }
-  }, [daemonOnline, onMailAccountChange]);
+  }, [daemonOnline, onMailAccountChange, setActiveTab]);
 
   useEffect(() => {
     void loadMailState();
@@ -386,8 +415,8 @@ export function MessageWorkspace({
   );
 
   return (
-    <div className="flex flex-col gap-3">
-      {/* Top 2-Tab Pill Switcher: Real Email vs DKG SWM Mail */}
+    <div className="flex min-w-0 flex-col gap-3">
+      {/* Top 2-Tab Pill Switcher: DKG SWM Mail & Real Email */}
       <div className="flex items-center justify-between gap-2">
         <div
           className="inline-flex rounded-xl p-1"
@@ -398,7 +427,20 @@ export function MessageWorkspace({
         >
           <button
             type="button"
-            onClick={() => setActiveTab('email')}
+            onClick={() => setActiveTab('swm', true)}
+            className={cn(
+              'inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-[11px] font-semibold transition',
+              activeTab === 'swm'
+                ? 'bg-white text-slate-950 shadow-sm'
+                : 'text-slate-400 hover:text-white',
+            )}
+          >
+            <ShieldCheck size={12} />
+            <span>DKG SWM Mail</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('email', true)}
             className={cn(
               'inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-[11px] font-semibold transition',
               activeTab === 'email'
@@ -412,27 +454,14 @@ export function MessageWorkspace({
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('swm')}
-            className={cn(
-              'inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-[11px] font-semibold transition',
-              activeTab === 'swm'
-                ? 'bg-white text-slate-950 shadow-sm'
-                : 'text-slate-400 hover:text-white',
-            )}
-          >
-            <ShieldCheck size={12} />
-            <span>DKG SWM Mail</span>
-          </button>
         </div>
 
-        <span className="font-mono-axiom text-[10px] text-slate-400">
+        <span className="font-mono-axiom rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300">
           {activeTab === 'email'
             ? account.connected
               ? 'IMAP / SMTP'
-              : 'Vault Encrypted'
-            : 'E2E Encrypted'}
+              : 'Vault'
+            : 'E2E'}
         </span>
       </div>
 
@@ -460,7 +489,10 @@ export function MessageWorkspace({
             >
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <p className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em]" style={{ color: theme.accentHex }}>
+                  <p
+                    className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em]"
+                    style={{ color: theme.accentHex }}
+                  >
                     IMAP & SMTP BRIDGE
                   </p>
                   <h3 className="text-xs font-bold text-white">
@@ -522,8 +554,9 @@ export function MessageWorkspace({
                   <button
                     type="button"
                     onClick={() => setShowPassword((s) => !s)}
-                    className="cursor-pointer p-1 text-slate-400 hover:text-white"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
                     title={showPassword ? 'Hide password' : 'Show password'}
+                    className="cursor-pointer p-1 text-slate-400 hover:text-white"
                   >
                     {showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
                   </button>
@@ -587,7 +620,7 @@ export function MessageWorkspace({
               <button
                 type="submit"
                 disabled={connecting || !loginEmail.trim() || !loginPassword || !daemonOnline}
-                className="mt-3 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-2 text-xs font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+                className="mt-3 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-2 text-xs font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-slate-500 disabled:hover:bg-white/10"
               >
                 {connecting ? (
                   <>
@@ -637,8 +670,9 @@ export function MessageWorkspace({
                     type="button"
                     onClick={() => void handleSyncMail()}
                     disabled={syncingMail}
+                    aria-label="Sync Inbox"
                     title="Sync Inbox"
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white disabled:opacity-50"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white disabled:cursor-not-allowed disabled:bg-white/[0.03] disabled:text-slate-500"
                   >
                     <RefreshCw size={11} className={syncingMail ? 'animate-spin' : ''} />
                     <span>Sync</span>
@@ -666,6 +700,7 @@ export function MessageWorkspace({
                   <button
                     type="button"
                     onClick={() => void handleDisconnectMail()}
+                    aria-label="Disconnect email account"
                     title="Disconnect email account"
                     className="inline-flex cursor-pointer items-center justify-center rounded-xl bg-rose-500/12 p-1.5 text-rose-300 transition hover:bg-rose-500/20"
                   >
@@ -767,8 +802,13 @@ export function MessageWorkspace({
                     <div className="flex justify-end">
                       <button
                         type="submit"
-                        disabled={sendingMail}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white px-3.5 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-slate-100 disabled:opacity-50"
+                        disabled={
+                          sendingMail ||
+                          !composeTo.trim() ||
+                          !composeSubject.trim() ||
+                          !composeBody.trim()
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white px-3.5 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-slate-500 disabled:hover:bg-white/10"
                       >
                         <Send size={12} />
                         <span>{sendingMail ? 'Sending…' : 'Send Email'}</span>
@@ -780,7 +820,7 @@ export function MessageWorkspace({
 
               {/* Folder Filter */}
               <div className="flex items-center justify-between">
-                <div className="inline-flex rounded-xl bg-[#111216] p-0.5 border border-white/[0.08]">
+                <div className="inline-flex rounded-xl border border-white/[0.08] bg-[#111216] p-0.5">
                   {(['all', 'inbox', 'sent'] as const).map((tab) => (
                     <button
                       key={tab}
@@ -879,7 +919,7 @@ export function MessageWorkspace({
                                 <p className="truncate">From: {msg.from}</p>
                                 <p className="truncate">To: {msg.to}</p>
                               </div>
-                              <p className="max-h-56 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-slate-200 cozy-scroll">
+                              <p className="cozy-scroll max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-200">
                                 {msg.body || msg.snippet}
                               </p>
                               <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
@@ -918,7 +958,13 @@ export function MessageWorkspace({
         </div>
       ) : (
         /* DKG SWM Mail Tab */
-        <div className="flex flex-col gap-2.5">
+        <div className="flex min-w-0 flex-col gap-2.5">
+          {mailError && (
+            <div className="rounded-xl border border-rose-400/35 bg-rose-500/12 px-3 py-2 text-[11px] text-rose-300">
+              {mailError}
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-2">
             <div
               className="inline-flex rounded-xl p-0.5"
@@ -950,7 +996,7 @@ export function MessageWorkspace({
             </div>
 
             <span className="font-mono-axiom text-[10px] text-slate-400">
-              SWM E2E Encrypted
+              {filteredSwm.length} message{filteredSwm.length === 1 ? '' : 's'}
             </span>
           </div>
 
@@ -975,10 +1021,11 @@ export function MessageWorkspace({
               </p>
             </div>
           ) : (
-            <div className="flex flex-col gap-2">
+            <div className="flex min-w-0 flex-col gap-2">
               {filteredSwm.map((item) => {
                 const isSentByMe =
-                  item.senderId === selfIdentity.actorId || item.senderHandle === selfIdentity.handle;
+                  item.senderId === selfIdentity.actorId ||
+                  item.senderHandle === selfIdentity.handle;
                 const recipientLabel = item.recipient?.handle ?? '@team';
                 const replyTarget: RecipientRef = isSentByMe
                   ? item.recipient ?? { kind: 'team', handle: '@team', displayName: 'Team SWM' }
@@ -987,6 +1034,8 @@ export function MessageWorkspace({
                       actorId: item.senderId,
                       handle: item.senderHandle,
                     };
+                const hasDistinctBody =
+                  item.body.trim().length > 0 && item.body.trim() !== item.title.trim();
 
                 return (
                   <motion.div
@@ -995,7 +1044,7 @@ export function MessageWorkspace({
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={SPRING_COZY}
-                    className="group rounded-2xl p-3"
+                    className="group min-w-0 rounded-2xl p-3"
                     style={{
                       background: '#17181f',
                       border: `1px solid ${!isSentByMe && item.status === 'active' ? `${theme.accentHex}55` : 'rgba(255, 255, 255, 0.08)'}`,
@@ -1025,11 +1074,11 @@ export function MessageWorkspace({
                       </span>
                     </div>
 
-                    <h4 className="mt-1.5 text-xs font-bold text-white">
+                    <h4 className="mt-1.5 break-words [overflow-wrap:anywhere] text-xs font-bold text-white">
                       {item.title}
                     </h4>
-                    {item.body && item.body !== item.title && (
-                      <p className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-300">
+                    {hasDistinctBody && (
+                      <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] leading-relaxed text-slate-300">
                         {item.body}
                       </p>
                     )}
@@ -1049,7 +1098,7 @@ export function MessageWorkspace({
                           type="button"
                           disabled={swmAiReplyingId === item.id}
                           onClick={() => void handleAiReplySwm(item, replyTarget)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:opacity-50"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
                           style={{
                             background: theme.softTintRgba,
                             color: theme.accentHex,
@@ -1080,7 +1129,9 @@ export function MessageWorkspace({
                       <button
                         type="button"
                         onClick={() => void onDelete(item.id)}
-                        className="cursor-pointer rounded-lg p-1 text-slate-400 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+                        aria-label="Delete message"
+                        title="Delete message"
+                        className="cursor-pointer rounded-lg p-1 text-slate-400 opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
                       >
                         <Trash2 size={12} />
                       </button>

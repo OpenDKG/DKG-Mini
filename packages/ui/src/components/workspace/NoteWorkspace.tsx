@@ -1,23 +1,43 @@
-import { useState } from 'react';
+import { useEffect, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, Copy, Loader2, Search, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  GripVertical,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import {
   MODE_THEMES,
   type ActorIdentity,
   type AiAssistAction,
   type RecipientRef,
+  type TeamGroup,
   type Visibility,
   type WorkspaceItem,
+  type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
-import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
+import {
+  formatRecipientSummary,
+  TeamRecipientPicker,
+  type TeamRecipientPickerValue,
+} from './TeamRecipientPicker';
 
 interface NoteWorkspaceProps {
   items: WorkspaceItem[];
   selfIdentity: ActorIdentity;
   contacts: ActorIdentity[];
   localAgents: ActorIdentity[];
+  teams?: TeamGroup[];
   daemonOnline?: boolean;
   onCreateNote?: (
     title: string,
@@ -26,9 +46,16 @@ interface NoteWorkspaceProps {
   ) => Promise<void>;
   onUpdateNote?: (
     id: string,
-    patch: { title?: string; body?: string; recipient?: RecipientRef; recipients?: RecipientRef[]; visibility?: Visibility },
+    patch: {
+      title?: string;
+      body?: string;
+      recipient?: RecipientRef;
+      recipients?: RecipientRef[];
+      visibility?: Visibility;
+    },
   ) => Promise<void>;
   onAnchorVm: (id: string) => Promise<void>;
+  onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
 }
@@ -53,12 +80,14 @@ export function NoteWorkspace({
   onCreateNote,
   onUpdateNote,
   onAnchorVm,
+  onReorderItems,
   onDelete,
   onPopoverOpenChange,
 }: NoteWorkspaceProps) {
   const [query, setQuery] = useState('');
   const [anchoringId, setAnchoringId] = useState<string | null>(null);
   const [copiedUalId, setCopiedUalId] = useState<string | null>(null);
+  const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
   const [aiMenuNoteId, setAiMenuNoteId] = useState<string | null>(null);
   const [aiBusyNoteId, setAiBusyNoteId] = useState<string | null>(null);
   const [aiNoteProvider, setAiNoteProvider] = useState<Record<string, string>>({});
@@ -69,7 +98,25 @@ export function NoteWorkspace({
       { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
     ],
   });
+
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragDisabled, setDragDisabled] = useState(false);
+
   const theme = MODE_THEMES.note;
+
+  useEffect(() => {
+    const resetDragLock = () => setDragDisabled(false);
+    window.addEventListener('pointerup', resetDragLock);
+    return () => window.removeEventListener('pointerup', resetDragLock);
+  }, []);
+
+  const orderedItems = [...items].sort((a, b) => {
+    if (a.sortOrder !== undefined || b.sortOrder !== undefined) {
+      return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER);
+    }
+    return 0;
+  });
 
   const handleNoteAiAction = async (
     item: WorkspaceItem,
@@ -102,7 +149,7 @@ export function NoteWorkspace({
     }
   };
 
-  const filtered = items.filter((item) => {
+  const filtered = orderedItems.filter((item) => {
     if (!query.trim()) return true;
     const q = query.toLowerCase();
     return (
@@ -112,14 +159,57 @@ export function NoteWorkspace({
     );
   });
 
+  const isNoteExpanded = (item: WorkspaceItem): boolean => {
+    if (item.id in expandedNoteIds) {
+      return Boolean(expandedNoteIds[item.id]);
+    }
+    return filtered.length === 1;
+  };
+
   const handleCopyUal = async (id: string, ual: string) => {
     await navigator.clipboard?.writeText(ual).catch(() => {});
     setCopiedUalId(id);
     setTimeout(() => setCopiedUalId((c) => (c === id ? null : c)), 1600);
   };
 
+  const canReorder = !query.trim();
+
+  const handleDragStart = (e: DragEvent<HTMLDivElement>, id: string) => {
+    if (!canReorder) {
+      e.preventDefault();
+      return;
+    }
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('input, textarea, select')) {
+      e.preventDefault();
+      return;
+    }
+    setDraggedId(id);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', id);
+  };
+
+  const handleDropOnCard = (e: DragEvent<HTMLDivElement>, targetId: string) => {
+    e.preventDefault();
+    const sourceId = draggedId || e.dataTransfer.getData('text/plain');
+    setDraggedId(null);
+    setDragOverId(null);
+    if (!canReorder || !sourceId || sourceId === targetId) return;
+    const ids = orderedItems.map((it) => it.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const nextIds = [...ids];
+    const [moved] = nextIds.splice(fromIdx, 1);
+    nextIds.splice(toIdx, 0, moved);
+    void onReorderItems?.('note', nextIds);
+  };
+
+  const activeContacts = contacts.filter((c) => !c.blocked);
+  const activeAgents = localAgents.filter((a) => !a.blocked);
+
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className="flex min-w-0 flex-col gap-2.5">
       {/* Search glass bar */}
       <div
         className="flex items-center gap-2 rounded-xl px-3 py-1.5"
@@ -128,7 +218,7 @@ export function NoteWorkspace({
           border: '1px solid var(--border-subtle)',
         }}
       >
-        <Search size={13} className="text-[var(--text-muted)]" />
+        <Search size={13} className="shrink-0 text-[var(--text-muted)]" />
         <input
           type="text"
           value={query}
@@ -146,8 +236,8 @@ export function NoteWorkspace({
         <TeamRecipientPicker
           mode="note"
           selfIdentity={selfIdentity}
-          contacts={contacts}
-          localAgents={localAgents}
+          contacts={activeContacts}
+          localAgents={activeAgents}
           value={createTarget}
           onChange={setCreateTarget}
           onPopoverOpenChange={onPopoverOpenChange}
@@ -184,172 +274,263 @@ export function NoteWorkspace({
           </p>
         </div>
       ) : (
-        <div className="flex flex-col gap-2">
-          {filtered.map((item) => (
-            <motion.article
-              key={item.id}
-              layout
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={SPRING_COZY}
-              className="group rounded-2xl p-3 cozy-morph"
-              style={{
-                background: 'var(--surface-card)',
-                border: '1px solid var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className="font-mono-axiom rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
-                      style={{ background: theme.softTintRgba, color: theme.accentHex }}
-                    >
-                      {item.visibility === 'verifiable_vm'
-                        ? 'VM'
-                        : item.visibility === 'team_swm'
-                          ? 'SWM'
-                          : 'WM'}
-                    </span>
-                    {item.swmSynced && (
-                      <span className="font-mono-axiom text-[9px] text-emerald-400">
-                        ● synced
-                      </span>
-                    )}
-                    <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
-                      {new Date(item.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                  </div>
-                  <h3 className="mt-1 text-[13px] font-semibold text-[var(--text-primary)]">
-                    {item.title}
-                  </h3>
-                  {item.body && (
-                    <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
-                      {item.body}
-                    </p>
-                  )}
-                </div>
+        <div className="flex min-w-0 flex-col gap-2">
+          {filtered.map((item) => {
+            const expanded = isNoteExpanded(item);
+            const itemRecipients =
+              item.recipients && item.recipients.length > 0
+                ? item.recipients
+                : item.recipient
+                  ? [item.recipient]
+                  : [];
+            const isDragging = draggedId === item.id;
+            const isDragTarget = dragOverId === item.id && draggedId !== item.id;
 
-                <button
-                  type="button"
-                  onClick={() => void onDelete(item.id)}
-                  title="Delete note"
-                  className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-0 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+            return (
+              <div
+                key={item.id}
+                draggable={canReorder && !dragDisabled}
+                onDragStart={(e) => handleDragStart(e, item.id)}
+                onDragOver={(e) => {
+                  if (!canReorder) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverId !== item.id) setDragOverId(item.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverId === item.id) setDragOverId(null);
+                }}
+                onDrop={(e) => handleDropOnCard(e, item.id)}
+                onDragEnd={() => {
+                  setDraggedId(null);
+                  setDragOverId(null);
+                }}
+                className={cn(
+                  'min-w-0 rounded-2xl transition-opacity',
+                  isDragging && 'opacity-50',
+                  isDragTarget && 'ring-2 ring-emerald-400/70',
+                )}
+              >
+                <motion.article
+                  layout
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={SPRING_COZY}
+                  className="group min-w-0 rounded-2xl p-3 cozy-morph"
+                  style={{
+                    background: 'var(--surface-card)',
+                    border: `1px solid ${expanded ? `${theme.accentHex}45` : 'var(--border-subtle)'}`,
+                  }}
                 >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-
-              {/* DKG UAL / AI / Anchor VM row */}
-              <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2">
-                <div className="flex items-center justify-between gap-2">
-                  {item.dkgUal ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyUal(item.id, item.dkgUal!)}
-                      className="font-mono-axiom inline-flex max-w-[180px] cursor-pointer items-center gap-1.5 truncate rounded-lg bg-[var(--surface-chip)] px-2 py-1 text-[10px] text-emerald-400 transition hover:opacity-90"
-                      title={item.dkgUal}
-                    >
-                      {copiedUalId === item.id ? <Check size={11} /> : <Copy size={11} />}
-                      <span className="truncate">{item.dkgUal}</span>
-                    </button>
-                  ) : (
-                    <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
-                      Local SQLite + WM
-                    </span>
-                  )}
-
-                  <div className="flex items-center gap-1.5">
-                    {onUpdateNote && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAiMenuNoteId((cur) => (cur === item.id ? null : item.id))
-                        }
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition hover:brightness-110"
-                        style={{
-                          background:
-                            aiMenuNoteId === item.id ? theme.softTintRgba : 'rgba(255,255,255,0.06)',
-                          color: aiMenuNoteId === item.id ? theme.accentHex : '#cbd5e1',
-                          border: `1px solid ${aiMenuNoteId === item.id ? `${theme.accentHex}55` : 'rgba(255,255,255,0.08)'}`,
-                        }}
-                      >
-                        {aiBusyNoteId === item.id ? (
-                          <Loader2 size={10} className="animate-spin" />
-                        ) : (
-                          <Sparkles size={10} style={{ color: theme.accentHex }} />
-                        )}
-                        <span>AI</span>
-                      </button>
-                    )}
-
-                    {!item.dkgUal && (
-                      <button
-                        type="button"
-                        disabled={anchoringId === item.id}
-                        onClick={async () => {
-                          setAnchoringId(item.id);
-                          try {
-                            await onAnchorVm(item.id);
-                          } finally {
-                            setAnchoringId(null);
-                          }
-                        }}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50"
-                        style={{
-                          background: theme.softTintRgba,
-                          color: theme.accentHex,
-                          border: `1px solid ${theme.accentHex}44`,
-                        }}
-                      >
-                        <ShieldCheck size={11} />
-                        <span>{anchoringId === item.id ? 'Anchoring…' : 'Anchor VM'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <AnimatePresence>
-                  {aiMenuNoteId === item.id && (
-                    <motion.div
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      className="mt-2 flex flex-wrap items-center justify-between gap-1.5 overflow-hidden rounded-xl bg-[#111216] p-1.5"
-                      style={{ border: `1px solid ${theme.accentHex}45` }}
-                    >
-                      <div className="flex flex-wrap items-center gap-1">
-                        {NOTE_INLINE_AI_ACTIONS.map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={aiBusyNoteId === item.id}
-                            onClick={() => void handleNoteAiAction(item, opt)}
-                            className="cursor-pointer rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:text-white disabled:opacity-50"
-                            style={{
-                              background: theme.softTintRgba,
-                              border: `1px solid ${theme.accentHex}40`,
-                              color: theme.accentHex,
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                      {aiNoteProvider[item.id] && (
-                        <span className="font-mono-axiom rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-300">
-                          {aiNoteProvider[item.id]}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                      {canReorder && (
+                        <span
+                          title="Drag to reorder notes"
+                          className="mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                        >
+                          <GripVertical size={13} />
                         </span>
                       )}
-                    </motion.div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className="font-mono-axiom rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
+                            style={{ background: theme.softTintRgba, color: theme.accentHex }}
+                          >
+                            {item.visibility === 'verifiable_vm'
+                              ? 'VM'
+                              : item.visibility === 'team_swm'
+                                ? 'SWM'
+                                : 'WM'}
+                          </span>
+                          {item.visibility !== 'private' && (
+                            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-emerald-300">
+                              <Users size={9} />
+                              <span>{formatRecipientSummary(item.visibility, itemRecipients)}</span>
+                            </span>
+                          )}
+                          {item.swmSynced && (
+                            <span className="font-mono-axiom text-[9px] text-emerald-400">
+                              ● synced
+                            </span>
+                          )}
+                          {item.dkgUal && (
+                            <span className="font-mono-axiom text-[9px] text-emerald-400">
+                              ● VM
+                            </span>
+                          )}
+                          <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                            {new Date(item.createdAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                        <h3 className="mt-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold text-[var(--text-primary)]">
+                          {item.title}
+                        </h3>
+                        {item.body.trim() && item.body.trim() !== item.title.trim() && (
+                          <p
+                            className={cn(
+                              'mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-[var(--text-secondary)]',
+                              expanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
+                            )}
+                          >
+                            {item.body}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() =>
+                          setExpandedNoteIds((prev) => ({
+                            ...prev,
+                            [item.id]: !expanded,
+                          }))
+                        }
+                        aria-label={expanded ? 'Collapse note' : 'Expand note'}
+                        title={expanded ? 'Collapse note' : 'Expand note'}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-1.5 py-1 text-[10px] font-semibold text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+                      >
+                        {expanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                        <span>{expanded ? 'Collapse' : 'Expand'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() => void onDelete(item.id)}
+                        aria-label="Delete note"
+                        title="Delete note"
+                        className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Expanded footer: DKG UAL / AI / Anchor VM row */}
+                  {expanded && (
+                    <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {item.dkgUal ? (
+                          <button
+                            type="button"
+                            onPointerDown={() => setDragDisabled(true)}
+                            onClick={() => void handleCopyUal(item.id, item.dkgUal!)}
+                            className="font-mono-axiom inline-flex max-w-[200px] cursor-pointer items-center gap-1.5 truncate rounded-lg bg-[var(--surface-chip)] px-2 py-1 text-[10px] text-emerald-400 transition hover:opacity-90"
+                            title={item.dkgUal}
+                          >
+                            {copiedUalId === item.id ? <Check size={11} /> : <Copy size={11} />}
+                            <span className="truncate">{item.dkgUal}</span>
+                          </button>
+                        ) : (
+                          <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                            Local SQLite + WM
+                          </span>
+                        )}
+
+                        <div className="flex items-center gap-1.5">
+                          {onUpdateNote && (
+                            <button
+                              type="button"
+                              onPointerDown={() => setDragDisabled(true)}
+                              onClick={() =>
+                                setAiMenuNoteId((cur) => (cur === item.id ? null : item.id))
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition hover:brightness-110"
+                              style={{
+                                background:
+                                  aiMenuNoteId === item.id
+                                    ? theme.softTintRgba
+                                    : 'rgba(255,255,255,0.06)',
+                                color: aiMenuNoteId === item.id ? theme.accentHex : '#cbd5e1',
+                                border: `1px solid ${aiMenuNoteId === item.id ? `${theme.accentHex}55` : 'rgba(255,255,255,0.08)'}`,
+                              }}
+                            >
+                              {aiBusyNoteId === item.id ? (
+                                <Loader2 size={10} className="animate-spin" />
+                              ) : (
+                                <Sparkles size={10} style={{ color: theme.accentHex }} />
+                              )}
+                              <span>AI</span>
+                            </button>
+                          )}
+
+                          {!item.dkgUal && (
+                            <button
+                              type="button"
+                              disabled={anchoringId === item.id}
+                              onPointerDown={() => setDragDisabled(true)}
+                              onClick={async () => {
+                                setAnchoringId(item.id);
+                                try {
+                                  await onAnchorVm(item.id);
+                                } finally {
+                                  setAnchoringId(null);
+                                }
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                              style={{
+                                background: theme.softTintRgba,
+                                color: theme.accentHex,
+                                border: `1px solid ${theme.accentHex}44`,
+                              }}
+                            >
+                              <ShieldCheck size={11} />
+                              <span>{anchoringId === item.id ? 'Anchoring…' : 'Anchor VM'}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <AnimatePresence>
+                        {aiMenuNoteId === item.id && (
+                          <motion.div
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={{ opacity: 0, height: 0 }}
+                            className="mt-2 flex flex-wrap items-center justify-between gap-1.5 overflow-hidden rounded-xl bg-[#111216] p-1.5"
+                            style={{ border: `1px solid ${theme.accentHex}45` }}
+                          >
+                            <div className="flex flex-wrap items-center gap-1">
+                              {NOTE_INLINE_AI_ACTIONS.map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={aiBusyNoteId === item.id}
+                                  onPointerDown={() => setDragDisabled(true)}
+                                  onClick={() => void handleNoteAiAction(item, opt)}
+                                  className="cursor-pointer rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                                  style={{
+                                    background: theme.softTintRgba,
+                                    border: `1px solid ${theme.accentHex}40`,
+                                    color: theme.accentHex,
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            {aiNoteProvider[item.id] && (
+                              <span className="font-mono-axiom rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-300">
+                                {aiNoteProvider[item.id]}
+                              </span>
+                            )}
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
                   )}
-                </AnimatePresence>
+                </motion.article>
               </div>
-            </motion.article>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
