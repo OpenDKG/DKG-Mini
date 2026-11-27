@@ -2,21 +2,35 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BookOpen,
+  Calculator,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Crop,
+  ExternalLink,
   FolderOpen,
   Monitor,
   Pin,
+  Send,
   Square,
   Video,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { MODE_THEMES, type WorkspaceMode } from '@dkg-mini/shared';
+import {
+  MODE_THEMES,
+  type DkgWikiStatus,
+  type GuardMode,
+  type WorkspaceMode,
+} from '@dkg-mini/shared';
+import type { WikiPromoteResponse } from '../../lib/api';
+import { openExternalUrl } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { MiniCalculator } from '../workspace/MiniCalculator';
 
 export type CapturePillMode = 'idle' | 'screenshot' | 'recording';
 
@@ -355,11 +369,334 @@ export function formatRecTime(seconds: number): string {
 
 export const RecordingStopIcon = Square;
 
+function formatShortVersion(rawVersion: string): string {
+  const clean = rawVersion.trim().replace(/^v/i, '');
+  const parts = clean.split('.');
+  if (parts.length >= 2) {
+    return `v${parts[0]}.${parts[1]}`;
+  }
+  return clean ? `v${clean}` : 'v1.0';
+}
+
+function formatWikiHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url.replace(/^https?:\/\//i, '');
+  }
+}
+
+interface WikiPopoverProps {
+  open: boolean;
+  anchorEl: HTMLButtonElement | null;
+  accentHex: string;
+  softTintRgba: string;
+  glowRgba: string;
+  wikiStatus: DkgWikiStatus | null;
+  daemonOnline: boolean;
+  onClose: () => void;
+  onPromoteToWiki?: () => Promise<WikiPromoteResponse | null>;
+  onUpdateWikiSettings?: (payload: {
+    url?: string;
+    token?: string;
+    clearToken?: boolean;
+  }) => Promise<DkgWikiStatus | null>;
+}
+
+function DkgWikiPopover({
+  open,
+  anchorEl,
+  accentHex,
+  softTintRgba,
+  glowRgba,
+  wikiStatus,
+  daemonOnline,
+  onClose,
+  onPromoteToWiki,
+  onUpdateWikiSettings,
+}: WikiPopoverProps) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 140, left: 48 });
+  const [promoting, setPromoting] = useState(false);
+  const [promoteFeedback, setPromoteFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
+  const [wikiUrlInput, setWikiUrlInput] = useState(wikiStatus?.url ?? 'http://127.0.0.1:3929');
+  const [wikiTokenInput, setWikiTokenInput] = useState('');
+  const [savingConfig, setSavingConfig] = useState(false);
+
+  useEffect(() => {
+    if (wikiStatus?.url) {
+      setWikiUrlInput(wikiStatus.url);
+    }
+  }, [wikiStatus?.url]);
+
+  useLayoutEffect(() => {
+    if (!open || !anchorEl || typeof window === 'undefined') return;
+    const rect = anchorEl.getBoundingClientRect();
+    const width = 264;
+    const height = configOpen ? 330 : 230;
+    const left = Math.max(8, Math.min(rect.right + 8, window.innerWidth - width - 8));
+    const top = Math.max(8, Math.min(rect.top - 72, window.innerHeight - height - 8));
+    setCoords({ top, left });
+  }, [open, anchorEl, configOpen]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (popoverRef.current?.contains(target) || anchorEl?.contains(target)) return;
+      onClose();
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, anchorEl, onClose]);
+
+  if (typeof document === 'undefined') return null;
+
+  const wikiUrl = wikiStatus?.url ?? 'http://127.0.0.1:3929';
+  const repoUrl = wikiStatus?.repoUrl ?? 'https://github.com/OpenDKG/DKG-Wiki';
+  const reachable = Boolean(wikiStatus?.reachable);
+
+  const handlePromote = async () => {
+    if (!onPromoteToWiki || promoting) return;
+    setPromoting(true);
+    setPromoteFeedback(null);
+    try {
+      const res = await onPromoteToWiki();
+      if (!res) {
+        setPromoteFeedback({ ok: false, text: 'Create a note or plan first to send to Wiki.' });
+        return;
+      }
+      if (res.ok) {
+        setPromoteFeedback({ ok: true, text: 'Sent latest note/plan to DKG-Wiki.' });
+      } else if (res.needsToken) {
+        setConfigOpen(true);
+        setPromoteFeedback({
+          ok: false,
+          text: res.error || 'Bearer token required — add token below.',
+        });
+      } else {
+        setPromoteFeedback({ ok: false, text: res.error || 'Could not reach DKG-Wiki.' });
+      }
+    } catch (err) {
+      setPromoteFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to send to DKG-Wiki.',
+      });
+    } finally {
+      setPromoting(false);
+    }
+  };
+
+  const handleSaveConfig = async (clearToken = false) => {
+    if (!onUpdateWikiSettings || savingConfig) return;
+    setSavingConfig(true);
+    setPromoteFeedback(null);
+    try {
+      await onUpdateWikiSettings({
+        ...(wikiUrlInput.trim() ? { url: wikiUrlInput.trim() } : {}),
+        ...(clearToken ? { clearToken: true } : wikiTokenInput.trim() ? { token: wikiTokenInput.trim() } : {}),
+      });
+      setWikiTokenInput('');
+      setPromoteFeedback({ ok: true, text: 'DKG-Wiki settings saved.' });
+    } catch (err) {
+      setPromoteFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to save settings.',
+      });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  return createPortal(
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          ref={popoverRef}
+          role="dialog"
+          aria-label="DKG-Wiki Advanced Mode"
+          initial={{ opacity: 0, x: -6, scale: 0.96 }}
+          animate={{ opacity: 1, x: 0, scale: 1 }}
+          exit={{ opacity: 0, x: -6, scale: 0.96 }}
+          transition={SPRING_COZY}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-[9999] w-[264px] rounded-2xl p-3 shadow-2xl backdrop-blur-2xl"
+          style={{
+            top: coords.top,
+            left: coords.left,
+            background: 'rgba(13, 15, 22, 0.97)',
+            border: `1px solid ${accentHex}55`,
+            boxShadow: `0 22px 48px -12px rgba(0,0,0,0.92), 0 0 24px -6px ${glowRgba}`,
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em]"
+              style={{ color: accentHex }}
+            >
+              DKG-Wiki · Advanced Mode
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close DKG-Wiki popover"
+              className="cursor-pointer rounded-md p-0.5 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+            >
+              <X size={11} />
+            </button>
+          </div>
+
+          <div className="mt-2 flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#090b10] px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={cn(
+                  'h-2 w-2 shrink-0 rounded-full',
+                  reachable ? 'bg-emerald-400' : 'bg-amber-400/80',
+                )}
+              />
+              <span className="truncate text-[11px] font-semibold text-white">
+                {reachable ? 'Running' : 'Not Running'}
+              </span>
+            </div>
+            <span className="font-mono-axiom truncate text-[10px] text-slate-400">
+              {formatWikiHost(wikiUrl)}
+            </span>
+          </div>
+
+          {!reachable && (
+            <div className="mt-2 rounded-xl border border-white/[0.08] bg-white/[0.03] p-2">
+              <p className="text-[10px] leading-relaxed text-slate-300">
+                Fast mode here · Advanced team wiki in OpenDKG/DKG-Wiki
+              </p>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(repoUrl)}
+                className="mt-1.5 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.06] py-1.5 text-[11px] font-semibold text-white transition hover:bg-white/[0.12]"
+              >
+                <ExternalLink size={11} />
+                <span>Open GitHub Repo</span>
+              </button>
+            </div>
+          )}
+
+          <div className="mt-2 space-y-1.5">
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(wikiUrl)}
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition hover:brightness-110"
+              style={{ backgroundColor: accentHex }}
+            >
+              <ExternalLink size={12} />
+              <span>Open DKG-Wiki (Advanced Mode)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!daemonOnline || promoting}
+              onClick={() => void handlePromote()}
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.06] py-1.5 text-[11px] font-semibold text-slate-100 transition hover:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-45"
+              style={
+                reachable
+                  ? { borderColor: `${accentHex}45`, background: softTintRgba, color: '#f8fafc' }
+                  : undefined
+              }
+            >
+              <Send size={11} style={{ color: accentHex }} />
+              <span>{promoting ? 'Sending…' : 'Send Latest Note/Plan to Wiki'}</span>
+            </button>
+          </div>
+
+          {promoteFeedback && (
+            <p
+              className={cn(
+                'mt-2 rounded-lg px-2 py-1 text-[10px] leading-snug',
+                promoteFeedback.ok
+                  ? 'border border-emerald-400/30 bg-emerald-500/12 text-emerald-200'
+                  : 'border border-amber-400/35 bg-amber-500/12 text-amber-200',
+              )}
+            >
+              {promoteFeedback.text}
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setConfigOpen((v) => !v)}
+            className="mt-2 inline-flex cursor-pointer items-center gap-1 text-[10px] font-semibold text-slate-400 hover:text-white"
+          >
+            {configOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            <span>Wiki URL &amp; Token</span>
+          </button>
+
+          {configOpen && (
+            <div className="mt-1.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#090b10] p-2">
+              <input
+                type="url"
+                value={wikiUrlInput}
+                onChange={(e) => setWikiUrlInput(e.target.value)}
+                placeholder="http://127.0.0.1:3929"
+                className="font-mono-axiom w-full rounded-lg border border-white/[0.08] bg-[#14161e] px-2 py-1 text-[10px] text-white focus:outline-none"
+              />
+              <input
+                type="password"
+                value={wikiTokenInput}
+                onChange={(e) => setWikiTokenInput(e.target.value)}
+                placeholder={
+                  wikiStatus?.hasToken ? 'Token saved (enter to replace)' : 'Optional Bearer token'
+                }
+                className="font-mono-axiom w-full rounded-lg border border-white/[0.08] bg-[#14161e] px-2 py-1 text-[10px] text-white focus:outline-none"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={savingConfig || !daemonOnline}
+                  onClick={() => void handleSaveConfig(false)}
+                  className="flex-1 cursor-pointer rounded-lg bg-white px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-45"
+                >
+                  Save
+                </button>
+                {wikiStatus?.hasToken && (
+                  <button
+                    type="button"
+                    disabled={savingConfig || !daemonOnline}
+                    onClick={() => void handleSaveConfig(true)}
+                    className="cursor-pointer rounded-lg bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                  >
+                    Clear Token
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </motion.div>
+      )}
+    </AnimatePresence>,
+    document.body,
+  );
+}
+
 interface CaptureSideRailProps {
   activeMode: WorkspaceMode;
   capturePillMode: CapturePillMode;
   includeAudio: boolean;
   recordingDurationSec?: number;
+  guardMode?: GuardMode | 'off';
+  dkgConnected?: boolean;
+  daemonOnline?: boolean;
+  wikiStatus?: DkgWikiStatus | null;
+  appVersion?: string;
+  hasUpdateAvailable?: boolean;
   onToggleIncludeAudio: () => void;
   onCaptureFullScreen: () => void;
   onStartAreaSelection: () => void;
@@ -367,6 +704,15 @@ interface CaptureSideRailProps {
   onStopScreenRecording?: () => void;
   onToggleScreenshotPill: () => void;
   onOpenCapturesFolder: () => void;
+  onOpenSettings?: () => void;
+  onOpenAbout?: () => void;
+  onPromoteToWiki?: () => Promise<WikiPromoteResponse | null>;
+  onUpdateWikiSettings?: (payload: {
+    url?: string;
+    token?: string;
+    clearToken?: boolean;
+  }) => Promise<DkgWikiStatus | null>;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 export function CaptureSideRail({
@@ -374,6 +720,12 @@ export function CaptureSideRail({
   capturePillMode,
   includeAudio,
   recordingDurationSec = 0,
+  guardMode = 'strict',
+  dkgConnected = false,
+  daemonOnline = false,
+  wikiStatus = null,
+  appVersion = '1.0.0',
+  hasUpdateAvailable = false,
   onToggleIncludeAudio,
   onCaptureFullScreen,
   onStartAreaSelection,
@@ -381,15 +733,33 @@ export function CaptureSideRail({
   onStopScreenRecording,
   onToggleScreenshotPill,
   onOpenCapturesFolder,
+  onOpenSettings,
+  onOpenAbout,
+  onPromoteToWiki,
+  onUpdateWikiSettings,
+  onPopoverOpenChange,
 }: CaptureSideRailProps) {
   const theme = MODE_THEMES[activeMode];
   const isRecording = capturePillMode === 'recording';
   const isScreenshotPill = capturePillMode === 'screenshot';
 
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [wikiOpen, setWikiOpen] = useState(false);
+  const calcBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wikiBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(calcOpen || wikiOpen);
+  }, [calcOpen, wikiOpen, onPopoverOpenChange]);
+
+  const guardActive = String(guardMode) !== 'off';
+  const dkgStatusLabel = dkgConnected ? 'Connected' : daemonOnline ? 'Daemon Online (Queued)' : 'Offline';
+  const shortVersion = formatShortVersion(appVersion);
+
   return (
     <aside
       aria-label="Capture tools rail"
-      className="select-none-chrome relative z-10 flex w-[38px] shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#0c0d11]/90 py-3 backdrop-blur-xl"
+      className="select-none-chrome relative z-10 flex w-[38px] shrink-0 flex-col items-center justify-between border-r border-white/[0.07] bg-[#0c0d11]/90 py-2.5 backdrop-blur-xl"
     >
       <div className="flex flex-col items-center gap-1.5">
         <span
@@ -484,17 +854,148 @@ export function CaptureSideRail({
         >
           <Pin size={13} />
         </button>
+
+        <button
+          type="button"
+          onClick={onOpenCapturesFolder}
+          aria-label="Open captures folder"
+          title="Open Captures Folder"
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+        >
+          <FolderOpen size={13} style={{ color: theme.accentHex }} />
+        </button>
+
+        <div className="my-0.5 h-px w-4 bg-white/[0.08]" />
+
+        {/* Mini Calculator Utility */}
+        <button
+          ref={calcBtnRef}
+          type="button"
+          onClick={() => {
+            setWikiOpen(false);
+            setCalcOpen((o) => !o);
+          }}
+          aria-label="Open mini calculator"
+          title="Mini Calculator"
+          aria-expanded={calcOpen}
+          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+          style={
+            calcOpen
+              ? {
+                  borderColor: `${theme.accentHex}66`,
+                  background: theme.softTintRgba,
+                  color: theme.accentHex,
+                }
+              : undefined
+          }
+        >
+          <Calculator size={13} />
+        </button>
+
+        {/* DKG-Wiki Advanced Mode Trigger */}
+        <button
+          ref={wikiBtnRef}
+          type="button"
+          onClick={() => {
+            setCalcOpen(false);
+            setWikiOpen((o) => !o);
+          }}
+          aria-label="DKG-Wiki Advanced Mode"
+          title="DKG-Wiki (Advanced Mode)"
+          aria-expanded={wikiOpen}
+          className="relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+          style={
+            wikiOpen
+              ? {
+                  borderColor: `${theme.accentHex}66`,
+                  background: theme.softTintRgba,
+                  color: theme.accentHex,
+                }
+              : undefined
+          }
+        >
+          <BookOpen size={13} />
+          {wikiStatus?.reachable && (
+            <span
+              aria-hidden="true"
+              className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]"
+            />
+          )}
+        </button>
       </div>
 
-      <button
-        type="button"
-        onClick={onOpenCapturesFolder}
-        aria-label="Open captures folder"
-        title="Open Captures Folder"
-        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.04] text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
-      >
-        <FolderOpen size={13} style={{ color: theme.accentHex }} />
-      </button>
+      {/* Bottom-left minimalist Blackbox / DKG / version strip */}
+      <div className="flex w-full flex-col items-center gap-1 px-1 pt-2">
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title={`Blackbox Guard: ${guardMode}`}
+          aria-label={`Blackbox Guard status: ${guardMode}`}
+          className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+        >
+          <span
+            className={cn(
+              'h-1.5 w-1.5 shrink-0 rounded-full',
+              guardActive ? 'bg-emerald-400' : 'bg-amber-400',
+            )}
+          />
+          <span>BB</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title={`DKG Node: ${dkgStatusLabel}`}
+          aria-label={`DKG Node status: ${dkgStatusLabel}`}
+          className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+        >
+          <span
+            className={cn(
+              'h-1.5 w-1.5 shrink-0 rounded-full',
+              dkgConnected ? 'bg-emerald-400' : daemonOnline ? 'bg-sky-400' : 'bg-slate-500',
+            )}
+          />
+          <span>DKG</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenAbout}
+          title={hasUpdateAvailable ? `DKG-Mini ${shortVersion} · Update available` : `About DKG-Mini (${shortVersion})`}
+          aria-label="Open About and Updates modal"
+          className="font-mono-axiom relative flex w-full cursor-pointer items-center justify-center rounded-md py-0.5 text-[8px] font-semibold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+        >
+          <span>{shortVersion}</span>
+          {hasUpdateAvailable && (
+            <span
+              aria-hidden="true"
+              className="absolute top-0.5 right-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]"
+            />
+          )}
+        </button>
+      </div>
+
+      <MiniCalculator
+        open={calcOpen}
+        anchorEl={calcBtnRef.current}
+        accentHex={theme.accentHex}
+        softTintRgba={theme.softTintRgba}
+        glowRgba={theme.glowRgba}
+        onClose={() => setCalcOpen(false)}
+      />
+
+      <DkgWikiPopover
+        open={wikiOpen}
+        anchorEl={wikiBtnRef.current}
+        accentHex={theme.accentHex}
+        softTintRgba={theme.softTintRgba}
+        glowRgba={theme.glowRgba}
+        wikiStatus={wikiStatus}
+        daemonOnline={daemonOnline}
+        onClose={() => setWikiOpen(false)}
+        onPromoteToWiki={onPromoteToWiki}
+        onUpdateWikiSettings={onUpdateWikiSettings}
+      />
     </aside>
   );
 }

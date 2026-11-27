@@ -48,6 +48,7 @@ import {
   type ChecklistStep,
   type ClipboardEntry,
   type DkgStatus,
+  type DkgWikiStatus,
   type GuardMode,
   type HandoffRun,
   type MicroToolResult,
@@ -63,7 +64,7 @@ import {
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { connectDaemonWs, daemonApi } from './lib/api';
+import { connectDaemonWs, daemonApi, type UpdateStatusResponse, type WikiPromoteResponse } from './lib/api';
 import { cn } from './lib/cn';
 import {
   isSoundMuted,
@@ -216,6 +217,8 @@ export function App() {
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
   const [teams, setTeams] = useState<TeamGroup[]>([]);
   const [dkgStatus, setDkgStatus] = useState<DkgStatus | null>(null);
+  const [wikiStatus, setWikiStatus] = useState<DkgWikiStatus | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
   const [wsNonce, setWsNonce] = useState(0);
@@ -563,6 +566,8 @@ export function App() {
         fetchedClipboard,
         fetchedSettings,
         fetchedTeams,
+        fetchedWiki,
+        fetchedUpdates,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
@@ -574,12 +579,16 @@ export function App() {
         daemonApi.getClipboardHistory().catch(() => []),
         daemonApi.getSettings().catch(() => null),
         daemonApi.getTeams().catch(() => []),
+        daemonApi.getWikiStatus().catch(() => null),
+        daemonApi.getUpdateStatus().catch(() => null),
       ]);
 
       if (health.ok) setDaemonOnline(true);
       if (fetchedSettings?.guardMode) {
         setGuardMode(fetchedSettings.guardMode);
       }
+      if (fetchedWiki) setWikiStatus(fetchedWiki);
+      if (fetchedUpdates) setUpdateStatus(fetchedUpdates);
       setItems(fetchedItems);
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
@@ -2471,6 +2480,14 @@ export function App() {
                   capturePillMode={capturePillMode}
                   includeAudio={captureIncludeAudio}
                   recordingDurationSec={recordingDurationSec}
+                  guardMode={guardMode}
+                  dkgConnected={Boolean(dkgStatus?.connected)}
+                  daemonOnline={daemonOnline}
+                  wikiStatus={wikiStatus}
+                  appVersion="1.0.0"
+                  hasUpdateAvailable={Boolean(
+                    updateStatus?.updateAvailable && !updateStatus?.isDismissed,
+                  )}
                   onToggleIncludeAudio={() => setCaptureIncludeAudio((v) => !v)}
                   onCaptureFullScreen={() => void handleCaptureFullScreen()}
                   onStartAreaSelection={handleStartAreaSelection}
@@ -2487,6 +2504,24 @@ export function App() {
                     });
                   }}
                   onOpenCapturesFolder={() => void handleOpenCaptures()}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onPopoverOpenChange={setAnyPopoverOpen}
+                  onPromoteToWiki={async (): Promise<WikiPromoteResponse | null> => {
+                    const candidate =
+                      items.find((i) => i.mode === activeMode && (i.mode === 'note' || i.mode === 'plan')) ??
+                      items.find((i) => i.mode === 'note' || i.mode === 'plan');
+                    if (!candidate) return null;
+                    const res = await daemonApi.promoteToWiki({ itemId: candidate.id });
+                    if (res.ok) {
+                      showBanner(`Sent "${candidate.title}" to DKG-Wiki`);
+                    }
+                    return res;
+                  }}
+                  onUpdateWikiSettings={async (payload) => {
+                    const next = await daemonApi.updateWikiSettings(payload);
+                    setWikiStatus(next);
+                    return next;
+                  }}
                 />
 
                 {/* Main Workspace Column */}
