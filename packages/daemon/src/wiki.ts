@@ -78,13 +78,17 @@ function formatItemBodyForWiki(item: WorkspaceItem): string {
 }
 
 function extractFirstId(payload: unknown, listKey: string): string | undefined {
-  const candidates = Array.isArray(payload)
-    ? payload
-    : typeof payload === 'object' &&
-        payload !== null &&
-        Array.isArray((payload as Record<string, unknown>)[listKey])
-      ? ((payload as Record<string, unknown>)[listKey] as unknown[])
-      : [];
+  let candidates: unknown[] = [];
+  if (Array.isArray(payload)) {
+    candidates = payload;
+  } else if (typeof payload === 'object' && payload !== null) {
+    const obj = payload as Record<string, unknown>;
+    if (Array.isArray(obj[listKey])) {
+      candidates = obj[listKey] as unknown[];
+    } else if (Array.isArray(obj.items)) {
+      candidates = obj.items as unknown[];
+    }
+  }
   const first = candidates[0];
   if (typeof first === 'object' && first !== null && typeof (first as { id?: unknown }).id === 'string') {
     return (first as { id: string }).id;
