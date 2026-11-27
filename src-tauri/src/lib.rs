@@ -521,6 +521,9 @@ fn capture_screen_png(
 ) -> Result<CaptureScreenResult, String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
         let monitor = active_monitor(&window)?
             .ok_or_else(|| "USE_WEBVIEW_CAPTURE".to_string())?;
         let mon_pos = monitor.position();
@@ -573,6 +576,7 @@ fn capture_screen_png(
 
         let status = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
             .env("DKG_CAP_X", cap_x.to_string())
             .env("DKG_CAP_Y", cap_y.to_string())
             .env("DKG_CAP_W", cap_w.to_string())
@@ -633,9 +637,19 @@ fn resolve_captures_dir(path: Option<String>) -> PathBuf {
     }
 }
 
-/// Ensures the Captures directory exists, opens it via the OS abstraction module, and returns its path.
+/// Ensures the Captures directory exists (or selects an existing capture file), opens it via the OS abstraction module, and returns its path.
 #[tauri::command]
 fn open_captures_folder(path: Option<String>) -> Result<String, String> {
+    if let Some(ref raw) = path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                platform::open_folder(&candidate)?;
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
     let target_dir = resolve_captures_dir(path);
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed to create Captures directory: {e}"))?;
