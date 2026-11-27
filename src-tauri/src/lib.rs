@@ -896,9 +896,17 @@ fn is_allowed_external_url(url: &str) -> bool {
     {
         return false;
     }
-    url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
+    }
 }
 
 /// Opens an http(s) URL in the user's default system browser (validated; no shell involved).
@@ -1521,4 +1529,33 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running DKG Mini Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_external_url;
+
+    #[test]
+    fn allows_valid_https_and_local_http_urls() {
+        assert!(is_allowed_external_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc"
+        ));
+        assert!(is_allowed_external_url(
+            "http://127.0.0.1:43110/api/mail/oauth/callback"
+        ));
+        assert!(is_allowed_external_url("http://localhost:5173/"));
+    }
+
+    #[test]
+    fn rejects_spoofed_hosts_userinfo_and_unsafe_schemes() {
+        assert!(!is_allowed_external_url("http://localhost.evil.com"));
+        assert!(!is_allowed_external_url("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_external_url("http://localhost@evil.com/"));
+        assert!(!is_allowed_external_url(
+            "https://user:pass@accounts.google.com"
+        ));
+        assert!(!is_allowed_external_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("http://example.com"));
+    }
 }
