@@ -13,6 +13,7 @@ import {
   Minimize2,
   Play,
   Plus,
+  RotateCcw,
   ScanSearch,
   ShieldAlert,
   ShieldCheck,
@@ -146,6 +147,7 @@ export function HandoffWorkspace({
   const [copiedOutputId, setCopiedOutputId] = useState<string | null>(null);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [retryingItemId, setRetryingItemId] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
@@ -239,6 +241,16 @@ export function HandoffWorkspace({
     await navigator.clipboard?.writeText(outputText).catch(() => {});
     setCopiedOutputId(itemId);
     setTimeout(() => setCopiedOutputId((cur) => (cur === itemId ? null : cur)), 1600);
+  };
+
+  const handleRetryHandoff = async (itemId: string) => {
+    if (retryingItemId === itemId) return;
+    setRetryingItemId(itemId);
+    try {
+      await onRunHandoff(itemId);
+    } finally {
+      setRetryingItemId((cur) => (cur === itemId ? null : cur));
+    }
   };
 
   const handleDragStart = (e: DragEvent<HTMLDivElement>, id: string) => {
@@ -767,38 +779,84 @@ export function HandoffWorkspace({
                     </div>
                   )}
 
-                  {run?.lastError &&
+                  {(run?.status === 'circuit_broken' ||
+                    run?.status === 'failed' ||
+                    Boolean(run?.lastError)) &&
                     (() => {
+                      const errText = run?.lastError ?? '';
+                      const isCircuitBroken = run?.status === 'circuit_broken';
+                      const isFailedOrBroken = isCircuitBroken || run?.status === 'failed';
                       const isBlackboxError =
-                        run.lastError.includes('BLACKBOX_BLOCKED') ||
-                        run.lastError.toLowerCase().includes('blackbox guard');
+                        errText.includes('BLACKBOX_BLOCKED') ||
+                        errText.toLowerCase().includes('blackbox guard');
                       return (
                         <div
                           className={
                             isBlackboxError
-                              ? 'mt-2 flex items-start gap-1.5 rounded-xl border border-rose-400/45 bg-rose-500/15 p-2 text-[11px] text-rose-200'
-                              : 'mt-2 flex items-start gap-1.5 rounded-xl bg-rose-500/15 p-2 text-[11px] text-rose-300'
+                              ? 'mt-2 rounded-xl border border-rose-400/45 bg-rose-500/15 p-2.5 text-[11px] text-rose-200'
+                              : 'mt-2 rounded-xl border border-rose-400/30 bg-rose-500/12 p-2.5 text-[11px] text-rose-200'
                           }
                         >
-                          {isBlackboxError ? (
-                            <ShieldAlert size={13} className="mt-0.5 shrink-0 text-rose-400" />
-                          ) : (
-                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                          )}
-                          <div className="min-w-0 flex-1 break-words">
-                            {isBlackboxError && (
-                              <span className="font-mono-axiom mr-1.5 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
-                                Blackbox Guard
-                              </span>
+                          <div className="flex items-start gap-1.5">
+                            {isBlackboxError ? (
+                              <ShieldAlert size={13} className="mt-0.5 shrink-0 text-rose-400" />
+                            ) : (
+                              <AlertTriangle size={13} className="mt-0.5 shrink-0 text-rose-400" />
                             )}
-                            <span>{run.lastError}</span>
+                            <div className="min-w-0 flex-1 break-words">
+                              {isBlackboxError && (
+                                <span className="font-mono-axiom mr-1.5 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
+                                  Blackbox Guard
+                                </span>
+                              )}
+                              <span>
+                                {errText ||
+                                  (isCircuitBroken
+                                    ? 'Handoff auto-stopped by circuit breaker.'
+                                    : 'Handoff run failed.')}
+                              </span>
+                              {isCircuitBroken && (
+                                <p className="mt-1 text-[10px] leading-relaxed text-amber-200/90">
+                                  Safety fuse stopped this run after 3 identical errors (e.g.
+                                  offline AI server). Click Retry to run again.
+                                </p>
+                              )}
+                            </div>
                           </div>
+
+                          {isFailedOrBroken && (
+                            <div className="mt-2 flex items-center justify-end">
+                              <button
+                                type="button"
+                                disabled={retryingItemId === item.id}
+                                onPointerDown={() => setDragDisabled(true)}
+                                onClick={() => void handleRetryHandoff(item.id)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                                style={{
+                                  background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
+                                }}
+                              >
+                                <RotateCcw
+                                  size={11}
+                                  className={retryingItemId === item.id ? 'animate-spin' : ''}
+                                />
+                                <span>
+                                  {retryingItemId === item.id ? 'Retrying…' : 'Retry Handoff'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
 
                   {/* Run / Logs footer */}
-                  {(cardExpanded || !run || run.status === 'queued' || Boolean(run.output)) && (
+                  {(cardExpanded ||
+                    !run ||
+                    run.status === 'queued' ||
+                    run.status === 'failed' ||
+                    run.status === 'circuit_broken' ||
+                    Boolean(run.output)) && (
                     <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                       {!run || run.status === 'queued' ? (
                         <button
@@ -834,18 +892,35 @@ export function HandoffWorkspace({
                         </button>
                       )}
 
-                      {!cardExpanded && run?.output && (
-                        <button
-                          type="button"
-                          onPointerDown={() => setDragDisabled(true)}
-                          onClick={() =>
-                            setExpandedItemIds((prev) => ({ ...prev, [item.id]: true }))
-                          }
-                          className="font-mono-axiom cursor-pointer text-[10px] font-semibold text-emerald-400 hover:underline"
-                        >
-                          View Output →
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {(run?.status === 'circuit_broken' || run?.status === 'failed') && (
+                          <button
+                            type="button"
+                            disabled={retryingItemId === item.id}
+                            onPointerDown={() => setDragDisabled(true)}
+                            onClick={() => void handleRetryHandoff(item.id)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-white/[0.14] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RotateCcw
+                              size={10}
+                              className={retryingItemId === item.id ? 'animate-spin' : ''}
+                            />
+                            <span>{retryingItemId === item.id ? 'Retrying…' : 'Retry'}</span>
+                          </button>
+                        )}
+                        {!cardExpanded && run?.output && (
+                          <button
+                            type="button"
+                            onPointerDown={() => setDragDisabled(true)}
+                            onClick={() =>
+                              setExpandedItemIds((prev) => ({ ...prev, [item.id]: true }))
+                            }
+                            className="font-mono-axiom cursor-pointer text-[10px] font-semibold text-emerald-400 hover:underline"
+                          >
+                            View Output →
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
 
