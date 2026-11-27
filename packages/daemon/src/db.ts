@@ -6,6 +6,7 @@ import {
   ActorIdentitySchema,
   AddContactRequestSchema,
   AgentHandoffPayloadSchema,
+  AuthSessionStateSchema,
   ChecklistStepSchema,
   ClipboardEntrySchema,
   CreateItemRequestSchema,
@@ -17,6 +18,7 @@ import {
   OffboardContactRequestSchema,
   RecipientRefSchema,
   RegisterAgentRequestSchema,
+  RegisteredUserAccountSchema,
   ReorderItemsRequestSchema,
   SecurityEventSchema,
   StagedAttachmentSchema,
@@ -37,6 +39,7 @@ import {
   type ActorKind,
   type AddContactRequest,
   type AgentHandoffPayload,
+  type AuthSessionState,
   type ChecklistStep,
   type ClipboardEntry,
   type CreateItemRequest,
@@ -50,9 +53,11 @@ import {
   type HandoffRunStatus,
   type InboxAckRequest,
   type ItemStatus,
+  type OAuthEmailProvider,
   type OffboardContactRequest,
   type RecipientRef,
   type RegisterAgentRequest,
+  type RegisteredUserAccount,
   type SecurityEvent,
   type StagedAttachment,
   type StickyMeta,
@@ -66,6 +71,19 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import type { DaemonConfig } from './config.js';
+
+export type AccountConflictCode = 'HANDLE_TAKEN' | 'EMAIL_TAKEN';
+
+export class AccountConflictError extends Error {
+  public readonly status = 409;
+  public readonly code: AccountConflictCode;
+
+  constructor(code: AccountConflictCode, message: string) {
+    super(message);
+    this.name = 'AccountConflictError';
+    this.code = code;
+  }
+}
 
 export interface AgentLogEntry {
   id: number;
@@ -189,6 +207,38 @@ function mapRowToActor(row: RawRow): ActorIdentity {
     blocked: Boolean(row.blocked),
     createdAt: String(row.created_at),
   });
+}
+
+function mapRowToRegisteredUser(row: RawRow): RegisteredUserAccount {
+  return RegisteredUserAccountSchema.parse({
+    userId: String(row.user_id),
+    actorId: String(row.actor_id),
+    handle: String(row.handle),
+    displayName: String(row.display_name),
+    email: typeof row.email === 'string' && row.email ? row.email : undefined,
+    emailVerified: Number(row.email_verified ?? 0) === 1,
+    oauthProvider:
+      row.oauth_provider === 'google' || row.oauth_provider === 'microsoft'
+        ? row.oauth_provider
+        : undefined,
+    createdAt: String(row.created_at),
+    lastLoginAt: String(row.last_login_at),
+  });
+}
+
+export function deriveHandleFromEmail(email: string): string {
+  const local = (email.trim().toLowerCase().split('@')[0] ?? 'user')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  let base = local;
+  if (!base || !/^[a-z0-9]/.test(base)) {
+    base = `u-${base || 'user'}`;
+  }
+  if (base.length < 2) {
+    base = `${base}-user`;
+  }
+  const candidate = `@${base.slice(0, 24)}`;
+  return validateHandle(candidate, 'human').valid ? candidate : '@user-dkg';
 }
 
 function mapRowToTeam(row: RawRow): TeamGroup {
@@ -472,6 +522,21 @@ export class DaemonStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS registered_users (
+        user_id TEXT PRIMARY KEY,
+        actor_id TEXT NOT NULL UNIQUE,
+        handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        email TEXT UNIQUE COLLATE NOCASE,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        oauth_provider TEXT,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_registered_users_handle ON registered_users(handle);
+      CREATE INDEX IF NOT EXISTS idx_registered_users_email ON registered_users(email);
     `);
 
     const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
@@ -513,11 +578,16 @@ export class DaemonStore {
       )
       .get() as RawRow | undefined;
 
+    const registeredCountRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM registered_users`)
+      .get() as RawRow;
+    const registeredCount = Number(registeredCountRow?.cnt ?? 0);
+
     const now = nowIso();
     let ownerId: string;
     let ownerHandle: string;
 
-    if (!existingSelf) {
+    if (!existingSelf && registeredCount === 0) {
       ownerId = generateActorId('human');
       ownerHandle = '@owner';
       this.db
@@ -529,9 +599,45 @@ export class DaemonStore {
           ) VALUES (?, 'human', ?, ?, NULL, NULL, NULL, ?, 'self', 0, 1, ?, ?)`,
         )
         .run(ownerId, ownerHandle, 'Owner', JSON.stringify(['workspace', 'approve']), now, now);
-    } else {
+    } else if (existingSelf) {
       ownerId = String(existingSelf.actor_id);
       ownerHandle = String(existingSelf.handle);
+    } else {
+      const firstUser = this.db
+        .prepare(`SELECT actor_id, handle FROM registered_users ORDER BY created_at ASC LIMIT 1`)
+        .get() as RawRow;
+      ownerId = String(firstUser.actor_id);
+      ownerHandle = String(firstUser.handle);
+    }
+
+    if (registeredCount === 0 && this.getSetting('session_logged_out') !== '1') {
+      const activeHuman = this.db
+        .prepare(
+          `SELECT * FROM actors WHERE kind = 'human' AND is_self = 1 ORDER BY created_at ASC LIMIT 1`,
+        )
+        .get() as RawRow | undefined;
+      if (activeHuman) {
+        const userId = `user_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        this.db
+          .prepare(
+            `INSERT INTO registered_users (
+              user_id, actor_id, handle, display_name, email, email_verified, oauth_provider, created_at, last_login_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          )
+          .run(
+            userId,
+            String(activeHuman.actor_id),
+            String(activeHuman.handle),
+            String(activeHuman.display_name),
+            typeof activeHuman.email === 'string' && activeHuman.email ? activeHuman.email : null,
+            Number(activeHuman.email_verified ?? 0) === 1 ? 1 : 0,
+            String(activeHuman.created_at ?? now),
+            now,
+          );
+        if (!this.getSetting('active_session_user_id')) {
+          this.setSetting('active_session_user_id', userId);
+        }
+      }
     }
 
     const existingAgents = this.db
@@ -565,6 +671,24 @@ export class DaemonStore {
   // ---------------------------------------------------------------------------
 
   public getSelfIdentity(): ActorIdentity {
+    const activeUserId =
+      this.getSetting('session_logged_out') !== '1'
+        ? this.getSetting('active_session_user_id')
+        : undefined;
+    if (activeUserId) {
+      const userRow = this.db
+        .prepare(`SELECT actor_id FROM registered_users WHERE user_id = ? LIMIT 1`)
+        .get(activeUserId) as RawRow | undefined;
+      if (userRow) {
+        const actorRow = this.db
+          .prepare(`SELECT * FROM actors WHERE actor_id = ? LIMIT 1`)
+          .get(String(userRow.actor_id)) as RawRow | undefined;
+        if (actorRow) {
+          return mapRowToActor(actorRow);
+        }
+      }
+    }
+
     const row = this.db
       .prepare(
         `SELECT * FROM actors WHERE kind = 'human' AND is_self = 1 ORDER BY created_at ASC LIMIT 1`,
@@ -572,6 +696,12 @@ export class DaemonStore {
       .get() as RawRow | undefined;
     if (!row) {
       this.seedDefaultIdentity();
+      const fallback = this.db
+        .prepare(
+          `SELECT * FROM actors WHERE kind = 'human' ORDER BY is_self DESC, created_at ASC LIMIT 1`,
+        )
+        .get() as RawRow | undefined;
+      if (fallback) return mapRowToActor(fallback);
       return this.getSelfIdentity();
     }
     return mapRowToActor(row);
@@ -602,12 +732,29 @@ export class DaemonStore {
       if (!check.valid) {
         throw new Error(check.reason ?? 'Invalid human handle');
       }
+      const handleTakenInUsers = this.db
+        .prepare(`SELECT user_id FROM registered_users WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1`)
+        .get(normalized, current.actorId) as RawRow | undefined;
+      const handleTakenInActors = this.db
+        .prepare(`SELECT actor_id FROM actors WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1`)
+        .get(normalized, current.actorId) as RawRow | undefined;
+      if (handleTakenInUsers || handleTakenInActors) {
+        throw new AccountConflictError('HANDLE_TAKEN', `Handle ${normalized} is already taken`);
+      }
       nextHandle = normalized;
     }
 
     const nextDisplayName = input.displayName?.trim() || current.displayName;
     const nextEmail =
       input.email !== undefined ? input.email.trim().toLowerCase() || null : current.email ?? null;
+    if (nextEmail) {
+      const emailTaken = this.db
+        .prepare(`SELECT user_id FROM registered_users WHERE LOWER(email) = LOWER(?) AND actor_id != ? LIMIT 1`)
+        .get(nextEmail, current.actorId) as RawRow | undefined;
+      if (emailTaken) {
+        throw new AccountConflictError('EMAIL_TAKEN', `Email ${nextEmail} is already registered to another account`);
+      }
+    }
     const nextEmailVerified =
       input.emailVerified !== undefined
         ? input.emailVerified
@@ -623,24 +770,362 @@ export class DaemonStore {
     const nextCapabilities = input.capabilities ?? current.capabilities;
     const now = nowIso();
 
-    this.db
-      .prepare(
-        `UPDATE actors
-         SET handle = ?, display_name = ?, email = ?, email_verified = ?, dkg_peer_id = ?, capabilities_json = ?, updated_at = ?
-         WHERE actor_id = ?`,
-      )
-      .run(
-        nextHandle,
-        nextDisplayName,
-        nextEmail,
-        nextEmailVerified,
-        nextPeerId,
-        JSON.stringify(nextCapabilities),
-        now,
-        current.actorId,
-      );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `UPDATE actors
+           SET handle = ?, display_name = ?, email = ?, email_verified = ?, dkg_peer_id = ?, capabilities_json = ?, updated_at = ?
+           WHERE actor_id = ?`,
+        )
+        .run(
+          nextHandle,
+          nextDisplayName,
+          nextEmail,
+          nextEmailVerified,
+          nextPeerId,
+          JSON.stringify(nextCapabilities),
+          now,
+          current.actorId,
+        );
+
+      this.db
+        .prepare(
+          `UPDATE registered_users
+           SET handle = ?, display_name = ?, email = ?, email_verified = ?
+           WHERE actor_id = ?`,
+        )
+        .run(nextHandle, nextDisplayName, nextEmail, nextEmailVerified, current.actorId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
 
     return this.getSelfIdentity();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent User Accounts & Sessions (v1.0)
+  // ---------------------------------------------------------------------------
+
+  public findRegisteredUserByEmail(email: string): RegisteredUserAccount | undefined {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return undefined;
+    const row = this.db
+      .prepare(`SELECT * FROM registered_users WHERE LOWER(email) = LOWER(?) LIMIT 1`)
+      .get(normalized) as RawRow | undefined;
+    return row ? mapRowToRegisteredUser(row) : undefined;
+  }
+
+  public findRegisteredUserByHandle(handle: string): RegisteredUserAccount | undefined {
+    const normalized = normalizeHandle(handle, 'human');
+    const row = this.db
+      .prepare(`SELECT * FROM registered_users WHERE LOWER(handle) = LOWER(?) LIMIT 1`)
+      .get(normalized) as RawRow | undefined;
+    return row ? mapRowToRegisteredUser(row) : undefined;
+  }
+
+  public getSessionState(): AuthSessionState {
+    const rows = this.db
+      .prepare(`SELECT * FROM registered_users ORDER BY last_login_at DESC, created_at ASC`)
+      .all() as RawRow[];
+    const savedAccounts = rows.map(mapRowToRegisteredUser);
+    const loggedOut = this.getSetting('session_logged_out') === '1';
+    const activeUserId = this.getSetting('active_session_user_id');
+    const activeUser =
+      !loggedOut && activeUserId
+        ? savedAccounts.find((account) => account.userId === activeUserId)
+        : undefined;
+
+    return AuthSessionStateSchema.parse({
+      authenticated: Boolean(activeUser),
+      ...(activeUser ? { activeUser } : {}),
+      savedAccounts,
+      sessionPersistent: true,
+    });
+  }
+
+  private isHandleTaken(handle: string): boolean {
+    const userRow = this.db
+      .prepare(`SELECT user_id FROM registered_users WHERE LOWER(handle) = LOWER(?) LIMIT 1`)
+      .get(handle) as RawRow | undefined;
+    if (userRow) return true;
+    const actorRow = this.db
+      .prepare(`SELECT actor_id FROM actors WHERE LOWER(handle) = LOWER(?) LIMIT 1`)
+      .get(handle) as RawRow | undefined;
+    return Boolean(actorRow);
+  }
+
+  private generateUniqueHandleForEmail(email: string): string {
+    const base = deriveHandleFromEmail(email);
+    if (!this.isHandleTaken(base)) return base;
+    const stem = base.slice(1, 24);
+    for (let i = 2; i <= 50; i += 1) {
+      const candidate = `@${stem}-${i}`;
+      if (validateHandle(candidate, 'human').valid && !this.isHandleTaken(candidate)) {
+        return candidate;
+      }
+    }
+    const suffix = crypto.randomBytes(3).toString('hex');
+    return `@${stem.slice(0, 18)}-${suffix}`;
+  }
+
+  private activateExistingUserRow(
+    user: RegisteredUserAccount,
+    updates?: {
+      displayName?: string;
+      email?: string;
+      emailVerified?: boolean;
+      oauthProvider?: OAuthEmailProvider;
+    },
+  ): AuthSessionState {
+    const now = nowIso();
+    const nextDisplayName = updates?.displayName?.trim() || user.displayName;
+    const nextEmail = updates?.email ? updates.email.trim().toLowerCase() : user.email ?? null;
+    const nextEmailVerified =
+      updates?.emailVerified !== undefined ? (updates.emailVerified ? 1 : 0) : user.emailVerified ? 1 : 0;
+    const nextOAuthProvider = updates?.oauthProvider ?? user.oauthProvider ?? null;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`UPDATE actors SET is_self = 0 WHERE kind = 'human' AND is_self = 1`).run();
+      this.db
+        .prepare(
+          `UPDATE actors
+           SET is_self = 1, trust_level = 'self', display_name = ?, email = ?, email_verified = ?, updated_at = ?
+           WHERE actor_id = ?`,
+        )
+        .run(nextDisplayName, nextEmail, nextEmailVerified, now, user.actorId);
+
+      this.db
+        .prepare(
+          `UPDATE registered_users
+           SET display_name = ?, email = ?, email_verified = ?, oauth_provider = ?, last_login_at = ?
+           WHERE user_id = ?`,
+        )
+        .run(nextDisplayName, nextEmail, nextEmailVerified, nextOAuthProvider, now, user.userId);
+
+      this.deleteSetting('session_logged_out');
+      this.setSetting('active_session_user_id', user.userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return this.getSessionState();
+  }
+
+  public registerUserAccount(input: {
+    handle: string;
+    displayName: string;
+    email?: string;
+    emailVerified?: boolean;
+    oauthProvider?: OAuthEmailProvider;
+  }): AuthSessionState {
+    const normalizedHandle = normalizeHandle(input.handle, 'human');
+    const handleCheck = validateHandle(normalizedHandle, 'human');
+    if (!handleCheck.valid) {
+      throw new Error(handleCheck.reason ?? 'Invalid human handle');
+    }
+
+    const displayName = input.displayName.trim();
+    if (!displayName) {
+      throw new Error('Invalid displayName: cannot be empty');
+    }
+
+    const normalizedEmail = input.email?.trim().toLowerCase() || undefined;
+    if (this.isHandleTaken(normalizedHandle)) {
+      throw new AccountConflictError('HANDLE_TAKEN', `Handle ${normalizedHandle} is already taken`);
+    }
+    if (normalizedEmail && this.findRegisteredUserByEmail(normalizedEmail)) {
+      throw new AccountConflictError('EMAIL_TAKEN', `Email ${normalizedEmail} is already registered`);
+    }
+
+    const userId = `user_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const actorId = generateActorId('human');
+    const now = nowIso();
+    const emailVerifiedInt = input.emailVerified ? 1 : 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`UPDATE actors SET is_self = 0 WHERE kind = 'human' AND is_self = 1`).run();
+      this.db
+        .prepare(
+          `INSERT INTO actors (
+            actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
+            dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+            created_at, updated_at
+          ) VALUES (?, 'human', ?, ?, ?, ?, NULL, NULL, NULL, ?, 'self', 0, 1, ?, ?)`,
+        )
+        .run(
+          actorId,
+          normalizedHandle,
+          displayName,
+          normalizedEmail ?? null,
+          emailVerifiedInt,
+          JSON.stringify(['workspace', 'approve']),
+          now,
+          now,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO registered_users (
+            user_id, actor_id, handle, display_name, email, email_verified, oauth_provider, created_at, last_login_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          userId,
+          actorId,
+          normalizedHandle,
+          displayName,
+          normalizedEmail ?? null,
+          emailVerifiedInt,
+          input.oauthProvider ?? null,
+          now,
+          now,
+        );
+
+      this.deleteSetting('session_logged_out');
+      this.setSetting('active_session_user_id', userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return this.getSessionState();
+  }
+
+  public loginOrBindOAuthUser(input: {
+    email: string;
+    displayName?: string;
+    provider: OAuthEmailProvider;
+    preferredHandle?: string;
+  }): AuthSessionState {
+    const email = input.email.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      throw new Error('Invalid email address for OAuth login');
+    }
+
+    const existingByEmail = this.findRegisteredUserByEmail(email);
+    if (existingByEmail) {
+      const nextDisplayName =
+        existingByEmail.displayName === 'Owner' && input.displayName?.trim()
+          ? input.displayName.trim()
+          : existingByEmail.displayName;
+      return this.activateExistingUserRow(existingByEmail, {
+        displayName: nextDisplayName,
+        email,
+        emailVerified: true,
+        oauthProvider: input.provider,
+      });
+    }
+
+    const currentSession = this.getSessionState();
+    const active = currentSession.activeUser;
+    const normalizedPreferred = input.preferredHandle?.trim()
+      ? normalizeHandle(input.preferredHandle, 'human')
+      : undefined;
+    if (normalizedPreferred) {
+      const check = validateHandle(normalizedPreferred, 'human');
+      if (!check.valid) {
+        throw new Error(check.reason ?? 'Invalid preferredHandle');
+      }
+    }
+
+    if (
+      active &&
+      !active.email &&
+      active.handle !== '@owner' &&
+      (!normalizedPreferred || normalizedPreferred === active.handle)
+    ) {
+      const nextDisplayName =
+        active.displayName === 'Owner' && input.displayName?.trim()
+          ? input.displayName.trim()
+          : active.displayName;
+      return this.activateExistingUserRow(active, {
+        displayName: nextDisplayName,
+        email,
+        emailVerified: true,
+        oauthProvider: input.provider,
+      });
+    }
+
+    const handle = normalizedPreferred ?? this.generateUniqueHandleForEmail(email);
+    const displayName = input.displayName?.trim() || email.split('@')[0] || 'User';
+    return this.registerUserAccount({
+      handle,
+      displayName,
+      email,
+      emailVerified: true,
+      oauthProvider: input.provider,
+    });
+  }
+
+  public loginUserByVerifiedEmail(
+    email: string,
+    preferredHandle?: string,
+    displayName?: string,
+  ): AuthSessionState {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      throw new Error('Invalid email address');
+    }
+
+    const existing = this.findRegisteredUserByEmail(normalizedEmail);
+    if (existing) {
+      const nextDisplayName =
+        existing.displayName === 'Owner' && displayName?.trim()
+          ? displayName.trim()
+          : existing.displayName;
+      return this.activateExistingUserRow(existing, {
+        displayName: nextDisplayName,
+        email: normalizedEmail,
+        emailVerified: true,
+      });
+    }
+
+    const handle = preferredHandle?.trim()
+      ? normalizeHandle(preferredHandle, 'human')
+      : this.generateUniqueHandleForEmail(normalizedEmail);
+    const resolvedDisplayName = displayName?.trim() || normalizedEmail.split('@')[0] || 'User';
+    return this.registerUserAccount({
+      handle,
+      displayName: resolvedDisplayName,
+      email: normalizedEmail,
+      emailVerified: true,
+    });
+  }
+
+  public switchUserAccount(userIdOrHandle: string): AuthSessionState {
+    const raw = userIdOrHandle.trim();
+    if (!raw) {
+      throw new Error('Invalid userIdOrHandle');
+    }
+    const normalizedHandle = normalizeHandle(raw, 'human');
+    const row = this.db
+      .prepare(
+        `SELECT * FROM registered_users
+         WHERE user_id = ? OR actor_id = ? OR LOWER(handle) = LOWER(?) OR LOWER(handle) = LOWER(?)
+         LIMIT 1`,
+      )
+      .get(raw, raw, raw, normalizedHandle) as RawRow | undefined;
+
+    if (!row) {
+      throw new Error(`User account not found: ${userIdOrHandle}`);
+    }
+
+    const user = mapRowToRegisteredUser(row);
+    return this.activateExistingUserRow(user);
+  }
+
+  public logoutSession(): AuthSessionState {
+    this.setSetting('session_logged_out', '1');
+    this.deleteSetting('active_session_user_id');
+    return this.getSessionState();
   }
 
   public registerLocalAgent(rawInput: RegisterAgentRequest): ActorIdentity {
@@ -691,7 +1176,9 @@ export class DaemonStore {
 
   public listContacts(): ActorIdentity[] {
     const rows = this.db
-      .prepare(`SELECT * FROM actors WHERE is_self = 0 ORDER BY display_name ASC, created_at ASC`)
+      .prepare(
+        `SELECT * FROM actors WHERE is_self = 0 AND trust_level != 'self' ORDER BY display_name ASC, created_at ASC`,
+      )
       .all() as RawRow[];
     return rows.map(mapRowToActor);
   }
