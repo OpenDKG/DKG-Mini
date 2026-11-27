@@ -8,15 +8,20 @@ import {
   AgentHandoffPayloadSchema,
   AiAssistRequestSchema,
   CreateItemRequestSchema,
+  CreateTeamRequestSchema,
   GuardModeSchema,
   GuardSourceSchema,
   InboxAckRequestSchema,
   ItemStatusSchema,
+  OffboardContactRequestSchema,
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
+  ReorderItemsRequestSchema,
   SaveCaptureRequestSchema,
   TrustLevelSchema,
+  UpdateContactRequestSchema,
   UpdateItemRequestSchema,
+  UpdateTeamRequestSchema,
   WorkspaceModeSchema,
   encodeInviteCard,
   type CreateItemRequest,
@@ -82,6 +87,7 @@ const UpdateSettingsSchema = z.object({
   ollamaHost: z.string().url().optional(),
   ollamaModel: z.string().min(1).optional(),
   aiProviderApiKey: z.string().max(512).optional(),
+  teamSwmPassphrase: z.string().max(256).optional(),
   dkgApiUrl: z.string().url().optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
@@ -114,6 +120,10 @@ const PushClipboardSchema = z.object({
 
 const OpenCapturesSchema = z.object({
   open: z.boolean().optional(),
+});
+
+const AddTeamMemberSchema = z.object({
+  actorId: z.string().min(1),
 });
 
 export interface CreateDaemonAppOptions {
@@ -228,6 +238,33 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     return event;
   };
 
+  const secretVault = new LocalSecretVault(dataDir);
+
+  const resolveAiApiKey = (): string => {
+    const encrypted = store.getSetting('aiProviderApiKeyEnc');
+    if (encrypted) {
+      try {
+        return secretVault.decrypt(encrypted);
+      } catch {
+        // Fallback to config if encrypted setting cannot be decrypted
+      }
+    }
+    return config.aiProviderApiKey;
+  };
+
+  const resolveTeamSwmPassphrase = (): string => {
+    const encrypted = store.getSetting('teamSwmPassphraseEnc');
+    if (encrypted) {
+      try {
+        const decrypted = secretVault.decrypt(encrypted).trim();
+        if (decrypted) return decrypted;
+      } catch {
+        // Fallback to config if encrypted setting cannot be decrypted
+      }
+    }
+    return config.teamSwmPassphrase;
+  };
+
   let runnerRef: AgentRunner;
 
   const dkg = new DkgBridge({
@@ -236,6 +273,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     broadcast,
     guard,
     fetchFn: options.fetchFn,
+    passphraseResolver: () => resolveTeamSwmPassphrase(),
     onAutoAcceptHandoff: (item) => {
       runnerRef.startRun(item, { bypassApproval: false });
     },
@@ -268,26 +306,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     smtpFactory: options.smtpFactory,
   });
 
-  const secretVault = new LocalSecretVault(dataDir);
-
-  const resolveAiApiKey = (): string => {
-    const encrypted = store.getSetting('aiProviderApiKeyEnc');
-    if (encrypted) {
-      try {
-        return secretVault.decrypt(encrypted);
-      } catch {
-        // Fallback to config if encrypted setting cannot be decrypted
-      }
-    }
-    return config.aiProviderApiKey;
-  };
-
   const getPublicSettings = () => {
     const base = store.getRuntimeSettings(config);
     const storedEncryptedKey = store.getSetting('aiProviderApiKeyEnc');
     return {
       ...base,
       hasAiApiKey: Boolean(storedEncryptedKey || config.aiProviderApiKey),
+      hasCustomSwmPassphrase: Boolean(store.getSetting('teamSwmPassphraseEnc')),
     };
   };
 
@@ -452,6 +477,14 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         }
         void dkg.publishItem(item);
         sendJson(res, 201, { item });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/items/reorder') {
+        const rawBody = await readJsonBody(req);
+        const input = ReorderItemsRequestSchema.parse(rawBody);
+        const items = store.reorderItems(input.mode, input.orderedIds);
+        sendJson(res, 200, { items });
         return;
       }
 
@@ -822,13 +855,90 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
-      const contactMatch = pathname.match(/^\/api\/contacts\/([^/]+)$/);
-      if (method === 'DELETE' && contactMatch) {
-        const actorId = decodeURIComponent(contactMatch[1]);
-        const deleted = store.deleteContact(actorId);
-        if (!deleted) throw new HttpError(404, `Contact ${actorId} not found`);
-        sendJson(res, 200, { deleted: true, actorId });
+      const offboardMatch = pathname.match(/^\/api\/contacts\/([^/]+)\/offboard$/);
+      if (method === 'POST' && offboardMatch) {
+        const actorId = decodeURIComponent(offboardMatch[1]);
+        const rawBody = await readJsonBody(req);
+        const opts = OffboardContactRequestSchema.parse(rawBody);
+        const result = store.offboardContact(actorId, opts);
+        if (!result) throw new HttpError(404, `Contact ${actorId} not found`);
+        sendJson(res, 200, result);
         return;
+      }
+
+      const contactMatch = pathname.match(/^\/api\/contacts\/([^/]+)$/);
+      if (contactMatch) {
+        const actorId = decodeURIComponent(contactMatch[1]);
+        if (method === 'PATCH') {
+          const rawBody = await readJsonBody(req);
+          const patch = UpdateContactRequestSchema.parse(rawBody);
+          const contact = store.updateContact(actorId, patch);
+          if (!contact) throw new HttpError(404, `Contact ${actorId} not found`);
+          sendJson(res, 200, { contact });
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = store.deleteContact(actorId);
+          if (!deleted) throw new HttpError(404, `Contact ${actorId} not found`);
+          sendJson(res, 200, { deleted: true, actorId });
+          return;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Teams CRUD & Members
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/teams') {
+        sendJson(res, 200, { teams: store.listTeams() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/teams') {
+        const rawBody = await readJsonBody(req);
+        const input = CreateTeamRequestSchema.parse(rawBody);
+        const team = store.createTeam(input);
+        sendJson(res, 201, { team });
+        return;
+      }
+
+      const teamMemberMatch = pathname.match(/^\/api\/teams\/([^/]+)\/members\/([^/]+)$/);
+      if (method === 'DELETE' && teamMemberMatch) {
+        const teamId = decodeURIComponent(teamMemberMatch[1]);
+        const actorId = decodeURIComponent(teamMemberMatch[2]);
+        const team = store.removeTeamMember(teamId, actorId);
+        if (!team) throw new HttpError(404, `Team ${teamId} not found`);
+        sendJson(res, 200, { team });
+        return;
+      }
+
+      const teamMembersMatch = pathname.match(/^\/api\/teams\/([^/]+)\/members$/);
+      if (method === 'POST' && teamMembersMatch) {
+        const teamId = decodeURIComponent(teamMembersMatch[1]);
+        const rawBody = await readJsonBody(req);
+        const input = AddTeamMemberSchema.parse(rawBody);
+        const team = store.addTeamMember(teamId, input.actorId);
+        if (!team) throw new HttpError(404, `Team ${teamId} not found`);
+        sendJson(res, 200, { team });
+        return;
+      }
+
+      const teamMatch = pathname.match(/^\/api\/teams\/([^/]+)$/);
+      if (teamMatch) {
+        const teamId = decodeURIComponent(teamMatch[1]);
+        if (method === 'PATCH') {
+          const rawBody = await readJsonBody(req);
+          const patch = UpdateTeamRequestSchema.parse(rawBody);
+          const team = store.updateTeam(teamId, patch);
+          if (!team) throw new HttpError(404, `Team ${teamId} not found`);
+          sendJson(res, 200, { team });
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = store.deleteTeam(teamId);
+          if (!deleted) throw new HttpError(404, `Team ${teamId} not found`);
+          sendJson(res, 200, { deleted: true, id: teamId });
+          return;
+        }
       }
 
       // -----------------------------------------------------------------------
@@ -922,13 +1032,21 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'PUT' && pathname === '/api/settings') {
         const rawBody = await readJsonBody(req);
-        const { aiProviderApiKey, ...patch } = UpdateSettingsSchema.parse(rawBody);
+        const { aiProviderApiKey, teamSwmPassphrase, ...patch } = UpdateSettingsSchema.parse(rawBody);
         if (aiProviderApiKey !== undefined) {
           const trimmed = aiProviderApiKey.trim();
           if (trimmed.length > 0) {
             store.setSetting('aiProviderApiKeyEnc', secretVault.encrypt(trimmed));
           } else {
             store.deleteSetting('aiProviderApiKeyEnc');
+          }
+        }
+        if (teamSwmPassphrase !== undefined) {
+          const trimmed = teamSwmPassphrase.trim();
+          if (trimmed.length > 0) {
+            store.setSetting('teamSwmPassphraseEnc', secretVault.encrypt(trimmed));
+          } else {
+            store.deleteSetting('teamSwmPassphraseEnc');
           }
         }
         store.updateRuntimeSettings(patch, config);

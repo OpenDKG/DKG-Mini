@@ -72,6 +72,7 @@ export interface DkgBridgeOptions {
   guard?: BlackboxGuard;
   fetchFn?: FetchLike;
   onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
+  passphraseResolver?: () => string;
 }
 
 export interface DkgSyncSummary {
@@ -87,6 +88,7 @@ export class DkgBridge {
   private readonly guard: BlackboxGuard;
   private readonly fetchFn: FetchLike;
   private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
+  private readonly passphraseResolver?: () => string;
   private pollTimer: NodeJS.Timeout | undefined;
   private lastStatus: DkgStatus;
 
@@ -97,6 +99,7 @@ export class DkgBridge {
     this.guard = options.guard ?? new BlackboxGuard();
     this.fetchFn = options.fetchFn ?? fetch;
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
+    this.passphraseResolver = options.passphraseResolver;
     this.lastStatus = DkgStatusSchema.parse({
       connected: false,
       url: this.getApiUrl(),
@@ -215,9 +218,14 @@ export class DkgBridge {
     }
   }
 
+  private getTeamSwmPassphrase(): string {
+    const resolved = this.passphraseResolver?.().trim();
+    return resolved || this.config.teamSwmPassphrase;
+  }
+
   public createEncryptedSwmPacket(item: WorkspaceItem): SwmWirePacket {
     const subGraph = mapModeToSubGraph(item.mode);
-    const encrypted = encryptSwmPayload(JSON.stringify(item), this.config.teamSwmPassphrase);
+    const encrypted = encryptSwmPayload(JSON.stringify(item), this.getTeamSwmPassphrase());
     const self = this.store.getSelfIdentity();
     const isLocalOrigin = this.store.isSelfOrOwnedActor(item.senderId);
     const packetSender = isLocalOrigin
@@ -359,13 +367,21 @@ export class DkgBridge {
         continue;
       }
 
+      const packetSenderActor =
+        this.store.findActorByHandleOrId(packet.senderId) ??
+        this.store.findActorByHandleOrId(packet.senderHandle);
+      if (packetSenderActor?.blocked) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        continue;
+      }
+
       if (!this.isAddressedToLocalWorkspace(packet)) {
         continue;
       }
 
       let decryptedItem: WorkspaceItem;
       try {
-        const jsonStr = decryptSwmPayload(packet.encrypted, this.config.teamSwmPassphrase);
+        const jsonStr = decryptSwmPayload(packet.encrypted, this.getTeamSwmPassphrase());
         decryptedItem = WorkspaceItemSchema.parse(JSON.parse(jsonStr));
       } catch {
         // Cannot decrypt (wrong team passphrase or malformed); skip without crashing loop

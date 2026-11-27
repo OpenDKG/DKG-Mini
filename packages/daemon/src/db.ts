@@ -9,16 +9,22 @@ import {
   ChecklistStepSchema,
   ClipboardEntrySchema,
   CreateItemRequestSchema,
+  CreateTeamRequestSchema,
   GuardFindingSchema,
   GuardModeSchema,
   HandoffRunSchema,
   InboxAckRequestSchema,
+  OffboardContactRequestSchema,
   RecipientRefSchema,
   RegisterAgentRequestSchema,
+  ReorderItemsRequestSchema,
   SecurityEventSchema,
   StagedAttachmentSchema,
   StickyMetaSchema,
+  TeamGroupSchema,
+  UpdateContactRequestSchema,
   UpdateItemRequestSchema,
+  UpdateTeamRequestSchema,
   WorkspaceItemSchema,
   decodeInviteCard,
   generateActorId,
@@ -32,6 +38,7 @@ import {
   type ChecklistStep,
   type ClipboardEntry,
   type CreateItemRequest,
+  type CreateTeamRequest,
   type GuardFinding,
   type GuardMode,
   type GuardSeverity,
@@ -41,13 +48,17 @@ import {
   type HandoffRunStatus,
   type InboxAckRequest,
   type ItemStatus,
+  type OffboardContactRequest,
   type RecipientRef,
   type RegisterAgentRequest,
   type SecurityEvent,
   type StagedAttachment,
   type StickyMeta,
+  type TeamGroup,
   type TrustLevel,
+  type UpdateContactRequest,
   type UpdateItemRequest,
+  type UpdateTeamRequest,
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
@@ -146,6 +157,7 @@ function mapRowToItem(row: RawRow): WorkspaceItem {
     visibility: String(row.visibility),
     dkgUal: typeof row.dkg_ual === 'string' && row.dkg_ual ? row.dkg_ual : undefined,
     swmSynced: Number(row.swm_synced ?? 0) === 1,
+    ...(row.sort_order != null ? { sortOrder: Number(row.sort_order) } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   });
@@ -172,7 +184,21 @@ function mapRowToActor(row: RawRow): ActorIdentity {
     capabilities: parseJson<string[]>(row.capabilities_json) ?? [],
     trustLevel: String(row.trust_level),
     autoAcceptHandoffs: Number(row.auto_accept_handoffs ?? 0) === 1,
+    blocked: Boolean(row.blocked),
     createdAt: String(row.created_at),
+  });
+}
+
+function mapRowToTeam(row: RawRow): TeamGroup {
+  return TeamGroupSchema.parse({
+    id: String(row.id),
+    name: String(row.name),
+    ...(typeof row.description === 'string' && row.description
+      ? { description: row.description }
+      : {}),
+    memberActorIds: parseJson<string[]>(row.member_ids_json) ?? [],
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
   });
 }
 
@@ -435,11 +461,23 @@ export class DaemonStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS teams (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        member_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
     if (!itemCols.some((c) => String(c.name) === 'attachments_json')) {
       this.db.exec(`ALTER TABLE items ADD COLUMN attachments_json TEXT;`);
+    }
+    if (!itemCols.some((c) => String(c.name) === 'sort_order')) {
+      this.db.exec(`ALTER TABLE items ADD COLUMN sort_order REAL;`);
     }
 
     const actorCols = this.db.prepare(`PRAGMA table_info(actors)`).all() as RawRow[];
@@ -448,6 +486,9 @@ export class DaemonStore {
     }
     if (!actorCols.some((c) => String(c.name) === 'email_verified')) {
       this.db.exec(`ALTER TABLE actors ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!actorCols.some((c) => String(c.name) === 'blocked')) {
+      this.db.exec(`ALTER TABLE actors ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;`);
     }
   }
 
@@ -738,6 +779,185 @@ export class DaemonStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  public updateContact(
+    actorId: string,
+    rawPatch: UpdateContactRequest,
+  ): ActorIdentity | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM actors WHERE actor_id = ? AND is_self = 0`)
+      .get(actorId) as RawRow | undefined;
+    if (!row) return undefined;
+
+    const existing = mapRowToActor(row);
+    const patch = UpdateContactRequestSchema.parse(rawPatch);
+    const nextTrustLevel = patch.trustLevel ?? existing.trustLevel;
+    const nextBlocked = patch.blocked ?? existing.blocked ?? false;
+    const nextAutoAccept = nextBlocked
+      ? false
+      : (patch.autoAcceptHandoffs ?? existing.autoAcceptHandoffs);
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `UPDATE actors
+         SET trust_level = ?, auto_accept_handoffs = ?, blocked = ?, updated_at = ?
+         WHERE actor_id = ? AND is_self = 0`,
+      )
+      .run(nextTrustLevel, nextAutoAccept ? 1 : 0, nextBlocked ? 1 : 0, now, actorId);
+
+    return this.getActorById(actorId);
+  }
+
+  public offboardContact(
+    actorId: string,
+    rawOptions?: OffboardContactRequest,
+  ): { actorId: string; removedFromTeams: string[]; blocked: boolean; deleted: boolean } | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM actors WHERE actor_id = ? AND is_self = 0`)
+      .get(actorId) as RawRow | undefined;
+    if (!row) return undefined;
+
+    const options = rawOptions ? OffboardContactRequestSchema.parse(rawOptions) : {};
+    const now = nowIso();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const removedFromTeams: string[] = [];
+      const teams = this.listTeams();
+      const updateTeamStmt = this.db.prepare(
+        `UPDATE teams SET member_ids_json = ?, updated_at = ? WHERE id = ?`,
+      );
+      for (const team of teams) {
+        if (team.memberActorIds.includes(actorId)) {
+          const nextMembers = team.memberActorIds.filter((id) => id !== actorId);
+          updateTeamStmt.run(JSON.stringify(nextMembers), now, team.id);
+          removedFromTeams.push(team.id);
+        }
+      }
+
+      if (options.deleteContact === true) {
+        this.db.prepare(`DELETE FROM actors WHERE actor_id = ? AND is_self = 0`).run(actorId);
+        this.db.exec('COMMIT');
+        return {
+          actorId,
+          removedFromTeams,
+          blocked: false,
+          deleted: true,
+        };
+      }
+
+      const shouldBlock = options.block !== false;
+      this.db
+        .prepare(
+          `UPDATE actors
+           SET auto_accept_handoffs = 0, blocked = ?, updated_at = ?
+           WHERE actor_id = ? AND is_self = 0`,
+        )
+        .run(shouldBlock ? 1 : 0, now, actorId);
+
+      this.db.exec('COMMIT');
+      return {
+        actorId,
+        removedFromTeams,
+        blocked: shouldBlock,
+        deleted: false,
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Teams
+  // ---------------------------------------------------------------------------
+
+  public listTeams(): TeamGroup[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM teams ORDER BY created_at ASC, name ASC`)
+      .all() as RawRow[];
+    return rows.map(mapRowToTeam);
+  }
+
+  public getTeamById(teamId: string): TeamGroup | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM teams WHERE id = ?`)
+      .get(teamId) as RawRow | undefined;
+    return row ? mapRowToTeam(row) : undefined;
+  }
+
+  public createTeam(rawInput: CreateTeamRequest): TeamGroup {
+    const input = CreateTeamRequestSchema.parse(rawInput);
+    const id = `team_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = nowIso();
+    const memberActorIds = Array.from(new Set(input.memberActorIds ?? []));
+    const description = input.description?.trim() || null;
+
+    this.db
+      .prepare(
+        `INSERT INTO teams (id, name, description, member_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.name.trim(), description, JSON.stringify(memberActorIds), now, now);
+
+    return this.getTeamById(id)!;
+  }
+
+  public updateTeam(teamId: string, rawPatch: UpdateTeamRequest): TeamGroup | undefined {
+    const existing = this.getTeamById(teamId);
+    if (!existing) return undefined;
+
+    const patch = UpdateTeamRequestSchema.parse(rawPatch);
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    const nextDescription =
+      patch.description !== undefined
+        ? patch.description.trim() || null
+        : existing.description ?? null;
+    const nextMembers =
+      patch.memberActorIds !== undefined
+        ? Array.from(new Set(patch.memberActorIds))
+        : existing.memberActorIds;
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `UPDATE teams
+         SET name = ?, description = ?, member_ids_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nextName, nextDescription, JSON.stringify(nextMembers), now, teamId);
+
+    return this.getTeamById(teamId);
+  }
+
+  public addTeamMember(teamId: string, actorId: string): TeamGroup | undefined {
+    const existing = this.getTeamById(teamId);
+    if (!existing) return undefined;
+    if (existing.memberActorIds.includes(actorId)) {
+      return existing;
+    }
+    const nextMembers = [...existing.memberActorIds, actorId];
+    this.db
+      .prepare(`UPDATE teams SET member_ids_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(nextMembers), nowIso(), teamId);
+    return this.getTeamById(teamId);
+  }
+
+  public removeTeamMember(teamId: string, actorId: string): TeamGroup | undefined {
+    const existing = this.getTeamById(teamId);
+    if (!existing) return undefined;
+    const nextMembers = existing.memberActorIds.filter((id) => id !== actorId);
+    this.db
+      .prepare(`UPDATE teams SET member_ids_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(nextMembers), nowIso(), teamId);
+    return this.getTeamById(teamId);
+  }
+
+  public deleteTeam(teamId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   public getActorById(actorId: string): ActorIdentity | undefined {
     const row = this.db
       .prepare(`SELECT * FROM actors WHERE actor_id = ?`)
@@ -977,9 +1197,27 @@ export class DaemonStore {
     params.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM items ${where} ORDER BY created_at DESC LIMIT ?`)
+      .prepare(
+        `SELECT * FROM items ${where} ORDER BY CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC, sort_order ASC, updated_at DESC LIMIT ?`,
+      )
       .all(...params) as RawRow[];
     return rows.map(mapRowToItem);
+  }
+
+  public reorderItems(mode: WorkspaceMode, orderedIds: string[]): WorkspaceItem[] {
+    const parsed = ReorderItemsRequestSchema.parse({ mode, orderedIds });
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const stmt = this.db.prepare(`UPDATE items SET sort_order = ? WHERE id = ? AND mode = ?`);
+      for (let idx = 0; idx < parsed.orderedIds.length; idx += 1) {
+        stmt.run(idx, parsed.orderedIds[idx], parsed.mode);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listItems({ mode: parsed.mode });
   }
 
   public updateItem(id: string, rawInput: UpdateItemRequest): WorkspaceItem | undefined {
@@ -1423,7 +1661,9 @@ export class DaemonStore {
       autoSyncDkg: (this.getSetting('autoSyncDkg') ?? 'true') === 'true',
       guardMode: parsedGuardMode.success ? parsedGuardMode.data : 'strict',
       hasAiApiKey: Boolean(this.getSetting('aiProviderApiKeyEnc') || config.aiProviderApiKey),
-      hasTeamSwmPassphrase: Boolean(config.teamSwmPassphrase),
+      hasTeamSwmPassphrase: Boolean(
+        this.getSetting('teamSwmPassphraseEnc') || config.teamSwmPassphrase,
+      ),
     };
   }
 
