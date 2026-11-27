@@ -772,11 +772,38 @@ export class DaemonStore {
     return this.getActorById(payload.actorId)!;
   }
 
+  private removeActorFromAllTeams(actorId: string, now = nowIso()): string[] {
+    const removedFromTeams: string[] = [];
+    const teams = this.listTeams();
+    const updateTeamStmt = this.db.prepare(
+      `UPDATE teams SET member_ids_json = ?, updated_at = ? WHERE id = ?`,
+    );
+    for (const team of teams) {
+      if (team.memberActorIds.includes(actorId)) {
+        const nextMembers = team.memberActorIds.filter((id) => id !== actorId);
+        updateTeamStmt.run(JSON.stringify(nextMembers), now, team.id);
+        removedFromTeams.push(team.id);
+      }
+    }
+    return removedFromTeams;
+  }
+
   public deleteContact(actorId: string): boolean {
-    const res = this.db
-      .prepare(`DELETE FROM actors WHERE actor_id = ? AND is_self = 0`)
-      .run(actorId);
-    return Number(res.changes ?? 0) > 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare(`DELETE FROM actors WHERE actor_id = ? AND is_self = 0`)
+        .run(actorId);
+      const deleted = Number(res.changes ?? 0) > 0;
+      if (deleted) {
+        this.removeActorFromAllTeams(actorId);
+      }
+      this.db.exec('COMMIT');
+      return deleted;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public updateContact(
@@ -822,18 +849,7 @@ export class DaemonStore {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const removedFromTeams: string[] = [];
-      const teams = this.listTeams();
-      const updateTeamStmt = this.db.prepare(
-        `UPDATE teams SET member_ids_json = ?, updated_at = ? WHERE id = ?`,
-      );
-      for (const team of teams) {
-        if (team.memberActorIds.includes(actorId)) {
-          const nextMembers = team.memberActorIds.filter((id) => id !== actorId);
-          updateTeamStmt.run(JSON.stringify(nextMembers), now, team.id);
-          removedFromTeams.push(team.id);
-        }
-      }
+      const removedFromTeams = this.removeActorFromAllTeams(actorId, now);
 
       if (options.deleteContact === true) {
         this.db.prepare(`DELETE FROM actors WHERE actor_id = ? AND is_self = 0`).run(actorId);

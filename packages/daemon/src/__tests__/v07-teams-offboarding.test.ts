@@ -246,6 +246,25 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
     });
     expect(app.store.getActorById(carol.actorId)).toBeUndefined();
     expect(app.store.getTeamById(teamA.id)?.memberActorIds).toEqual([]);
+
+    // Direct deleteContact(actorId) also prunes the deleted actor from all teams
+    const dave = app.store.addContact({
+      kind: 'human',
+      handle: '@dave',
+      displayName: 'Dave',
+      capabilities: [],
+      trustLevel: 'known',
+      autoAcceptHandoffs: false,
+    });
+    app.store.addTeamMember(teamA.id, dave.actorId);
+    app.store.addTeamMember(teamB.id, dave.actorId);
+    expect(app.store.getTeamById(teamA.id)?.memberActorIds).toEqual([dave.actorId]);
+    expect(app.store.getTeamById(teamB.id)?.memberActorIds).toEqual([dave.actorId]);
+
+    expect(app.store.deleteContact(dave.actorId)).toBe(true);
+    expect(app.store.getActorById(dave.actorId)).toBeUndefined();
+    expect(app.store.getTeamById(teamA.id)?.memberActorIds).toEqual([]);
+    expect(app.store.getTeamById(teamB.id)?.memberActorIds).toEqual([]);
   });
 
   it('drops inbound SWM packets from blocked actors before decrypting or persisting', async () => {
