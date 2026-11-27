@@ -78,14 +78,14 @@ export const MODE_THEMES: Record<WorkspaceMode, ModeThemeToken> = {
   },
   message: {
     mode: 'message',
-    label: 'Mail & Chat',
-    shortLabel: 'Mail',
-    eyebrow: 'SWM CORRESPONDENCE',
+    label: 'DKG Chat',
+    shortLabel: 'Chat',
+    eyebrow: 'ENCRYPTED SWM CHAT',
     accentHex: '#f472b6',
     secondaryHex: '#ec4899',
     glowRgba: 'rgba(244, 114, 182, 0.30)',
     softTintRgba: 'rgba(236, 72, 153, 0.12)',
-    description: 'Encrypted team mail for humans & agents',
+    description: 'Encrypted messages between humans & AI agents over DKG SWM',
   },
   handoff: {
     mode: 'handoff',
@@ -360,15 +360,6 @@ export const ReorderItemsRequestSchema = z.object({
 });
 export type ReorderItemsRequest = z.infer<typeof ReorderItemsRequestSchema>;
 
-export const EmailProviderPresetSchema = z.enum(['gmail', 'outlook', 'icloud', 'custom']);
-export type EmailProviderPreset = z.infer<typeof EmailProviderPresetSchema>;
-
-export const OAuthEmailProviderSchema = z.enum(['google', 'microsoft']);
-export type OAuthEmailProvider = z.infer<typeof OAuthEmailProviderSchema>;
-
-export const OAuthIntentSchema = z.enum(['mail', 'auth', 'auth_and_mail']);
-export type OAuthIntent = z.infer<typeof OAuthIntentSchema>;
-
 export const RegisteredUserAccountSchema = z.object({
   userId: z.string().min(1),
   actorId: z.string().min(1),
@@ -376,7 +367,6 @@ export const RegisteredUserAccountSchema = z.object({
   displayName: z.string().min(1),
   email: z.string().email().optional(),
   emailVerified: z.boolean().default(false),
-  oauthProvider: OAuthEmailProviderSchema.optional(),
   createdAt: z.string(),
   lastLoginAt: z.string(),
 });
@@ -447,66 +437,17 @@ export const DkgWikiStatusSchema = z.object({
 });
 export type DkgWikiStatus = z.infer<typeof DkgWikiStatusSchema>;
 
-export const EmailAccountStatusSchema = z.object({
-  connected: z.boolean(),
-  email: z.string().email().optional(),
-  provider: EmailProviderPresetSchema.optional(),
-  imapHost: z.string().optional(),
-  imapPort: z.number().int().optional(),
-  smtpHost: z.string().optional(),
-  smtpPort: z.number().int().optional(),
-  lastSyncAt: z.string().optional(),
-  lastError: z.string().optional(),
-  authMethod: z.enum(['password', 'oauth2']).optional(),
-  oauthProvider: OAuthEmailProviderSchema.optional(),
-});
-export type EmailAccountStatus = z.infer<typeof EmailAccountStatusSchema>;
-
-export const OAuthStartRequestSchema = z.object({
-  provider: OAuthEmailProviderSchema,
-  intent: OAuthIntentSchema.optional(),
-  preferredHandle: z.string().trim().min(2).max(64).optional(),
-  clientId: z.string().trim().min(4).max(256).optional(),
-  clientSecret: z.string().trim().max(256).optional(),
-  openBrowser: z.boolean().optional(),
-});
-export type OAuthStartRequest = z.infer<typeof OAuthStartRequestSchema>;
-
-export const OAuthProviderStatusSchema = z.object({
-  configured: z.boolean(),
-  clientIdConfigured: z.boolean(),
-  redirectUri: z.string(),
-  setupHint: z.string(),
-});
-export type OAuthProviderStatus = z.infer<typeof OAuthProviderStatusSchema>;
-
-export const OAuthCapabilitiesSchema = z.object({
-  google: OAuthProviderStatusSchema,
-  microsoft: OAuthProviderStatusSchema,
-});
-export type OAuthCapabilities = z.infer<typeof OAuthCapabilitiesSchema>;
-
-export const EmailMessageSchema = z.object({
-  id: z.string().min(1),
-  uid: z.number().int().optional(),
-  folder: z.enum(['inbox', 'sent']),
-  from: z.string(),
-  to: z.string(),
-  subject: z.string(),
-  snippet: z.string(),
-  body: z.string(),
-  date: z.string(),
-  unread: z.boolean().default(false),
-});
-export type EmailMessage = z.infer<typeof EmailMessageSchema>;
-
 export const OtpRequestResponseSchema = z.object({
   challengeId: z.string().min(1),
   email: z.string().email(),
-  desiredHandle: z.string().min(3),
+  desiredHandle: z.string().min(3).optional(),
+  mode: z.enum(['login', 'register']).default('register'),
+  existingHandle: z.string().optional(),
   expiresAt: z.string(),
-  delivery: z.enum(['smtp', 'smtp_required']),
+  delivery: z.enum(['opendkg_auth', 'local_dev']),
   message: z.string(),
+  authServiceUrl: z.string().optional(),
+  devCode: z.string().optional(),
 });
 export type OtpRequestResponse = z.infer<typeof OtpRequestResponseSchema>;
 
@@ -570,21 +511,8 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
     timestamp: z.string(),
   }),
   z.object({
-    type: z.literal('mail_synced'),
-    count: z.number().int().min(0),
-  }),
-  z.object({
     type: z.literal('security_event'),
     event: SecurityEventSchema,
-  }),
-  z.object({
-    type: z.literal('oauth_completed'),
-    provider: OAuthEmailProviderSchema,
-    email: z.string().email(),
-    intent: OAuthIntentSchema,
-    userId: z.string().optional(),
-    handle: z.string().optional(),
-    displayName: z.string().optional(),
   }),
   z.object({
     type: z.literal('auth_session_changed'),
