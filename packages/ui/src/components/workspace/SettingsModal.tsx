@@ -36,6 +36,7 @@ import {
   getConfiguredBearerToken,
   getConfiguredDaemonUrl,
   setConfiguredDaemonConfig,
+  type DetectedApiKeyProvider,
 } from '../../lib/api';
 import type { DockSide } from '../../lib/tauri';
 import {
@@ -45,6 +46,7 @@ import {
   resolveModeTheme,
   SPRING_COZY,
 } from '../../lib/theme';
+import { HarnessesMcpSection } from './HarnessesMcpSection';
 import { SecurityGuardCard } from './SecurityGuardCard';
 import { TeamsAndMembersSection } from './TeamsAndMembersSection';
 
@@ -121,7 +123,11 @@ export function SettingsModal({
   const [clearErrorMsg, setClearErrorMsg] = useState<string | null>(null);
   const [sandboxPolicy, setSandboxPolicy] = useState<SandboxPolicy | null>(null);
   const [copiedEth, setCopiedEth] = useState(false);
+  const [selectedKeyHint, setSelectedKeyHint] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
+  const aiSectionRef = useRef<HTMLDivElement | null>(null);
+  const aiApiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const ollamaModelInputRef = useRef<HTMLInputElement | null>(null);
   const timersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
 
   const scheduleTimeout = (fn: () => void, ms: number) => {
@@ -259,6 +265,31 @@ export function SettingsModal({
     ],
     [localAgents, contacts],
   );
+
+  const handleSelectDirectApiProvider = (provider: DetectedApiKeyProvider) => {
+    const supportedDirect = ['openrouter', 'anthropic', 'gemini', 'ollama'] as const;
+    if ((supportedDirect as readonly string[]).includes(provider.id)) {
+      setAiProvider(provider.id);
+      setSelectedKeyHint(
+        provider.id === 'ollama'
+          ? 'Local Ollama active — verify your model below.'
+          : `Selected ${provider.name} — paste your API key below (${provider.envVar ?? provider.envKey ?? ''}).`,
+      );
+    } else {
+      setAiProvider('openrouter');
+      setSelectedKeyHint(
+        `${provider.name} (${provider.envVar ?? provider.envKey ?? ''}) can be used via OpenRouter or daemon environment.`,
+      );
+    }
+    aiSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    scheduleTimeout(() => {
+      if (provider.id === 'ollama') {
+        ollamaModelInputRef.current?.focus();
+      } else {
+        aiApiKeyInputRef.current?.focus();
+      }
+    }, 180);
+  };
 
   return (
     <motion.div
@@ -673,9 +704,19 @@ export function SettingsModal({
             </div>
           </div>
 
+          {/* AI Harnesses Auto-Detect, ToS-Safe MCP & Direct API Key Setup */}
+          <HarnessesMcpSection
+            daemonOnline={daemonOnline}
+            accentHex={modeTheme.accentHex}
+            softTintRgba={modeTheme.softTintRgba}
+            activeAiProvider={aiProvider}
+            onSelectApiKeyProvider={handleSelectDirectApiProvider}
+          />
+
           {/* Ban-Safe AI Assistant (Writer & Parser) */}
           {daemonOnline && (
             <div
+              ref={aiSectionRef}
               className="rounded-2xl p-3"
               style={{
                 background: 'var(--surface-card)',
@@ -752,6 +793,7 @@ export function SettingsModal({
                       Ollama Model
                     </span>
                     <input
+                      ref={ollamaModelInputRef}
                       type="text"
                       value={ollamaModel}
                       onChange={(e) => setOllamaModel(e.target.value)}
@@ -762,11 +804,18 @@ export function SettingsModal({
                   </label>
                 </div>
 
+                {selectedKeyHint && (
+                  <p className="rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-[10px] text-sky-200">
+                    {selectedKeyHint}
+                  </p>
+                )}
+
                 <label className="block">
                   <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
                     AI API Key (OpenRouter / Anthropic / Gemini — encrypted on daemon)
                   </span>
                   <input
+                    ref={aiApiKeyInputRef}
                     type="password"
                     value={aiProviderApiKey}
                     onChange={(e) => setAiProviderApiKey(e.target.value)}
