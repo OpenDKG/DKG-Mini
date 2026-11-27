@@ -2500,7 +2500,7 @@ export function App() {
                   dkgConnected={Boolean(dkgStatus?.connected)}
                   daemonOnline={daemonOnline}
                   wikiStatus={wikiStatus}
-                  appVersion="1.1.0"
+                  appVersion="1.2.0"
                   hasUpdateAvailable={Boolean(
                     updateStatus?.updateAvailable && !updateStatus?.isDismissed,
                   )}
