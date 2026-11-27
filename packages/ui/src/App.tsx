@@ -3314,7 +3314,7 @@ export function App() {
                       onOtpVerified={(self) => {
                         setSelfIdentity(self);
                         flashMood('happy', 2200);
-                        showBanner(`Verified ${self.handle} (${self.email})`);
+                        showBanner(`Verified ${self.handle} (${self.email ?? self.actorId})`);
                       }}
                       onRegisterAgent={async (payload: RegisterAgentRequest) => {
                         if (daemonOnline) {
