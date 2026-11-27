@@ -53,7 +53,6 @@ import {
   type HandoffRunStatus,
   type InboxAckRequest,
   type ItemStatus,
-  type OAuthEmailProvider,
   type OffboardContactRequest,
   type RecipientRef,
   type RegisterAgentRequest,
@@ -217,10 +216,6 @@ function mapRowToRegisteredUser(row: RawRow): RegisteredUserAccount {
     displayName: String(row.display_name),
     email: typeof row.email === 'string' && row.email ? row.email : undefined,
     emailVerified: Number(row.email_verified ?? 0) === 1,
-    oauthProvider:
-      row.oauth_provider === 'google' || row.oauth_provider === 'microsoft'
-        ? row.oauth_provider
-        : undefined,
     createdAt: String(row.created_at),
     lastLoginAt: String(row.last_login_at),
   });
@@ -877,7 +872,6 @@ export class DaemonStore {
       displayName?: string;
       email?: string;
       emailVerified?: boolean;
-      oauthProvider?: OAuthEmailProvider;
     },
   ): AuthSessionState {
     const now = nowIso();
@@ -885,7 +879,6 @@ export class DaemonStore {
     const nextEmail = updates?.email ? updates.email.trim().toLowerCase() : user.email ?? null;
     const nextEmailVerified =
       updates?.emailVerified !== undefined ? (updates.emailVerified ? 1 : 0) : user.emailVerified ? 1 : 0;
-    const nextOAuthProvider = updates?.oauthProvider ?? user.oauthProvider ?? null;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -901,10 +894,10 @@ export class DaemonStore {
       this.db
         .prepare(
           `UPDATE registered_users
-           SET display_name = ?, email = ?, email_verified = ?, oauth_provider = ?, last_login_at = ?
+           SET display_name = ?, email = ?, email_verified = ?, last_login_at = ?
            WHERE user_id = ?`,
         )
-        .run(nextDisplayName, nextEmail, nextEmailVerified, nextOAuthProvider, now, user.userId);
+        .run(nextDisplayName, nextEmail, nextEmailVerified, now, user.userId);
 
       this.deleteSetting('session_logged_out');
       this.setSetting('active_session_user_id', user.userId);
@@ -922,7 +915,6 @@ export class DaemonStore {
     displayName: string;
     email?: string;
     emailVerified?: boolean;
-    oauthProvider?: OAuthEmailProvider;
   }): AuthSessionState {
     const normalizedHandle = normalizeHandle(input.handle, 'human');
     const handleCheck = validateHandle(normalizedHandle, 'human');
@@ -974,7 +966,7 @@ export class DaemonStore {
         .prepare(
           `INSERT INTO registered_users (
             user_id, actor_id, handle, display_name, email, email_verified, oauth_provider, created_at, last_login_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           userId,
@@ -983,7 +975,6 @@ export class DaemonStore {
           displayName,
           normalizedEmail ?? null,
           emailVerifiedInt,
-          input.oauthProvider ?? null,
           now,
           now,
         );
@@ -999,70 +990,165 @@ export class DaemonStore {
     return this.getSessionState();
   }
 
-  public loginOrBindOAuthUser(input: {
+  public syncVerifiedRemoteAccount(input: {
+    actorId: string;
+    handle: string;
+    displayName: string;
     email: string;
-    displayName?: string;
-    provider: OAuthEmailProvider;
-    preferredHandle?: string;
+    createdAt?: string;
+    lastLoginAt?: string;
   }): AuthSessionState {
-    const email = input.email.trim().toLowerCase();
-    if (!email || !email.includes('@')) {
-      throw new Error('Invalid email address for OAuth login');
+    const actorId = input.actorId.trim();
+    if (!actorId) {
+      throw new Error('Invalid actorId for verified remote account');
+    }
+    const normalizedHandle = normalizeHandle(input.handle, 'human');
+    const handleCheck = validateHandle(normalizedHandle, 'human');
+    if (!handleCheck.valid) {
+      throw new Error(handleCheck.reason ?? 'Invalid human handle');
+    }
+    const normalizedEmail = input.email.trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      throw new Error('Invalid email address for verified remote account');
     }
 
-    const existingByEmail = this.findRegisteredUserByEmail(email);
-    if (existingByEmail) {
-      const nextDisplayName =
-        existingByEmail.displayName === 'Owner' && input.displayName?.trim()
-          ? input.displayName.trim()
-          : existingByEmail.displayName;
-      return this.activateExistingUserRow(existingByEmail, {
-        displayName: nextDisplayName,
-        email,
-        emailVerified: true,
-        oauthProvider: input.provider,
-      });
-    }
+    const now = nowIso();
+    const displayName = input.displayName.trim() || normalizedHandle.replace(/^@/, '') || 'User';
+    const createdAt = input.createdAt?.trim() || now;
+    const lastLoginAt = input.lastLoginAt?.trim() || now;
 
-    const currentSession = this.getSessionState();
-    const active = currentSession.activeUser;
-    const normalizedPreferred = input.preferredHandle?.trim()
-      ? normalizeHandle(input.preferredHandle, 'human')
-      : undefined;
-    if (normalizedPreferred) {
-      const check = validateHandle(normalizedPreferred, 'human');
-      if (!check.valid) {
-        throw new Error(check.reason ?? 'Invalid preferredHandle');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`UPDATE actors SET is_self = 0 WHERE kind = 'human' AND is_self = 1`).run();
+
+      const existingByActor = this.db
+        .prepare(`SELECT * FROM registered_users WHERE actor_id = ? LIMIT 1`)
+        .get(actorId) as RawRow | undefined;
+      const existingByEmail = this.db
+        .prepare(`SELECT * FROM registered_users WHERE LOWER(email) = LOWER(?) LIMIT 1`)
+        .get(normalizedEmail) as RawRow | undefined;
+      const existingByHandle = this.db
+        .prepare(`SELECT * FROM registered_users WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1`)
+        .get(normalizedHandle, actorId) as RawRow | undefined;
+
+      let replacedOldActorId: string | undefined;
+      let targetUserId: string | undefined = existingByActor
+        ? String(existingByActor.user_id)
+        : existingByEmail
+          ? String(existingByEmail.user_id)
+          : undefined;
+
+      if (existingByHandle) {
+        const handleOwnerId = String(existingByHandle.actor_id);
+        const handleOwnerEmail =
+          typeof existingByHandle.email === 'string' && existingByHandle.email
+            ? existingByHandle.email.toLowerCase()
+            : undefined;
+        const handleOwnerVerified = Number(existingByHandle.email_verified ?? 0) === 1;
+        if (!handleOwnerVerified && (!handleOwnerEmail || handleOwnerEmail === normalizedEmail)) {
+          if (!targetUserId) {
+            targetUserId = String(existingByHandle.user_id);
+          } else if (String(existingByHandle.user_id) !== targetUserId) {
+            this.db
+              .prepare(`DELETE FROM registered_users WHERE user_id = ?`)
+              .run(String(existingByHandle.user_id));
+          }
+          replacedOldActorId = handleOwnerId;
+        } else {
+          const suffix = handleOwnerId.slice(-4) || crypto.randomBytes(2).toString('hex');
+          this.db
+            .prepare(`UPDATE registered_users SET handle = ? WHERE user_id = ?`)
+            .run(`${String(existingByHandle.handle)}-${suffix}`, String(existingByHandle.user_id));
+        }
       }
+
+      if (existingByEmail && existingByActor && String(existingByEmail.user_id) !== String(existingByActor.user_id)) {
+        this.db.prepare(`DELETE FROM registered_users WHERE user_id = ?`).run(String(existingByEmail.user_id));
+      } else if (existingByEmail && !existingByActor) {
+        replacedOldActorId = String(existingByEmail.actor_id);
+      }
+
+      const conflictingActor = this.db
+        .prepare(`SELECT actor_id, handle FROM actors WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1`)
+        .get(normalizedHandle, actorId) as RawRow | undefined;
+      if (conflictingActor) {
+        const conflictId = String(conflictingActor.actor_id);
+        if (replacedOldActorId && conflictId === replacedOldActorId) {
+          this.db.prepare(`DELETE FROM actors WHERE actor_id = ?`).run(conflictId);
+        } else {
+          const suffix = conflictId.slice(-4) || crypto.randomBytes(2).toString('hex');
+          this.db
+            .prepare(`UPDATE actors SET handle = ?, updated_at = ? WHERE actor_id = ?`)
+            .run(`${String(conflictingActor.handle)}-${suffix}`, now, conflictId);
+        }
+      }
+
+      if (replacedOldActorId && replacedOldActorId !== actorId) {
+        this.db
+          .prepare(`UPDATE actors SET owner_actor_id = ? WHERE owner_actor_id = ?`)
+          .run(actorId, replacedOldActorId);
+      }
+
+      const existingActorRow = this.db
+        .prepare(`SELECT created_at FROM actors WHERE actor_id = ? LIMIT 1`)
+        .get(actorId) as RawRow | undefined;
+
+      this.db
+        .prepare(
+          `INSERT INTO actors (
+            actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
+            dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self, blocked,
+            created_at, updated_at
+          ) VALUES (?, 'human', ?, ?, ?, 1, NULL, NULL, NULL, ?, 'self', 0, 1, 0, ?, ?)
+          ON CONFLICT(actor_id) DO UPDATE SET
+            kind = 'human',
+            handle = excluded.handle,
+            display_name = excluded.display_name,
+            email = excluded.email,
+            email_verified = 1,
+            trust_level = 'self',
+            is_self = 1,
+            blocked = 0,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          actorId,
+          normalizedHandle,
+          displayName,
+          normalizedEmail,
+          JSON.stringify(['workspace', 'approve']),
+          existingActorRow?.created_at ? String(existingActorRow.created_at) : createdAt,
+          now,
+        );
+
+      const userId = targetUserId ?? `user_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      if (targetUserId) {
+        this.db
+          .prepare(
+            `UPDATE registered_users
+             SET actor_id = ?, handle = ?, display_name = ?, email = ?, email_verified = 1, oauth_provider = NULL, last_login_at = ?
+             WHERE user_id = ?`,
+          )
+          .run(actorId, normalizedHandle, displayName, normalizedEmail, lastLoginAt, userId);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO registered_users (
+              user_id, actor_id, handle, display_name, email, email_verified, oauth_provider, created_at, last_login_at
+            ) VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+          )
+          .run(userId, actorId, normalizedHandle, displayName, normalizedEmail, createdAt, lastLoginAt);
+      }
+
+      this.deleteSetting('session_logged_out');
+      this.setSetting('active_session_user_id', userId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
 
-    if (
-      active &&
-      !active.email &&
-      active.handle !== '@owner' &&
-      (!normalizedPreferred || normalizedPreferred === active.handle)
-    ) {
-      const nextDisplayName =
-        active.displayName === 'Owner' && input.displayName?.trim()
-          ? input.displayName.trim()
-          : active.displayName;
-      return this.activateExistingUserRow(active, {
-        displayName: nextDisplayName,
-        email,
-        emailVerified: true,
-        oauthProvider: input.provider,
-      });
-    }
-
-    const handle = normalizedPreferred ?? this.generateUniqueHandleForEmail(email);
-    const displayName = input.displayName?.trim() || email.split('@')[0] || 'User';
-    return this.registerUserAccount({
-      handle,
-      displayName,
-      email,
-      emailVerified: true,
-      oauthProvider: input.provider,
-    });
+    return this.getSessionState();
   }
 
   public loginUserByVerifiedEmail(

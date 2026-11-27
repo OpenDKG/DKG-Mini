@@ -26,11 +26,7 @@ export interface DaemonConfig {
   teamSwmPassphrase: string;
   reminderPollMs: number;
   dkgPollMs: number;
-  googleOAuthClientId: string;
-  googleOAuthClientSecret: string;
-  microsoftOAuthClientId: string;
-  microsoftOAuthClientSecret: string;
-  oauthRedirectBaseUrl: string;
+  authServiceUrl: string;
 }
 
 const VALID_PROVIDERS = new Set<AiProviderKind>([
@@ -69,10 +65,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
     teamSwmPassphrase: env.TEAM_SWM_PASSPHRASE?.trim() || 'dkg-mini-dev-passphrase-2026',
     reminderPollMs: 3_000,
     dkgPollMs: 10_000,
-    googleOAuthClientId: env.GOOGLE_OAUTH_CLIENT_ID?.trim() || '',
-    googleOAuthClientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() || '',
-    microsoftOAuthClientId: env.MICROSOFT_OAUTH_CLIENT_ID?.trim() || '',
-    microsoftOAuthClientSecret: env.MICROSOFT_OAUTH_CLIENT_SECRET?.trim() || '',
-    oauthRedirectBaseUrl: (env.OAUTH_REDIRECT_BASE_URL?.trim() || '').replace(/\/+$/, ''),
+    authServiceUrl: (env.DKG_AUTH_SERVICE_URL?.trim() || 'https://auth.opendkg.org').replace(/\/+$/, ''),
   };
 }

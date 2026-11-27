@@ -1,6 +1,6 @@
 import type { WorkspaceItem } from '@dkg-mini/shared';
 import type { DaemonStore } from './db.js';
-import { LocalSecretVault } from './mail.js';
+import { LocalSecretVault } from './vault.js';
 
 export const DEFAULT_DKG_WIKI_URL = 'http://127.0.0.1:3929';
 export const DKG_WIKI_REPO_URL = 'https://github.com/OpenDKG/DKG-Wiki';

@@ -14,7 +14,6 @@ import {
   InboxAckRequestSchema,
   ItemStatusSchema,
   OffboardContactRequestSchema,
-  OAuthStartRequestSchema,
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
   ReorderItemsRequestSchema,
@@ -42,17 +41,8 @@ import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js'
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { detectHarnesses } from './harnesses.js';
-import {
-  ConnectEmailAccountSchema,
-  EmailService,
-  LocalSecretVault,
-  MailError,
-  renderOAuthResultPage,
-  SendEmailSchema,
-  type ImapFactory,
-  type SmtpFactory,
-} from './mail.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
+import { LocalSecretVault } from './vault.js';
 import {
   OtpError,
   OtpService,
@@ -199,8 +189,6 @@ export interface CreateDaemonAppOptions {
   antiSpam?: SwmAntiSpamGuard;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
-  imapFactory?: ImapFactory;
-  smtpFactory?: SmtpFactory;
   startSchedulers?: boolean;
 }
 
@@ -213,7 +201,6 @@ export interface DaemonApp {
   dkg: DkgBridge;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
-  emailService: EmailService;
   otpService: OtpService;
   mcpServer: DkgMiniMcpServer;
   updateChecker: UpdateChecker;
@@ -277,13 +264,6 @@ function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
-}
-
-function sendHtml(res: ServerResponse, status: number, html: string): void {
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
-  res.end(html);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -430,18 +410,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     intervalMs: config.reminderPollMs,
   });
 
-  const emailService = new EmailService({
-    store,
-    dataDir,
-    broadcast,
-    imapFactory: options.imapFactory,
-    smtpFactory: options.smtpFactory,
-    config,
-    fetchFn: options.fetchFn as typeof fetch | undefined,
-  });
-
-  const resolveOAuthBaseUrl = (req: IncomingMessage): string => {
-    if (config.oauthRedirectBaseUrl) return config.oauthRedirectBaseUrl;
+  const resolveLoopbackBaseUrl = (req: IncomingMessage): string => {
     const host = req.headers.host;
     if (typeof host === 'string' && /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i.test(host)) {
       return `http://${host}`;
@@ -461,7 +430,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   const otpService = new OtpService({
     store,
-    emailService,
     broadcast,
   });
 
@@ -536,28 +504,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/mail/oauth/callback') {
-        // Unauthenticated by design: protected by single-use state + PKCE verifier.
-        try {
-          const result = await emailService.completeOAuthCallback({
-            code: url.searchParams.get('code') ?? undefined,
-            state: url.searchParams.get('state') ?? undefined,
-            error: url.searchParams.get('error') ?? undefined,
-            errorDescription: url.searchParams.get('error_description') ?? undefined,
-          });
-          const message = result.account.email
-            ? `Email connected to DKG Mini! Connected ${result.account.email} (Mail & Account ready). You can close this browser tab.`
-            : result.session?.activeUser
-              ? `Signed in to DKG Mini as ${result.session.activeUser.handle}. You can close this browser tab.`
-              : 'Email connected to DKG Mini! You can close this browser tab.';
-          sendHtml(res, 200, renderOAuthResultPage(true, message));
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          sendHtml(res, err instanceof MailError ? err.status : 400, renderOAuthResultPage(false, message));
-        }
-        return;
-      }
-
       if ((pathname.startsWith('/api/') || pathname === '/mcp') && !isAuthorized(req, url, false)) {
         sendJson(res, 401, { error: 'Unauthorized: missing or invalid bearer token' });
         return;
@@ -579,13 +525,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'GET' && pathname === '/api/mcp/info') {
-        sendJson(res, 200, mcpServer.getInfo(resolveOAuthBaseUrl(req)));
+        sendJson(res, 200, mcpServer.getInfo(resolveLoopbackBaseUrl(req)));
         return;
       }
 
       if (method === 'GET' && pathname === '/api/harnesses') {
         const report = await detectHarnesses({
-          baseUrl: resolveOAuthBaseUrl(req),
+          baseUrl: resolveLoopbackBaseUrl(req),
           fetchFn: options.fetchFn as typeof fetch | undefined,
         });
         sendJson(res, 200, report);
@@ -1118,79 +1064,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           ...result,
           inviteCard: encodeInviteCard(result.self),
         });
-        return;
-      }
-
-      // -----------------------------------------------------------------------
-      // Real Email (IMAP/SMTP)
-      // -----------------------------------------------------------------------
-      if (method === 'GET' && pathname === '/api/mail/account') {
-        sendJson(res, 200, { account: emailService.getAccountStatus() });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/mail/account') {
-        const rawBody = await readJsonBody(req);
-        const input = ConnectEmailAccountSchema.parse(rawBody);
-        const account = await emailService.connectAndVerify(input);
-        sendJson(res, 200, { account });
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/api/mail/oauth/status') {
-        sendJson(res, 200, { providers: emailService.getOAuthCapabilities(resolveOAuthBaseUrl(req)) });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/mail/oauth/start') {
-        const rawBody = await readJsonBody(req);
-        const input = OAuthStartRequestSchema.parse(rawBody);
-        const started = await emailService.startOAuthFlow({
-          ...input,
-          baseUrl: resolveOAuthBaseUrl(req),
-        });
-        sendJson(res, 200, started);
-        return;
-      }
-
-      if (method === 'DELETE' && pathname === '/api/mail/account') {
-        emailService.disconnect();
-        sendJson(res, 200, {
-          disconnected: true,
-          account: emailService.getAccountStatus(),
-        });
-        return;
-      }
-
-      if (method === 'GET' && pathname === '/api/mail/messages') {
-        const folderRaw = url.searchParams.get('folder');
-        const folder = folderRaw ? z.enum(['inbox', 'sent']).parse(folderRaw) : undefined;
-        const limitRaw = url.searchParams.get('limit');
-        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
-        sendJson(res, 200, {
-          messages: emailService.listMessages({
-            folder,
-            limit: limit && Number.isFinite(limit) ? limit : undefined,
-          }),
-        });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/mail/sync') {
-        const messages = await emailService.syncInbox();
-        sendJson(res, 200, {
-          messages,
-          synced: messages.length,
-          account: emailService.getAccountStatus(),
-        });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/mail/send') {
-        const rawBody = await readJsonBody(req);
-        const input = SendEmailSchema.parse(rawBody);
-        const message = await emailService.sendEmail(input);
-        sendJson(res, 201, { message });
         return;
       }
 
@@ -1739,7 +1612,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
-      if (err instanceof HttpError || err instanceof MailError || err instanceof OtpError) {
+      if (err instanceof HttpError || err instanceof OtpError) {
         sendJson(res, err.status, { error: err.message });
         return;
       }
@@ -1821,7 +1694,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     dkg,
     runner: runnerRef,
     scheduler,
-    emailService,
     otpService,
     mcpServer,
     updateChecker,

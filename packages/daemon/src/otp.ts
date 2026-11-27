@@ -10,7 +10,6 @@ import {
 } from '@dkg-mini/shared';
 import { z } from 'zod';
 import { deriveHandleFromEmail, type DaemonStore } from './db.js';
-import type { EmailService } from './mail.js';
 
 export const RequestOtpSchema = z.object({
   email: z.string().trim().email(),
@@ -67,18 +66,15 @@ function sha256Hex(value: string): string {
 
 export interface OtpServiceOptions {
   store: DaemonStore;
-  emailService: EmailService;
   broadcast?: (event: DaemonWsEvent) => void;
 }
 
 export class OtpService {
   private readonly store: DaemonStore;
-  private readonly emailService: EmailService;
   private readonly broadcast?: (event: DaemonWsEvent) => void;
 
   constructor(options: OtpServiceOptions) {
     this.store = options.store;
-    this.emailService = options.emailService;
     this.broadcast = options.broadcast;
   }
 
@@ -112,39 +108,15 @@ export class OtpService {
         createdAt,
       );
 
-    const mailStatus = this.emailService.getAccountStatus();
-    if (!mailStatus.connected) {
-      return OtpRequestResponseSchema.parse({
-        challengeId,
-        email: opts.email,
-        desiredHandle: opts.desiredHandle,
-        expiresAt,
-        delivery: 'smtp_required',
-        message:
-          'Connect an email account (IMAP/SMTP) in the Mail tab first to send your 6-digit verification code.',
-      });
-    }
-
-    await this.emailService.sendEmail({
-      to: opts.email,
-      subject: `${opts.subjectPrefix}: ${code}`,
-      text: [
-        `${opts.bodyPurpose}: ${code}`,
-        '',
-        `Handle: ${opts.desiredHandle}`,
-        `Expires in 10 minutes (${expiresAt}).`,
-        '',
-        'If you did not request this code, you can safely ignore this email.',
-      ].join('\n'),
-    });
-
     return OtpRequestResponseSchema.parse({
       challengeId,
       email: opts.email,
       desiredHandle: opts.desiredHandle,
+      mode: 'register',
       expiresAt,
-      delivery: 'smtp',
-      message: `6-digit verification code sent to ${opts.email}.`,
+      delivery: 'local_dev',
+      message: `6-digit verification code generated for ${opts.email}.`,
+      devCode: code,
     });
   }
 
