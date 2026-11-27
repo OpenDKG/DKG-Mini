@@ -1,23 +1,51 @@
-import { useState } from 'react';
-import { motion } from 'motion/react';
-import { Loader2, Pin, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  Bot,
+  Check,
+  GripVertical,
+  Loader2,
+  Pin,
+  Plus,
+  Send,
+  Sparkles,
+  Trash2,
+  User,
+  Users,
+} from 'lucide-react';
+import {
+  MODE_THEMES,
   STICKY_COLORS,
   type ActorIdentity,
+  type RecipientRef,
   type StickyColor,
   type StickyMeta,
+  type TeamGroup,
   type WorkspaceItem,
+  type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
-import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
+import {
+  formatRecipientSummary,
+  TeamRecipientPicker,
+  type TeamRecipientPickerValue,
+} from './TeamRecipientPicker';
 
 interface StickyWorkspaceProps {
   items: WorkspaceItem[];
   selfIdentity: ActorIdentity;
   contacts: ActorIdentity[];
   localAgents: ActorIdentity[];
+  teams?: TeamGroup[];
   daemonOnline?: boolean;
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
   onUpdateStickyContent?: (id: string, title: string, body: string) => Promise<void>;
@@ -28,22 +56,36 @@ interface StickyWorkspaceProps {
     color: StickyColor,
     target?: TeamRecipientPickerValue,
   ) => Promise<void>;
+  onSendSticky?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
+  onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
 }
 
 const DEFAULT_ROTATIONS = [-2.2, 1.8, -1.2, 2.4, -1.6, 1.4];
 
+function actorToRecipientRef(actor: ActorIdentity): RecipientRef {
+  return {
+    kind: actor.kind === 'agent' ? 'agent' : 'human',
+    actorId: actor.actorId,
+    handle: actor.handle,
+    displayName: actor.displayName,
+  };
+}
+
 export function StickyWorkspace({
   items,
   selfIdentity,
   contacts,
   localAgents,
+  teams = [],
   daemonOnline = true,
   onUpdateSticky,
   onUpdateStickyContent,
   onQuickCreate,
   onCreateAiSticky,
+  onSendSticky,
+  onReorderItems,
   onDelete,
   onPopoverOpenChange,
 }: StickyWorkspaceProps) {
@@ -55,12 +97,107 @@ export function StickyWorkspace({
       { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
     ],
   });
+
+  // Mini Send popup state
+  const [sendMenuItemId, setSendMenuItemId] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const [sentFeedbackId, setSentFeedbackId] = useState<string | null>(null);
+  const sendMenuRef = useRef<HTMLDivElement | null>(null);
+  const sendAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const prevSendOpenRef = useRef(false);
+  const [sendCoords, setSendCoords] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  }>({ top: 120, left: 24, width: 244 });
+
+  // Drag-and-drop state
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragDisabled, setDragDisabled] = useState(false);
+
+  const theme = MODE_THEMES.sticky;
+
   const sorted = [...items].sort((a, b) => {
+    if (a.sortOrder !== undefined || b.sortOrder !== undefined) {
+      return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER);
+    }
     const aPin = a.sticky?.pinned ? 1 : 0;
     const bPin = b.sticky?.pinned ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
     return b.createdAt.localeCompare(a.createdAt);
   });
+
+  useEffect(() => {
+    const isOpen = sendMenuItemId !== null;
+    if (prevSendOpenRef.current !== isOpen) {
+      prevSendOpenRef.current = isOpen;
+      onPopoverOpenChange?.(isOpen);
+    }
+  }, [sendMenuItemId, onPopoverOpenChange]);
+
+  useLayoutEffect(() => {
+    if (!sendMenuItemId || !sendAnchorRef.current || typeof window === 'undefined') return;
+    const rect = sendAnchorRef.current.getBoundingClientRect();
+    const width = 244;
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceBelow >= 200 || spaceBelow >= spaceAbove) {
+      setSendCoords({ top: rect.bottom + 6, left, width });
+    } else {
+      setSendCoords({ bottom: window.innerHeight - rect.top + 6, left, width });
+    }
+  }, [sendMenuItemId]);
+
+  useEffect(() => {
+    if (!sendMenuItemId) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (sendMenuRef.current?.contains(target) || sendAnchorRef.current?.contains(target)) {
+        return;
+      }
+      setSendMenuItemId(null);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setSendMenuItemId(null);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sendMenuItemId]);
+
+  useEffect(() => {
+    const resetDragLock = () => setDragDisabled(false);
+    window.addEventListener('pointerup', resetDragLock);
+    return () => window.removeEventListener('pointerup', resetDragLock);
+  }, []);
+
+  const activeContacts = contacts.filter((c) => !c.blocked);
+  const activeAgents = localAgents.filter((a) => !a.blocked);
+  const actorDirectory = new Map<string, ActorIdentity>();
+  for (const actor of [...activeContacts, ...activeAgents]) {
+    actorDirectory.set(actor.actorId, actor);
+  }
+
+  const handleMiniSend = async (itemId: string, target: TeamRecipientPickerValue) => {
+    if (sendingId) return;
+    setSendingId(itemId);
+    try {
+      await onSendSticky?.(itemId, target);
+      setSendMenuItemId(null);
+      setSentFeedbackId(itemId);
+      setTimeout(() => {
+        setSentFeedbackId((cur) => (cur === itemId ? null : cur));
+      }, 1800);
+    } finally {
+      setSendingId(null);
+    }
+  };
 
   const handlePolishSticky = async (item: WorkspaceItem) => {
     if (!onUpdateStickyContent || polishingId) return;
@@ -86,8 +223,39 @@ export function StickyWorkspace({
     }
   };
 
+  const handleDragStart = (e: DragEvent<HTMLDivElement>, id: string) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('input, textarea, select')) {
+      e.preventDefault();
+      return;
+    }
+    setDraggedId(id);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', id);
+  };
+
+  const handleDropOnCard = (e: DragEvent<HTMLDivElement>, targetId: string) => {
+    e.preventDefault();
+    const sourceId = draggedId || e.dataTransfer.getData('text/plain');
+    setDraggedId(null);
+    setDragOverId(null);
+    if (!sourceId || sourceId === targetId) return;
+    const ids = sorted.map((s) => s.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const nextIds = [...ids];
+    const [moved] = nextIds.splice(fromIdx, 1);
+    nextIds.splice(toIdx, 0, moved);
+    void onReorderItems?.('sticky', nextIds);
+  };
+
+  const activeSendItem = sendMenuItemId
+    ? sorted.find((s) => s.id === sendMenuItemId) ?? null
+    : null;
+
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className="flex min-w-0 flex-col gap-2.5">
       {/* Quick color bar + Team SWM Target */}
       <div
         className="flex flex-col gap-2 rounded-xl px-3 py-2"
@@ -107,6 +275,7 @@ export function StickyWorkspace({
                 <button
                   key={color}
                   type="button"
+                  aria-label={`New ${palette.label} sticky`}
                   title={`New ${palette.label} sticky`}
                   onClick={() => void onQuickCreate(color, stickyTarget)}
                   className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-white/30 transition hover:scale-110"
@@ -125,8 +294,8 @@ export function StickyWorkspace({
           <TeamRecipientPicker
             mode="sticky"
             selfIdentity={selfIdentity}
-            contacts={contacts}
-            localAgents={localAgents}
+            contacts={activeContacts}
+            localAgents={activeAgents}
             value={stickyTarget}
             onChange={setStickyTarget}
             onPopoverOpenChange={onPopoverOpenChange}
@@ -170,117 +339,346 @@ export function StickyWorkspace({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="grid min-w-0 grid-cols-2 gap-2.5">
           {sorted.map((item, idx) => {
             const color: StickyColor = item.sticky?.color ?? 'sun';
             const pinned = item.sticky?.pinned ?? false;
             const rot = item.sticky?.rotation ?? DEFAULT_ROTATIONS[idx % DEFAULT_ROTATIONS.length];
             const palette = STICKY_PALETTE[color];
+            const itemRecipients =
+              item.recipients && item.recipients.length > 0
+                ? item.recipients
+                : item.recipient
+                  ? [item.recipient]
+                  : [];
+            const isMenuOpen = sendMenuItemId === item.id;
+            const justSent = sentFeedbackId === item.id;
+            const isDragging = draggedId === item.id;
+            const isDragTarget = dragOverId === item.id && draggedId !== item.id;
 
             return (
-              <motion.div
+              <div
                 key={item.id}
-                layout
-                initial={{ opacity: 0, scale: 0.9, rotate: rot }}
-                animate={{ opacity: 1, scale: 1, rotate: pinned ? 0 : rot }}
-                whileHover={{ scale: 1.02, rotate: 0, zIndex: 10 }}
-                transition={SPRING_COZY}
-                className="group relative flex min-h-[126px] flex-col justify-between rounded-2xl p-3 shadow-md"
-                style={{
-                  background: palette.darkBg,
-                  border: `1px solid ${palette.darkBorder}`,
+                draggable={!dragDisabled}
+                onDragStart={(e) => handleDragStart(e, item.id)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverId !== item.id) setDragOverId(item.id);
                 }}
+                onDragLeave={() => {
+                  if (dragOverId === item.id) setDragOverId(null);
+                }}
+                onDrop={(e) => handleDropOnCard(e, item.id)}
+                onDragEnd={() => {
+                  setDraggedId(null);
+                  setDragOverId(null);
+                }}
+                className={cn(
+                  'min-w-0 rounded-2xl transition-opacity',
+                  isDragging && 'opacity-50',
+                  isDragTarget && 'ring-2 ring-amber-300/70',
+                )}
               >
-                {/* Header: Pin + Delete */}
-                <div className="flex items-center justify-between gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void onUpdateSticky(item.id, {
-                        color,
-                        pinned: !pinned,
-                        rotation: rot,
-                      })
-                    }
-                    title={pinned ? 'Unpin sticky' : 'Pin sticky to top'}
-                    className={cn(
-                      'inline-flex cursor-pointer items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition',
-                      pinned
-                        ? 'bg-black/25 text-[var(--text-primary)]'
-                        : 'text-[var(--text-muted)] hover:bg-black/15',
-                    )}
-                  >
-                    <Pin size={11} className={pinned ? 'fill-current' : ''} style={{ color: palette.accent }} />
-                    {pinned && <span>Pinned</span>}
-                  </button>
-
-                  <div className="flex items-center gap-0.5">
-                    {onUpdateStickyContent && (
+                <motion.div
+                  layout
+                  initial={{ opacity: 0, scale: 0.9, rotate: rot }}
+                  animate={{ opacity: 1, scale: 1, rotate: pinned || isDragging ? 0 : rot }}
+                  whileHover={{ scale: 1.02, rotate: 0, zIndex: 10 }}
+                  transition={SPRING_COZY}
+                  className="group relative flex min-h-[132px] min-w-0 flex-col justify-between overflow-hidden rounded-2xl p-3 shadow-md"
+                  style={{
+                    background: palette.darkBg,
+                    border: `1px solid ${isMenuOpen ? palette.accent : palette.darkBorder}`,
+                  }}
+                >
+                  {/* Header: Drag Grip + Pin + Send + AI Polish + Delete */}
+                  <div className="flex min-w-0 items-center justify-between gap-1">
+                    <div className="flex min-w-0 items-center gap-0.5">
+                      <span
+                        title="Drag to reorder sticky"
+                        className="cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                      >
+                        <GripVertical size={11} />
+                      </span>
                       <button
                         type="button"
-                        disabled={polishingId === item.id}
-                        onClick={() => void handlePolishSticky(item)}
-                        title="AI Polish sticky"
-                        className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-75 transition hover:bg-black/20 hover:opacity-100 group-hover:opacity-100 disabled:opacity-50"
-                        style={{ color: palette.accent }}
-                      >
-                        {polishingId === item.id ? (
-                          <Loader2 size={11} className="animate-spin" />
-                        ) : (
-                          <Sparkles size={11} />
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() =>
+                          void onUpdateSticky(item.id, {
+                            color,
+                            pinned: !pinned,
+                            rotation: rot,
+                          })
+                        }
+                        aria-label={pinned ? 'Unpin sticky' : 'Pin sticky'}
+                        title={pinned ? 'Unpin sticky' : 'Pin sticky to top'}
+                        className={cn(
+                          'inline-flex cursor-pointer items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition',
+                          pinned
+                            ? 'bg-black/25 text-[var(--text-primary)]'
+                            : 'text-[var(--text-muted)] hover:bg-black/15',
                         )}
+                      >
+                        <Pin
+                          size={11}
+                          className={pinned ? 'fill-current' : ''}
+                          style={{ color: palette.accent }}
+                        />
+                        {pinned && <span>Pinned</span>}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void onDelete(item.id)}
-                      title="Remove sticky"
-                      className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-0 transition hover:text-rose-500 group-hover:opacity-100"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
+                    </div>
 
-                {/* Content */}
-                <div className="my-1.5">
-                  <h4 className="text-xs font-bold leading-snug text-[var(--text-primary)]">
-                    {item.title}
-                  </h4>
-                  {item.body && item.body !== item.title && (
-                    <p className="mt-1 line-clamp-3 text-[11px] leading-snug text-[var(--text-secondary)]">
-                      {item.body}
-                    </p>
-                  )}
-                </div>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        ref={isMenuOpen ? sendAnchorRef : undefined}
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          sendAnchorRef.current = e.currentTarget;
+                          setSendMenuItemId((cur) => (cur === item.id ? null : item.id));
+                        }}
+                        aria-label="Send sticky"
+                        title="Send sticky to teammate or team"
+                        className={cn(
+                          'cursor-pointer rounded-md p-1 transition hover:bg-black/20',
+                          isMenuOpen
+                            ? 'bg-black/25 text-white opacity-100'
+                            : 'text-[var(--text-muted)] opacity-75 group-hover:opacity-100 hover:text-white',
+                        )}
+                        style={justSent ? { color: '#34d399' } : undefined}
+                      >
+                        {justSent ? <Check size={11} /> : <Send size={11} />}
+                      </button>
 
-                {/* Color swatches */}
-                <div className="flex items-center gap-1 pt-1">
-                  {STICKY_COLORS.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      title={STICKY_PALETTE[c].label}
-                      onClick={() =>
-                        void onUpdateSticky(item.id, {
-                          color: c,
-                          pinned,
-                          rotation: rot,
-                        })
-                      }
-                      className={cn(
-                        'h-3 w-3 cursor-pointer rounded-full transition',
-                        c === color ? 'ring-2 ring-white/80 scale-110' : 'opacity-65 hover:opacity-100',
+                      {onUpdateStickyContent && (
+                        <button
+                          type="button"
+                          disabled={polishingId === item.id}
+                          onPointerDown={() => setDragDisabled(true)}
+                          onClick={() => void handlePolishSticky(item)}
+                          aria-label="AI polish sticky"
+                          title="AI Polish sticky"
+                          className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-75 transition hover:bg-black/20 hover:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-45"
+                          style={{ color: palette.accent }}
+                        >
+                          {polishingId === item.id ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Sparkles size={11} />
+                          )}
+                        </button>
                       )}
-                      style={{ backgroundColor: STICKY_PALETTE[c].swatch }}
-                    />
-                  ))}
-                </div>
-              </motion.div>
+
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() => void onDelete(item.id)}
+                        aria-label="Delete sticky"
+                        title="Remove sticky"
+                        className="cursor-pointer rounded-md p-1 text-[var(--text-muted)] opacity-60 transition hover:text-rose-400 group-hover:opacity-100"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Content */}
+                  <div className="my-1.5 min-w-0">
+                    <h4 className="break-words [overflow-wrap:anywhere] text-xs font-bold leading-snug text-[var(--text-primary)]">
+                      {item.title}
+                    </h4>
+                    {item.body && item.body !== item.title && (
+                      <p className="mt-1 line-clamp-3 break-words [overflow-wrap:anywhere] text-[11px] leading-snug text-[var(--text-secondary)]">
+                        {item.body}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Footer: Color swatches + Shared / Sent badge */}
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 pt-1">
+                    <div className="flex shrink-0 items-center gap-1">
+                      {STICKY_COLORS.map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          aria-label={`Set ${STICKY_PALETTE[c].label} color`}
+                          title={STICKY_PALETTE[c].label}
+                          onPointerDown={() => setDragDisabled(true)}
+                          onClick={() =>
+                            void onUpdateSticky(item.id, {
+                              color: c,
+                              pinned,
+                              rotation: rot,
+                            })
+                          }
+                          className={cn(
+                            'h-3 w-3 cursor-pointer rounded-full transition',
+                            c === color
+                              ? 'scale-110 ring-2 ring-white/80'
+                              : 'opacity-65 hover:opacity-100',
+                          )}
+                          style={{ backgroundColor: STICKY_PALETTE[c].swatch }}
+                        />
+                      ))}
+                    </div>
+
+                    {justSent ? (
+                      <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                        <Check size={9} />
+                        <span>Sent!</span>
+                      </span>
+                    ) : (
+                      item.visibility !== 'private' && (
+                        <span
+                          className="font-mono-axiom inline-flex min-w-0 max-w-[115px] items-center gap-1 rounded-full bg-black/25 px-1.5 py-0.5 text-[9px] text-[var(--text-secondary)]"
+                          title={`Shared with ${formatRecipientSummary(item.visibility, itemRecipients)}`}
+                        >
+                          <Users size={9} className="shrink-0" style={{ color: palette.accent }} />
+                          <span className="truncate">
+                            {formatRecipientSummary(item.visibility, itemRecipients)}
+                          </span>
+                        </span>
+                      )
+                    )}
+                  </div>
+                </motion.div>
+              </div>
             );
           })}
         </div>
       )}
+
+      {/* Portaled Mini Send Popup */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {activeSendItem && (
+              <motion.div
+                ref={sendMenuRef}
+                initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.96 }}
+                transition={SPRING_COZY}
+                onClick={(e) => e.stopPropagation()}
+                className="cozy-scroll fixed z-[9999] max-h-[260px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                style={{
+                  ...(sendCoords.top !== undefined ? { top: sendCoords.top } : {}),
+                  ...(sendCoords.bottom !== undefined ? { bottom: sendCoords.bottom } : {}),
+                  left: sendCoords.left,
+                  width: sendCoords.width,
+                  background: '#111216',
+                  border: `1px solid ${theme.accentHex}55`,
+                  boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${theme.glowRgba}`,
+                }}
+              >
+                <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.15em] text-slate-400">
+                  Send Sticky via SWM
+                </div>
+
+                <button
+                  type="button"
+                  disabled={sendingId === activeSendItem.id}
+                  onClick={() =>
+                    void handleMiniSend(activeSendItem.id, {
+                      visibility: 'team_swm',
+                      recipients: [{ kind: 'team', handle: '@team', displayName: 'Team SWM' }],
+                    })
+                  }
+                  className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <Users size={12} style={{ color: theme.accentHex }} />
+                    <span className="font-semibold">All Team (@team)</span>
+                  </span>
+                  <Send size={10} className="text-slate-400" />
+                </button>
+
+                {teams.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-white/[0.08]" />
+                    <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      Teams
+                    </div>
+                    {teams.map((team) => {
+                      const memberRefs: RecipientRef[] = [];
+                      const seen = new Set<string>();
+                      for (const id of team.memberActorIds) {
+                        const actor = actorDirectory.get(id);
+                        if (actor && !seen.has(actor.actorId)) {
+                          seen.add(actor.actorId);
+                          memberRefs.push(actorToRecipientRef(actor));
+                        }
+                      }
+                      return (
+                        <button
+                          key={team.id}
+                          type="button"
+                          disabled={memberRefs.length === 0 || sendingId === activeSendItem.id}
+                          onClick={() =>
+                            void handleMiniSend(activeSendItem.id, {
+                              visibility: 'team_swm',
+                              recipients: memberRefs,
+                            })
+                          }
+                          className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Users size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                            <span className="truncate font-medium">{team.name}</span>
+                          </span>
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                            {memberRefs.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                <div className="my-1 border-t border-white/[0.08]" />
+                <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  Teammates & Agents
+                </div>
+
+                {activeContacts.length === 0 && activeAgents.length === 0 ? (
+                  <p className="px-2.5 py-2 text-[11px] text-slate-400">
+                    No active teammates or agents yet.
+                  </p>
+                ) : (
+                  [...activeContacts, ...activeAgents].map((actor) => (
+                    <button
+                      key={actor.actorId}
+                      type="button"
+                      disabled={sendingId === activeSendItem.id}
+                      onClick={() =>
+                        void handleMiniSend(activeSendItem.id, {
+                          visibility: 'team_swm',
+                          recipients: [actorToRecipientRef(actor)],
+                        })
+                      }
+                      className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {actor.kind === 'agent' ? (
+                          <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        ) : (
+                          <User size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        )}
+                        <span className="truncate">{actor.displayName || actor.handle}</span>
+                      </span>
+                      <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                        {actor.kind === 'agent' ? actor.agentRuntime ?? 'agent' : 'member'}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </div>
   );
 }
