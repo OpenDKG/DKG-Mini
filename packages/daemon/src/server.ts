@@ -58,6 +58,7 @@ import {
   stageUploadedFile,
 } from './sandbox.js';
 import { ReminderScheduler } from './scheduler.js';
+import { SwmAntiSpamGuard } from './security/antispam.js';
 import {
   BlackboxGuard,
   maxFindingSeverity,
@@ -130,6 +131,7 @@ export interface CreateDaemonAppOptions {
   config?: DaemonConfig;
   dataDir?: string;
   guard?: BlackboxGuard;
+  antiSpam?: SwmAntiSpamGuard;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
   imapFactory?: ImapFactory;
@@ -142,6 +144,7 @@ export interface DaemonApp {
   store: DaemonStore;
   wsHub: WsHub;
   guard: BlackboxGuard;
+  antiSpam: SwmAntiSpamGuard;
   dkg: DkgBridge;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
@@ -208,6 +211,26 @@ async function readJsonBody(
   }
 }
 
+function extractOutboundTargets(
+  recipient?: RecipientRef,
+  recipients?: RecipientRef[],
+): { targetKeys: string[]; isTeamBroadcast: boolean } {
+  const refs = [...(recipient ? [recipient] : []), ...(recipients ?? [])];
+  const keys = Array.from(
+    new Set(
+      refs
+        .map((r) => (r.kind === 'team' ? '@team' : r.handle.trim().toLowerCase()))
+        .filter(Boolean),
+    ),
+  );
+  const targetKeys = keys.length > 0 ? keys : ['@team'];
+  const isTeamBroadcast =
+    targetKeys.includes('@team') ||
+    refs.some((r) => r.kind === 'team' || r.handle.trim().toLowerCase() === '@team') ||
+    targetKeys.length > 1;
+  return { targetKeys, isTeamBroadcast };
+}
+
 export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp {
   const config = options.config ?? loadConfig();
   const dataDir = options.dataDir ?? config.dataDir;
@@ -215,6 +238,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const wsHub = new WsHub();
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
   const guard = options.guard ?? new BlackboxGuard();
+  const antiSpam = options.antiSpam ?? new SwmAntiSpamGuard();
   const startedAtMs = Date.now();
 
   const recordSecurityEvent = (
@@ -272,6 +296,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     config,
     broadcast,
     guard,
+    antiSpam,
     fetchFn: options.fetchFn,
     passphraseResolver: () => resolveTeamSwmPassphrase(),
     onAutoAcceptHandoff: (item) => {
@@ -450,6 +475,27 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           !input.recipient && input.recipients && input.recipients.length > 0
             ? { ...input, recipient: input.recipients[0] }
             : input;
+        if (normalizedInput.visibility !== 'private') {
+          const { targetKeys, isTeamBroadcast } = extractOutboundTargets(
+            normalizedInput.recipient,
+            normalizedInput.recipients,
+          );
+          const check = antiSpam.checkOutbound({
+            mode: normalizedInput.mode,
+            title: normalizedInput.title,
+            body: normalizedInput.body,
+            targetKeys,
+            isTeamBroadcast,
+          });
+          if (!check.allowed) {
+            sendJson(res, 429, {
+              error: check.reason,
+              retryAfterSec: check.retryAfterSec,
+              code: check.code,
+            });
+            return;
+          }
+        }
         const item = store.createItem(normalizedInput, senderOverride);
         broadcast({ type: 'item_created', item });
         const allTargets = [
@@ -494,6 +540,37 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         if (method === 'PATCH') {
           const rawBody = await readJsonBody(req);
           const patch = UpdateItemRequestSchema.parse(rawBody);
+          const existing = store.getItemById(id);
+          if (!existing) throw new HttpError(404, `Item ${id} not found`);
+          const isShareOrRetarget =
+            patch.recipient !== undefined ||
+            patch.recipients !== undefined ||
+            (patch.visibility !== undefined && patch.visibility !== 'private');
+          if (isShareOrRetarget) {
+            const patchedRecipient =
+              patch.recipient !== undefined ? patch.recipient : existing.recipient;
+            const patchedRecipients =
+              patch.recipients !== undefined ? patch.recipients : existing.recipients;
+            const { targetKeys, isTeamBroadcast } = extractOutboundTargets(
+              patchedRecipient,
+              patchedRecipients,
+            );
+            const check = antiSpam.checkOutbound({
+              mode: existing.mode,
+              title: patch.title ?? existing.title,
+              body: patch.body ?? existing.body,
+              targetKeys,
+              isTeamBroadcast,
+            });
+            if (!check.allowed) {
+              sendJson(res, 429, {
+                error: check.reason,
+                retryAfterSec: check.retryAfterSec,
+                code: check.code,
+              });
+              return;
+            }
+          }
           const item = store.updateItem(id, patch);
           if (!item) throw new HttpError(404, `Item ${id} not found`);
           broadcast({ type: 'item_updated', item });
@@ -1347,6 +1424,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     store,
     wsHub,
     guard,
+    antiSpam,
     dkg,
     runner: runnerRef,
     scheduler,

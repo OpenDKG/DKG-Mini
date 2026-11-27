@@ -18,6 +18,7 @@ import {
 import type { FetchLike } from '../ai/parser.js';
 import type { DaemonConfig } from '../config.js';
 import type { DaemonStore } from '../db.js';
+import type { SwmAntiSpamGuard } from '../security/antispam.js';
 import { BlackboxGuard, maxFindingSeverity } from '../security/blackbox.js';
 
 export function mapModeToSubGraph(mode: WorkspaceMode): SwmSubGraph {
@@ -70,6 +71,7 @@ export interface DkgBridgeOptions {
   config: DaemonConfig;
   broadcast: (event: DaemonWsEvent) => void;
   guard?: BlackboxGuard;
+  antiSpam?: SwmAntiSpamGuard;
   fetchFn?: FetchLike;
   onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
   passphraseResolver?: () => string;
@@ -86,6 +88,7 @@ export class DkgBridge {
   private readonly config: DaemonConfig;
   private readonly broadcast: (event: DaemonWsEvent) => void;
   private readonly guard: BlackboxGuard;
+  private readonly antiSpam?: SwmAntiSpamGuard;
   private readonly fetchFn: FetchLike;
   private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
   private readonly passphraseResolver?: () => string;
@@ -97,6 +100,7 @@ export class DkgBridge {
     this.config = options.config;
     this.broadcast = options.broadcast;
     this.guard = options.guard ?? new BlackboxGuard();
+    this.antiSpam = options.antiSpam;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.passphraseResolver = options.passphraseResolver;
@@ -386,6 +390,32 @@ export class DkgBridge {
       } catch {
         // Cannot decrypt (wrong team passphrase or malformed); skip without crashing loop
         continue;
+      }
+
+      const isNewInboundItem = !this.store.getItemById(decryptedItem.id);
+      if (isNewInboundItem && this.antiSpam) {
+        const inboundCheck = this.antiSpam.checkInbound({
+          senderId: packet.senderId || decryptedItem.senderId,
+          mode: decryptedItem.mode,
+          title: decryptedItem.title,
+          body: decryptedItem.body,
+        });
+        if (!inboundCheck.allowed) {
+          this.store.markSeenSwmPacket(packet.packetId);
+          const event = this.store.appendSecurityEvent({
+            source: 'swm_inbound',
+            sourceId: decryptedItem.id,
+            actorHandle: decryptedItem.senderHandle || packet.senderHandle,
+            action: 'block',
+            severity: 'medium',
+            riskScore: 65,
+            summary: inboundCheck.reason ?? 'Anti-spam: inbound SWM packet blocked',
+            findings: [],
+            engineUsed: 'local',
+          });
+          this.broadcast({ type: 'security_event', event });
+          continue;
+        }
       }
 
       const persisted = this.store.upsertExternalItem({
