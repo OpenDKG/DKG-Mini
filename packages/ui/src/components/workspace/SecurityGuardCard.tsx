@@ -83,13 +83,28 @@ export function SecurityGuardCard({
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [eventsOpen, setEventsOpen] = useState(false);
   const [loadingEvents, setLoadingEvents] = useState(false);
+  const [clearConfirming, setClearConfirming] = useState(false);
 
   const [scanInput, setScanInput] = useState('');
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadGuardState = useCallback(async () => {
+  const loadStatusOnly = useCallback(async () => {
+    if (!daemonOnline) return;
+    try {
+      const nextStatus = await daemonApi.getSecurityStatus();
+      setStatus(nextStatus);
+      if (nextStatus.mode) {
+        setMode(nextStatus.mode);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Blackbox Guard status');
+    }
+  }, [daemonOnline]);
+
+  const loadEvents = useCallback(async () => {
     if (!daemonOnline) return;
     setLoadingEvents(true);
     try {
@@ -104,17 +119,61 @@ export function SecurityGuardCard({
       setEvents(nextEvents);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load Blackbox Guard status');
+      setError(err instanceof Error ? err.message : 'Failed to load Blackbox Guard events');
     } finally {
       setLoadingEvents(false);
     }
   }, [daemonOnline]);
 
   useEffect(() => {
-    void loadGuardState();
-  }, [loadGuardState]);
+    if (!daemonOnline) return;
+    let cancelled = false;
+    void daemonApi
+      .getSecurityStatus()
+      .then((nextStatus) => {
+        if (cancelled) return;
+        setStatus(nextStatus);
+        if (nextStatus.mode) setMode(nextStatus.mode);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load Blackbox Guard status');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline]);
+
+  useEffect(() => {
+    if (!daemonOnline || !eventsOpen) return;
+    let cancelled = false;
+    setLoadingEvents(true);
+    void daemonApi
+      .getSecurityEvents(30)
+      .then((nextEvents) => {
+        if (!cancelled) {
+          setEvents(nextEvents);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load security events');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingEvents(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline, eventsOpen]);
 
   const handleModeChange = async (nextMode: GuardMode) => {
+    const previousMode = mode;
+    if (nextMode === previousMode) return;
     setMode(nextMode);
     onGuardModeChanged?.(nextMode);
     if (!daemonOnline) return;
@@ -124,6 +183,8 @@ export function SecurityGuardCard({
       await daemonApi.updateSettings({ guardMode: nextMode });
       setStatus((prev) => (prev ? { ...prev, mode: nextMode } : prev));
     } catch (err) {
+      setMode(previousMode);
+      onGuardModeChanged?.(previousMode);
       setError(err instanceof Error ? err.message : 'Failed to update guard mode');
     } finally {
       setSavingMode(false);
@@ -145,7 +206,11 @@ export function SecurityGuardCard({
         source: 'manual_scan',
       });
       setScanResult(result);
-      void loadGuardState();
+      if (eventsOpen) {
+        await loadEvents();
+      } else {
+        await loadStatusOnly();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Blackbox scan failed');
     } finally {
@@ -167,8 +232,20 @@ export function SecurityGuardCard({
     try {
       await daemonApi.clearSecurityEvents();
       setEvents([]);
-      await loadGuardState();
+      setClearConfirming(false);
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              totalEvents: 0,
+              blockedCount: 0,
+              quarantinedCount: 0,
+              flaggedCount: 0,
+            }
+          : prev,
+      );
     } catch (err) {
+      setClearConfirming(false);
       setError(err instanceof Error ? err.message : 'Failed to clear security events');
     }
   };
@@ -192,11 +269,18 @@ export function SecurityGuardCard({
         </span>
 
         <div className="flex items-center gap-1.5">
-          <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            <span>Local Active</span>
-          </span>
-          {status?.umanitekCliAvailable && (
+          {daemonOnline ? (
+            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span>Local Active</span>
+            </span>
+          ) : (
+            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[9px] font-bold text-amber-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              <span>Offline</span>
+            </span>
+          )}
+          {daemonOnline && status?.umanitekCliAvailable && (
             <span className="font-mono-axiom rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[9px] font-bold text-sky-300">
               CLI Linked
             </span>
@@ -383,34 +467,51 @@ export function SecurityGuardCard({
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setEventsOpen((o) => !o)}
+            onClick={() => {
+              setClearConfirming(false);
+              setEventsOpen((o) => !o);
+            }}
             className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 text-[10px] font-bold text-slate-200 hover:text-white"
           >
             {eventsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-            <span>Recent Security Events ({events.length})</span>
+            <span>
+              Recent Security Events ({eventsOpen ? events.length : (status?.totalEvents ?? events.length)})
+            </span>
           </button>
 
           <div className="flex items-center gap-1">
             <button
               type="button"
               disabled={!daemonOnline || loadingEvents}
-              onClick={() => void loadGuardState()}
+              onClick={() => void (eventsOpen ? loadEvents() : loadStatusOnly())}
               title="Refresh security events"
               className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[9px] font-semibold text-slate-300 hover:bg-white/[0.12] hover:text-white disabled:opacity-45"
             >
               <RefreshCw size={10} className={loadingEvents ? 'animate-spin' : ''} />
               <span>Refresh</span>
             </button>
-            <button
-              type="button"
-              disabled={!daemonOnline || events.length === 0}
-              onClick={() => void handleClearEvents()}
-              title="Clear security events"
-              className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/15 px-2 py-0.5 text-[9px] font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-45"
-            >
-              <Trash2 size={10} />
-              <span>Clear</span>
-            </button>
+            {!clearConfirming ? (
+              <button
+                type="button"
+                disabled={!daemonOnline || (status?.totalEvents ?? events.length) === 0}
+                onClick={() => setClearConfirming(true)}
+                title="Clear security events"
+                className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/15 px-2 py-0.5 text-[9px] font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-45"
+              >
+                <Trash2 size={10} />
+                <span>Clear</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!daemonOnline}
+                onClick={() => void handleClearEvents()}
+                title="Confirm clearing all security events"
+                className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500 px-2 py-0.5 text-[9px] font-bold text-white hover:bg-rose-400 disabled:opacity-45"
+              >
+                <span>Confirm</span>
+              </button>
+            )}
           </div>
         </div>
 
