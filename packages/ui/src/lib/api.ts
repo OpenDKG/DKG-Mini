@@ -3,12 +3,14 @@ import type {
   AddContactRequest,
   AiAssistRequest,
   AiAssistResponse,
+  AuthSessionState,
   BlackboxStatus,
   ClipboardEntry,
   CreateItemRequest,
   CreateTeamRequest,
   DaemonWsEvent,
   DkgStatus,
+  DkgWikiStatus,
   EmailAccountStatus,
   EmailMessage,
   EmailProviderPreset,
@@ -20,6 +22,7 @@ import type {
   OffboardContactRequest,
   OAuthCapabilities,
   OAuthEmailProvider,
+  OAuthIntent,
   OtpRequestResponse,
   ParseIntentRequest,
   ParseIntentResult,
@@ -31,6 +34,7 @@ import type {
   TeamGroup,
   UpdateContactRequest,
   UpdateItemRequest,
+  UpdateStatus,
   UpdateTeamRequest,
   WorkspaceItem,
   WorkspaceMode,
@@ -81,6 +85,93 @@ export interface HandoffRunWithLogs {
     line: string;
     timestamp: string;
   }>;
+}
+
+export interface McpInfoResponse {
+  protocolVersions: string[];
+  serverInfo: {
+    name: string;
+    version: string;
+  };
+  transport?: string;
+  httpUrl?: string;
+  httpEndpoint?: string;
+  stdioCommand: string;
+  tools: Array<{ name: string; description: string }>;
+  resources: Array<{ uri: string; name: string; description?: string; mimeType: string }>;
+}
+
+export interface DetectedHarness {
+  id: string;
+  name: string;
+  detected: boolean;
+  running: boolean;
+  detectionSource?: string[];
+  configPath?: string;
+  configPathHint?: string;
+  mcpSupported?: boolean;
+  supportsHttpMcp?: boolean;
+  supportsStdioMcp?: boolean;
+  mcpTransport?: 'http' | 'stdio' | 'none';
+  mcpSnippet: string;
+  notes?: string;
+  instructions?: string;
+}
+
+export interface DetectedApiKeyProvider {
+  id: string;
+  name: string;
+  envVar?: string;
+  envKey?: string;
+  configured?: boolean;
+  requiresApiKey?: boolean;
+  docsUrl?: string;
+  setupHint?: string;
+}
+
+export interface HarnessesReportResponse {
+  checkedAt: string;
+  mcpHttpUrl: string;
+  mcpStdioCommand: string;
+  harnesses: DetectedHarness[];
+  apiKeyProviders: DetectedApiKeyProvider[];
+}
+
+export type UpdateStatusResponse = UpdateStatus & {
+  notes?: string[];
+  summary?: string;
+  isDismissed?: boolean;
+  checking?: boolean;
+  enabled?: boolean;
+  error?: string;
+};
+
+export interface WikiPromoteResponse {
+  ok: boolean;
+  wikiUrl: string;
+  needsToken?: boolean;
+  workspaceId?: string;
+  projectId?: string;
+  node?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface AuthSessionResult {
+  session: AuthSessionState;
+  self: ActorIdentity;
+  inviteCard?: string;
+}
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
 }
 
 export function getDefaultDaemonUrl(): string {
@@ -161,13 +252,15 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     let message = `HTTP ${res.status}`;
+    let code: string | undefined;
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      const parsed = JSON.parse(text) as { error?: string; message?: string; code?: string };
       message = parsed.error || parsed.message || message;
+      code = parsed.code;
     } catch {
       if (text) message = text;
     }
-    throw new Error(message);
+    throw new ApiError(res.status, message, code);
   }
 
   if (res.status === 204) {
@@ -310,6 +403,8 @@ export const daemonApi = {
 
   startMailOAuth: (payload: {
     provider: OAuthEmailProvider;
+    intent?: OAuthIntent;
+    preferredHandle?: string;
     clientId?: string;
     clientSecret?: string;
     openBrowser?: boolean;
@@ -585,6 +680,95 @@ export const daemonApi = {
   clearSecurityEvents: () =>
     apiFetch<{ cleared?: boolean; deletedCount?: number }>('/api/security/events', {
       method: 'DELETE',
+    }),
+
+  // v1.0 MCP, AI Harnesses, Persistent Auth Sessions, Updates & DKG-Wiki Bridge
+  getMcpInfo: () => apiFetch<McpInfoResponse>('/api/mcp/info'),
+
+  getHarnesses: () => apiFetch<HarnessesReportResponse>('/api/harnesses'),
+
+  getAuthSession: () => apiFetch<AuthSessionState>('/api/auth/session'),
+
+  registerAccount: (payload: { handle: string; displayName: string; email?: string }) =>
+    apiFetch<AuthSessionResult>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  requestLoginOtp: (payload: {
+    email: string;
+    preferredHandle?: string;
+    displayName?: string;
+  }) =>
+    apiFetch<OtpRequestResponse>('/api/auth/login/request-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  verifyLoginOtp: (payload: {
+    challengeId?: string;
+    email?: string;
+    code: string;
+    preferredHandle?: string;
+    displayName?: string;
+  }) =>
+    apiFetch<AuthSessionResult & { verified: true }>('/api/auth/login/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  switchUserAccount: (userIdOrHandle: string) =>
+    apiFetch<AuthSessionResult>('/api/auth/switch', {
+      method: 'POST',
+      body: JSON.stringify({ userIdOrHandle }),
+    }),
+
+  logoutAccount: () =>
+    apiFetch<{ session: AuthSessionState }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
+  getUpdateStatus: () => apiFetch<UpdateStatusResponse>('/api/updates/status'),
+
+  checkForUpdates: (force = true) =>
+    apiFetch<UpdateStatusResponse>('/api/updates/check', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+
+  dismissUpdateVersion: (version: string) =>
+    apiFetch<UpdateStatusResponse>('/api/updates/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+
+  setUpdateCheckEnabled: (enabled: boolean) =>
+    apiFetch<UpdateStatusResponse>('/api/updates/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  getWikiStatus: () => apiFetch<DkgWikiStatus>('/api/wiki/status'),
+
+  updateWikiSettings: (payload: { url?: string; token?: string; clearToken?: boolean }) =>
+    apiFetch<DkgWikiStatus>('/api/wiki/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  promoteToWiki: (payload: {
+    itemId?: string;
+    title?: string;
+    body?: string;
+    mode?: WorkspaceMode;
+    workspaceId?: string;
+    projectId?: string;
+    moduleId?: string | null;
+    status?: string;
+  }) =>
+    apiFetch<WikiPromoteResponse>('/api/wiki/promote', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
 
