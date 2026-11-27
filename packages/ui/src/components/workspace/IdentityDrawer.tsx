@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ArrowLeftRight,
@@ -8,7 +8,6 @@ import {
   Check,
   Copy,
   Download,
-  ExternalLink,
   KeyRound,
   Loader2,
   LogOut,
@@ -33,17 +32,14 @@ import {
   type AddContactRequest,
   type AgentRuntime,
   type AuthSessionState,
-  type OAuthCapabilities,
-  type OAuthEmailProvider,
   type OtpRequestResponse,
   type RecipientRef,
   type RegisterAgentRequest,
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { ApiError, daemonApi } from '../../lib/api';
-import { usePersistedDraft, useSessionSecretDraft } from '../../lib/drafts';
-import { isTauriRuntime, openExternalUrl } from '../../lib/tauri';
+import { ApiError, daemonApi, type HandleCheckResult } from '../../lib/api';
+import { usePersistedDraft } from '../../lib/drafts';
 import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
@@ -60,7 +56,6 @@ interface IdentityDrawerProps {
   onAuthSessionChanged: (session: AuthSessionState, self?: ActorIdentity) => Promise<void> | void;
   onUpdateSelf: (payload: { handle: string; displayName: string; email?: string }) => Promise<void>;
   onOtpVerified: (self: ActorIdentity) => void;
-  onOpenRealEmailTab: () => void;
   onRegisterAgent: (payload: RegisterAgentRequest) => Promise<void>;
   onDeleteAgent: (actorId: string) => Promise<void>;
   onAddContact: (payload: AddContactRequest) => Promise<void>;
@@ -77,7 +72,6 @@ type AddFriendMode = 'email' | 'handle' | 'card';
 interface SelfDraft {
   handle?: string;
   displayName?: string;
-  email?: string;
   dirty: boolean;
 }
 
@@ -93,7 +87,6 @@ export function IdentityDrawer({
   onAuthSessionChanged,
   onUpdateSelf,
   onOtpVerified,
-  onOpenRealEmailTab,
   onRegisterAgent,
   onDeleteAgent,
   onAddContact,
@@ -101,29 +94,47 @@ export function IdentityDrawer({
   onDeleteContact,
   onRouteToRecipient,
 }: IdentityDrawerProps) {
-  // Unsaved identity edits persist across Tablet/Pill collapse; with no unsaved
-  // edits (dirty=false) the fields always mirror the saved selfIdentity.
+  // Unsaved offline/local identity edits persist across collapse
   const [selfDraft, setSelfDraft, clearSelfDraft] = usePersistedDraft<SelfDraft>('identity:self', {
     dirty: false,
   });
-  const selfHandle = selfDraft.dirty && selfDraft.handle !== undefined ? selfDraft.handle : selfIdentity.handle;
+  const selfHandle =
+    selfDraft.dirty && selfDraft.handle !== undefined ? selfDraft.handle : selfIdentity.handle;
   const selfName =
-    selfDraft.dirty && selfDraft.displayName !== undefined ? selfDraft.displayName : selfIdentity.displayName;
-  const otpEmail =
-    selfDraft.dirty && selfDraft.email !== undefined ? selfDraft.email : (selfIdentity.email ?? '');
+    selfDraft.dirty && selfDraft.displayName !== undefined
+      ? selfDraft.displayName
+      : selfIdentity.displayName;
   const setSelfHandle = (v: string) => setSelfDraft((d) => ({ ...d, handle: v, dirty: true }));
   const setSelfName = (v: string) => setSelfDraft((d) => ({ ...d, displayName: v, dirty: true }));
-  const setOtpEmail = (v: string) => setSelfDraft((d) => ({ ...d, email: v, dirty: true }));
-  const [copiedCard, setCopiedCard] = useState(false);
 
-  // Email OTP Verification states
-  const [otpHandle, setOtpHandle] = useState(selfIdentity.handle);
-  const [otpDisplayName, setOtpDisplayName] = useState(selfIdentity.displayName);
+  const [copiedCard, setCopiedCard] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+
+  // Unified 1-Step 6-Digit Email OTP Sign-In & Permanent Registration
+  const isSignedIn = !authSession || authSession.authenticated;
+  const isEmailVerified = Boolean(
+    selfIdentity.emailVerified || authSession?.activeUser?.emailVerified,
+  );
+  const [otpPanelOpen, setOtpPanelOpen] = useState(() => !isSignedIn || !isEmailVerified);
+  const [otpEmail, setOtpEmail] = useState('');
+  const [otpHandle, setOtpHandle] = useState('');
+  const [otpDisplayName, setOtpDisplayName] = useState('');
   const [otpChallenge, setOtpChallenge] = useState<OtpRequestResponse | null>(null);
   const [otpCode, setOtpCode] = useState('');
   const [otpRequestBusy, setOtpRequestBusy] = useState(false);
   const [otpVerifyBusy, setOtpVerifyBusy] = useState(false);
-  const [otpSuccessMsg, setOtpSuccessMsg] = useState<string | null>(null);
+  const [handleCheck, setHandleCheck] = useState<{
+    checking: boolean;
+    handle: string;
+    result?: HandleCheckResult;
+  }>({ checking: false, handle: '' });
+
+  // Persistent session sub-panels (Switch User & Offline Local Handle fallback)
+  const [sessionSubPanel, setSessionSubPanel] = useState<'none' | 'switch' | 'offline'>('none');
+  const [regHandle, setRegHandle] = useState('');
+  const [regDisplayName, setRegDisplayName] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
 
   // Local Agent states
   const [agentHandle, setAgentHandle] = usePersistedDraft('identity:agent-handle', () => {
@@ -133,39 +144,26 @@ export function IdentityDrawer({
   const [agentRuntime, setAgentRuntime] = useState<AgentRuntime>('opencode');
   const [autoAccept, setAutoAccept] = useState(true);
 
-  // Friend / Agent add states (Email, @handle, or Invite Card)
+  // Friend / Agent add states (Email, @handle, or Invite Card / Raw DKG ID)
   const [addMode, setAddMode] = useState<AddFriendMode>('email');
-  const [friendEmail, setFriendEmail, clearFriendEmail] = usePersistedDraft('identity:friend-email', '');
+  const [friendEmail, setFriendEmail, clearFriendEmail] = usePersistedDraft(
+    'identity:friend-email',
+    '',
+  );
   const [friendHandle, setFriendHandle] = useState('');
-  const [friendName, setFriendName, clearFriendName] = usePersistedDraft('identity:friend-name', '');
+  const [friendName, setFriendName, clearFriendName] = usePersistedDraft(
+    'identity:friend-name',
+    '',
+  );
   const [inviteUri, setInviteUri, clearInviteUri] = usePersistedDraft('identity:card-input', '');
-  const [rawIdHandle, setRawIdHandle, clearRawIdHandle] = usePersistedDraft('identity:raw-id-handle', '');
+  const [rawIdHandle, setRawIdHandle, clearRawIdHandle] = usePersistedDraft(
+    'identity:raw-id-handle',
+    '',
+  );
   const [rawIdDisplayName, setRawIdDisplayName, clearRawIdDisplayName] = usePersistedDraft(
     'identity:raw-id-display-name',
     '',
   );
-  const [copiedId, setCopiedId] = useState(false);
-  const [otpOpen, setOtpOpen] = useState(() => Boolean(selfIdentity.email) || selfIdentity.emailVerified === true);
-  const [emailConnected, setEmailConnected] = useState(false);
-
-  useEffect(() => {
-    if (!daemonOnline) {
-      setEmailConnected(false);
-      return;
-    }
-    let cancelled = false;
-    void daemonApi
-      .getMailAccount()
-      .then((acc) => {
-        if (!cancelled) setEmailConnected(Boolean(acc.connected));
-      })
-      .catch(() => {
-        if (!cancelled) setEmailConnected(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [daemonOnline]);
   const [manualHandle, setManualHandle] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualKind, setManualKind] = useState<ActorKind>('human');
@@ -173,79 +171,67 @@ export function IdentityDrawer({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Account Session, OAuth, Email OTP Login & Registration (v1.0)
-  const [accountPanel, setAccountPanel] = useState<'none' | 'create' | 'otp' | 'switch'>('none');
-  const [regHandle, setRegHandle] = useState('');
-  const [regDisplayName, setRegDisplayName] = useState('');
-  const [regEmail, setRegEmail] = useState('');
-  const [accountBusy, setAccountBusy] = useState(false);
-  const [accountNotice, setAccountNotice] = useState<string | null>(null);
-
-  const [loginOtpEmail, setLoginOtpEmail] = useState('');
-  const [loginOtpHandle, setLoginOtpHandle] = useState('');
-  const [loginOtpChallenge, setLoginOtpChallenge] = useState<OtpRequestResponse | null>(null);
-  const [loginOtpCode, setLoginOtpCode] = useState('');
-
-  const [oauthProviders, setOauthProviders] = useState<OAuthCapabilities | null>(null);
-  const [oauthBusy, setOauthBusy] = useState<OAuthEmailProvider | null>(null);
-  const [oauthWait, setOauthWait] = useState<{
-    provider: OAuthEmailProvider;
-    authUrl: string;
-  } | null>(null);
-  const [setupProvider, setSetupProvider] = useState<OAuthEmailProvider | null>(null);
-  const [customClientId, setCustomClientId] = usePersistedDraft('mail:oauth-client-id', '');
-  const [customClientSecret, setCustomClientSecret] = useSessionSecretDraft(
-    'mail:oauth-client-secret',
-  );
-  const [copiedRedirect, setCopiedRedirect] = useState(false);
-  const oauthPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const stopOAuthPolling = useCallback(() => {
-    if (oauthPollRef.current) {
-      clearInterval(oauthPollRef.current);
-      oauthPollRef.current = null;
-    }
-  }, []);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (copyIdTimerRef.current) clearTimeout(copyIdTimerRef.current);
-      stopOAuthPolling();
     };
-  }, [stopOAuthPolling]);
+  }, []);
 
+  // Debounced live handle availability check for optional @handle in OTP flow
   useEffect(() => {
-    if (!daemonOnline) return;
+    const raw = otpHandle.trim();
+    if (!raw) {
+      setHandleCheck({ checking: false, handle: '' });
+      return;
+    }
+    const normalized = normalizeHandle(raw, 'human');
+    const localCheck = validateHandle(normalized, 'human');
+    if (!localCheck.valid) {
+      setHandleCheck({
+        checking: false,
+        handle: normalized,
+        result: {
+          valid: false,
+          available: false,
+          normalizedHandle: normalized,
+          reason: localCheck.reason ?? 'Invalid handle format',
+        },
+      });
+      return;
+    }
+    if (!daemonOnline) {
+      setHandleCheck({
+        checking: false,
+        handle: normalized,
+        result: { valid: true, available: true, normalizedHandle: normalized },
+      });
+      return;
+    }
     let cancelled = false;
-    void daemonApi
-      .getMailOAuthStatus()
-      .then((res) => {
-        if (!cancelled) setOauthProviders(res.providers);
-      })
-      .catch(() => {});
+    setHandleCheck({ checking: true, handle: normalized });
+    const timer = setTimeout(() => {
+      void daemonApi
+        .checkHandleAvailability(normalized)
+        .then((result) => {
+          if (!cancelled) {
+            setHandleCheck({ checking: false, handle: normalized, result });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setHandleCheck({ checking: false, handle: normalized });
+          }
+        });
+    }, 300);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [daemonOnline]);
-
-  useEffect(() => {
-    if (oauthWait && authSession?.authenticated && authSession.activeUser?.oauthProvider === oauthWait.provider) {
-      stopOAuthPolling();
-      setOauthWait(null);
-      setAccountNotice(
-        `Signed in as ${authSession.activeUser.handle}${authSession.activeUser.email ? ` (${authSession.activeUser.email})` : ''}.`,
-      );
-    }
-  }, [authSession, oauthWait, stopOAuthPolling]);
-
-  useEffect(() => {
-    setOtpHandle(selfIdentity.handle);
-    setOtpDisplayName(selfIdentity.displayName);
-  }, [selfIdentity.handle, selfIdentity.displayName]);
+  }, [otpHandle, daemonOnline]);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -285,9 +271,9 @@ export function IdentityDrawer({
 
   const handleRequestOtp = async () => {
     setErrorMsg(null);
-    setOtpSuccessMsg(null);
+    setAccountNotice(null);
     if (!daemonOnline) {
-      setErrorMsg('Local daemon is offline — start the daemon to verify via Email OTP.');
+      setErrorMsg('Local daemon is offline — start the daemon to sign in with a 6-digit email code.');
       return;
     }
     const emailTrimmed = otpEmail.trim();
@@ -295,54 +281,122 @@ export function IdentityDrawer({
       setErrorMsg('Enter a valid email address.');
       return;
     }
-    const normalized = normalizeHandle(otpHandle || emailTrimmed.split('@')[0], 'human');
-    const check = validateHandle(normalized, 'human');
-    if (!check.valid) {
-      setErrorMsg(check.reason ?? 'Invalid desired handle');
-      return;
+    let normalizedHandle: string | undefined;
+    if (otpHandle.trim()) {
+      normalizedHandle = normalizeHandle(otpHandle, 'human');
+      const check = validateHandle(normalizedHandle, 'human');
+      if (!check.valid) {
+        setErrorMsg(check.reason ?? 'Invalid @handle');
+        return;
+      }
     }
     setOtpRequestBusy(true);
     try {
-      const res = await daemonApi.requestIdentityOtp({
+      const res = await daemonApi.requestAuthOtp({
         email: emailTrimmed,
-        desiredHandle: normalized,
-        displayName: otpDisplayName.trim() || normalized.replace(/^@/, ''),
+        ...(normalizedHandle ? { desiredHandle: normalizedHandle } : {}),
+        ...(otpDisplayName.trim() ? { displayName: otpDisplayName.trim() } : {}),
       });
       setOtpChallenge(res);
-      setOtpCode('');
+      // Auto-populate devCode ONLY when daemon returns devCode in local test mode
+      setOtpCode(res.devCode ?? '');
+      if (res.mode === 'login') {
+        setAccountNotice(
+          `Welcome back! Sending a 6-digit code to restore your permanent handle (${res.existingHandle ?? res.email}).`,
+        );
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to request Email OTP');
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'That @handle is already taken. Choose a different @handle.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to send 6-digit email code');
+      }
     } finally {
       setOtpRequestBusy(false);
     }
   };
 
   const handleVerifyOtp = async () => {
-    if (!otpChallenge) return;
+    if (!daemonOnline || !otpChallenge || otpVerifyBusy) return;
     setErrorMsg(null);
     const cleaned = otpCode.replace(/\s+/g, '').trim();
     if (cleaned.length !== 6) {
       setErrorMsg('Enter the 6-digit verification code sent to your email.');
       return;
     }
+    const normalizedHandle = otpHandle.trim()
+      ? normalizeHandle(otpHandle, 'human')
+      : undefined;
     setOtpVerifyBusy(true);
     try {
-      const res = await daemonApi.verifyIdentityOtp({
+      const res = await daemonApi.verifyAuthOtp({
         challengeId: otpChallenge.challengeId,
+        email: otpChallenge.email,
         code: cleaned,
+        ...(normalizedHandle ? { desiredHandle: normalizedHandle } : {}),
+        ...(otpDisplayName.trim() ? { displayName: otpDisplayName.trim() } : {}),
       });
       if (res.verified && res.self) {
+        await onAuthSessionChanged(res.session, res.self);
         onOtpVerified(res.self);
+        clearSelfDraft();
         setOtpChallenge(null);
         setOtpCode('');
-        setOtpSuccessMsg(`Verified ${res.self.handle} (${res.self.email}) · ${res.self.actorId}`);
+        setOtpEmail('');
+        setOtpHandle('');
+        setOtpDisplayName('');
+        setOtpPanelOpen(false);
+        setAccountNotice(
+          `${res.isNewAccount ? 'Permanent handle registered' : 'Signed in'}: ${res.self.handle} (${res.self.actorId})`,
+        );
       } else {
         setErrorMsg('Verification failed — invalid or expired 6-digit code.');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'OTP verification failed');
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'That @handle is already taken.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'OTP verification failed');
+      }
     } finally {
       setOtpVerifyBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.logoutAccount();
+      await onAuthSessionChanged(res.session);
+      setSessionSubPanel('none');
+      setOtpPanelOpen(true);
+      setAccountNotice('Logged off. Your saved accounts stay stored locally until you sign back in.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to log off');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleSwitchUser = async (userIdOrHandle: string) => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.switchUserAccount(userIdOrHandle);
+      await onAuthSessionChanged(res.session, res.self);
+      clearSelfDraft();
+      setSessionSubPanel('none');
+      setOtpPanelOpen(!res.self.emailVerified);
+      setAccountNotice(`Switched active user to ${res.self.handle} (${res.self.actorId}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to switch user');
+    } finally {
+      setAccountBusy(false);
     }
   };
 
@@ -358,10 +412,45 @@ export function IdentityDrawer({
     try {
       await onUpdateSelf({ handle: normalized, displayName: selfName.trim() || normalized });
       clearSelfDraft();
+      setAccountNotice(`Updated local identity to ${normalized}.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update identity');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update local identity');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRegisterLocalAccount = async () => {
+    if (!daemonOnline || accountBusy) return;
+    setErrorMsg(null);
+    setAccountNotice(null);
+    const normalized = normalizeHandle(regHandle, 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      setErrorMsg(check.reason ?? 'Invalid @handle');
+      return;
+    }
+    const displayName = regDisplayName.trim() || normalized.replace(/^@/, '');
+    setAccountBusy(true);
+    try {
+      const res = await daemonApi.registerAccount({
+        handle: normalized,
+        displayName,
+      });
+      await onAuthSessionChanged(res.session, res.self);
+      clearSelfDraft();
+      setRegHandle('');
+      setRegDisplayName('');
+      setSessionSubPanel('none');
+      setAccountNotice(`Created local offline handle ${res.self.handle}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setErrorMsg(err.message || 'That @handle is already taken locally.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to create local account');
+      }
+    } finally {
+      setAccountBusy(false);
     }
   };
 
@@ -394,10 +483,15 @@ export function IdentityDrawer({
     setErrorMsg(null);
     setSaving(true);
     try {
-      await onImportInviteCard(inviteUri.trim(), rawIdParsed.valid ? {
-        handle: rawIdHandle.trim() || undefined,
-        displayName: rawIdDisplayName.trim() || undefined,
-      } : undefined);
+      await onImportInviteCard(
+        inviteUri.trim(),
+        rawIdParsed.valid
+          ? {
+              handle: rawIdHandle.trim() || undefined,
+              displayName: rawIdDisplayName.trim() || undefined,
+            }
+          : undefined,
+      );
       clearInviteUri();
       clearRawIdHandle();
       clearRawIdDisplayName();
@@ -445,207 +539,6 @@ export function IdentityDrawer({
     }
   };
 
-  const handleStartOAuth = async (target: OAuthEmailProvider) => {
-    if (!daemonOnline) {
-      setErrorMsg('Local daemon is offline — start the daemon to sign in with Google or Microsoft.');
-      return;
-    }
-    const clientId = customClientId.trim();
-    if (!oauthProviders?.[target]?.configured && !clientId) {
-      setSetupProvider((prev) => (prev === target ? null : target));
-      return;
-    }
-    setErrorMsg(null);
-    setAccountNotice(null);
-    setOauthBusy(target);
-    stopOAuthPolling();
-    try {
-      const tauri = isTauriRuntime();
-      const preferred =
-        authSession?.authenticated &&
-        !authSession.activeUser?.email &&
-        selfIdentity.handle &&
-        selfIdentity.handle !== '@owner'
-          ? selfIdentity.handle
-          : undefined;
-      const res = await daemonApi.startMailOAuth({
-        provider: target,
-        intent: 'auth_and_mail',
-        ...(preferred ? { preferredHandle: preferred } : {}),
-        clientId: clientId || undefined,
-        clientSecret: customClientSecret.trim() || undefined,
-        openBrowser: !tauri,
-      });
-      if (tauri) {
-        await openExternalUrl(res.authUrl).catch(() => false);
-      }
-      setOauthWait({ provider: target, authUrl: res.authUrl });
-      setSetupProvider(null);
-      const startedAt = Date.now();
-      oauthPollRef.current = setInterval(() => {
-        if (Date.now() - startedAt > 90_000) {
-          stopOAuthPolling();
-          setOauthWait(null);
-          setErrorMsg('Browser sign-in timed out. Click Continue again to retry.');
-          return;
-        }
-        void daemonApi
-          .getAuthSession()
-          .then(async (session) => {
-            if (!session.authenticated || !session.activeUser) return;
-            if (session.activeUser.oauthProvider !== target) return;
-            stopOAuthPolling();
-            setOauthWait(null);
-            const selfRes = await daemonApi.getSelfIdentity().catch(() => null);
-            await onAuthSessionChanged(session, selfRes?.self);
-            setAccountNotice(
-              `Signed in as ${session.activeUser.handle}${session.activeUser.email ? ` (${session.activeUser.email})` : ''}.`,
-            );
-          })
-          .catch(() => {});
-      }, 1500);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to start OAuth sign-in');
-    } finally {
-      setOauthBusy(null);
-    }
-  };
-
-  const handleCopyRedirect = async (uri: string) => {
-    await navigator.clipboard?.writeText(uri).catch(() => {});
-    setCopiedRedirect(true);
-    setTimeout(() => setCopiedRedirect(false), 1800);
-  };
-
-  const handleLogout = async () => {
-    if (!daemonOnline || accountBusy) return;
-    setErrorMsg(null);
-    setAccountNotice(null);
-    setAccountBusy(true);
-    try {
-      const res = await daemonApi.logoutAccount();
-      await onAuthSessionChanged(res.session);
-      setAccountPanel('none');
-      setAccountNotice('Signed out. Your saved accounts stay stored locally.');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to log off');
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleSwitchUser = async (userIdOrHandle: string) => {
-    if (!daemonOnline || accountBusy) return;
-    setErrorMsg(null);
-    setAccountNotice(null);
-    setAccountBusy(true);
-    try {
-      const res = await daemonApi.switchUserAccount(userIdOrHandle);
-      await onAuthSessionChanged(res.session, res.self);
-      clearSelfDraft();
-      setAccountPanel('none');
-      setAccountNotice(`Switched active account to ${res.self.handle}.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to switch account');
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleRegisterNewAccount = async () => {
-    if (!daemonOnline || accountBusy) return;
-    setErrorMsg(null);
-    setAccountNotice(null);
-    const normalized = normalizeHandle(regHandle, 'human');
-    const check = validateHandle(normalized, 'human');
-    if (!check.valid) {
-      setErrorMsg(check.reason ?? 'Invalid @handle');
-      return;
-    }
-    const displayName = regDisplayName.trim() || normalized.replace(/^@/, '');
-    setAccountBusy(true);
-    try {
-      const res = await daemonApi.registerAccount({
-        handle: normalized,
-        displayName,
-        ...(regEmail.trim() ? { email: regEmail.trim() } : {}),
-      });
-      await onAuthSessionChanged(res.session, res.self);
-      clearSelfDraft();
-      setRegHandle('');
-      setRegDisplayName('');
-      setRegEmail('');
-      setAccountPanel('none');
-      setAccountNotice(`Created and signed in as ${res.self.handle}.`);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setErrorMsg(err.message || 'That @handle or email is already taken.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to register account');
-      }
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleRequestLoginOtp = async () => {
-    if (!daemonOnline || accountBusy) return;
-    setErrorMsg(null);
-    setAccountNotice(null);
-    const emailTrimmed = loginOtpEmail.trim();
-    if (!emailTrimmed || !emailTrimmed.includes('@')) {
-      setErrorMsg('Enter a valid email address for Email OTP sign-in.');
-      return;
-    }
-    setAccountBusy(true);
-    try {
-      const res = await daemonApi.requestLoginOtp({
-        email: emailTrimmed,
-        ...(loginOtpHandle.trim() ? { preferredHandle: loginOtpHandle.trim() } : {}),
-      });
-      setLoginOtpChallenge(res);
-      setLoginOtpCode('');
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setErrorMsg(err.message || 'Preferred @handle is already taken.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to send login code');
-      }
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleVerifyLoginOtp = async () => {
-    if (!daemonOnline || !loginOtpChallenge || accountBusy) return;
-    const cleaned = loginOtpCode.replace(/\s+/g, '').trim();
-    if (cleaned.length !== 6) {
-      setErrorMsg('Enter the 6-digit login code sent to your email.');
-      return;
-    }
-    setErrorMsg(null);
-    setAccountBusy(true);
-    try {
-      const res = await daemonApi.verifyLoginOtp({
-        challengeId: loginOtpChallenge.challengeId,
-        email: loginOtpChallenge.email,
-        code: cleaned,
-      });
-      await onAuthSessionChanged(res.session, res.self);
-      clearSelfDraft();
-      setLoginOtpChallenge(null);
-      setLoginOtpCode('');
-      setLoginOtpEmail('');
-      setLoginOtpHandle('');
-      setAccountPanel('none');
-      setAccountNotice(`Signed in as ${res.self.handle} (${res.self.email ?? ''}).`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Login code verification failed');
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
   const handleManualContact = async () => {
     setErrorMsg(null);
     const normalized = normalizeHandle(manualHandle, manualKind);
@@ -673,6 +566,8 @@ export function IdentityDrawer({
     }
   };
 
+  const savedAccounts = authSession?.savedAccounts ?? [];
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -690,11 +585,9 @@ export function IdentityDrawer({
             className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.18em]"
             style={{ color: modeTheme.accentHex }}
           >
-            ACTOR DIRECTORY
+            PERMANENT DKG IDENTITY
           </p>
-          <h2 className="text-sm font-bold text-white">
-            Identity, Email OTP & Friends
-          </h2>
+          <h2 className="text-sm font-bold text-white">Identity, 6-Digit Email OTP &amp; Friends</h2>
         </div>
         <button
           type="button"
@@ -715,13 +608,6 @@ export function IdentityDrawer({
           </div>
         )}
 
-        {otpSuccessMsg && (
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
-            <BadgeCheck size={14} className="shrink-0" />
-            <span>{otpSuccessMsg}</span>
-          </div>
-        )}
-
         {accountNotice && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200">
             <BadgeCheck size={14} className="shrink-0" />
@@ -729,289 +615,180 @@ export function IdentityDrawer({
           </div>
         )}
 
-        {/* Persistent Account Session, OAuth, Email OTP Login, Switch User & Log Off */}
+        {/* Active Session + Permanent DKG Actor ID */}
         <section
           className="rounded-2xl p-3"
           style={{
             background: '#17181f',
-            border: `1px solid ${authSession && !authSession.authenticated ? 'rgba(251, 191, 36, 0.45)' : 'rgba(255, 255, 255, 0.08)'}`,
+            border: `1px solid ${
+              !isSignedIn
+                ? 'rgba(251, 191, 36, 0.45)'
+                : isEmailVerified
+                  ? 'rgba(52, 211, 153, 0.35)'
+                  : 'rgba(255, 255, 255, 0.08)'
+            }`,
           }}
         >
-          {authSession && !authSession.authenticated ? (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!isSignedIn ? (
                   <span className="font-mono-axiom rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-amber-200">
                     Signed Out
                   </span>
-                  <h3 className="mt-1.5 text-xs font-bold text-white">Sign in to DKG-Mini</h3>
-                </div>
-                <span className="font-mono-axiom text-[9px] text-slate-400">
-                  Stay signed in across restarts
-                </span>
+                ) : (
+                  <>
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="truncate text-xs font-bold text-white">
+                      {selfIdentity.displayName}
+                    </span>
+                    <span className="font-mono-axiom truncate text-[11px] text-slate-300">
+                      {selfIdentity.handle}
+                    </span>
+                  </>
+                )}
+                {isSignedIn && isEmailVerified && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
+                    <BadgeCheck size={10} />
+                    <span>Permanent Verified</span>
+                  </span>
+                )}
               </div>
+              <p className="mt-1 text-[10px] text-slate-400">
+                {!isSignedIn
+                  ? 'Sign in with your 6-digit email code or switch to a saved account.'
+                  : selfIdentity.email
+                    ? `${selfIdentity.email} · Stays signed in across restarts`
+                    : 'Local session · Stays signed in across restarts'}
+              </p>
+            </div>
 
-              {/* 1-Click Google & Microsoft OAuth */}
-              <div className="grid grid-cols-2 gap-1.5">
+            {isSignedIn && (
+              <button
+                type="button"
+                disabled={!daemonOnline || accountBusy}
+                onClick={() => void handleLogout()}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-rose-500/15 px-2.5 py-1 text-[10px] font-bold text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <LogOut size={11} />
+                <span>Log Off</span>
+              </button>
+            )}
+          </div>
+
+          {/* Permanent DKG ID + 1-click Copy ID & Invite Card */}
+          {isSignedIn && (
+            <div className="mt-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-[#111216] px-2.5 py-1.5">
+                <div className="min-w-0">
+                  <p className="text-[9px] font-semibold uppercase tracking-wider text-slate-500">
+                    Permanent DKG Actor ID
+                  </p>
+                  <p className="font-mono-axiom truncate text-[11px] text-slate-100">
+                    {selfIdentity.actorId}
+                  </p>
+                </div>
                 <button
                   type="button"
-                  disabled={oauthBusy !== null || !daemonOnline}
-                  onClick={() => void handleStartOAuth('google')}
-                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-2 py-2 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={() => void handleCopyId()}
+                  aria-label="Copy DKG ID"
+                  title="Copy DKG ID"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-bold text-slate-200 hover:text-white"
                 >
-                  <svg width="13" height="13" viewBox="0 0 48 48" aria-hidden="true">
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-                  </svg>
-                  <span>Continue with Google</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={oauthBusy !== null || !daemonOnline}
-                  onClick={() => void handleStartOAuth('microsoft')}
-                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white px-2 py-2 text-[11px] font-bold text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <svg width="13" height="13" viewBox="0 0 23 23" aria-hidden="true">
-                    <path fill="#F25022" d="M1 1h10v10H1z" />
-                    <path fill="#7FBA00" d="M12 1h10v10H12z" />
-                    <path fill="#00A4EF" d="M1 12h10v10H1z" />
-                    <path fill="#FFB900" d="M12 12h10v10H12z" />
-                  </svg>
-                  <span>Continue with Microsoft</span>
+                  {copiedId ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+                  <span>{copiedId ? 'Copied!' : 'Copy ID'}</span>
                 </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setAccountPanel((p) => (p === 'otp' ? 'none' : 'otp'))}
-                  className={cn(
-                    'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
-                    accountPanel === 'otp'
-                      ? 'border-white bg-white text-slate-950'
-                      : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
-                  )}
+                  onClick={() => void handleCopyInvite()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.12] hover:text-white"
                 >
-                  <Mail size={11} />
-                  <span>Email OTP Sign In</span>
+                  {copiedCard ? (
+                    <Check size={11} className="text-emerald-400" />
+                  ) : (
+                    <Copy size={11} />
+                  )}
+                  <span>{copiedCard ? 'Copied Invite Card!' : 'Copy Invite Card'}</span>
                 </button>
-                {authSession.savedAccounts.length > 0 && (
+
+                {savedAccounts.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setAccountPanel((p) => (p === 'switch' ? 'none' : 'switch'))}
+                    onClick={() =>
+                      setSessionSubPanel((p) => (p === 'switch' ? 'none' : 'switch'))
+                    }
                     className={cn(
                       'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
-                      accountPanel === 'switch'
+                      sessionSubPanel === 'switch'
                         ? 'border-white bg-white text-slate-950'
                         : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
                     )}
                   >
-                    <ArrowLeftRight size={11} />
-                    <span>Switch to Saved Account ({authSession.savedAccounts.length})</span>
+                    <ArrowLeftRight size={10} />
+                    <span>Switch User ({savedAccounts.length})</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setAccountPanel((p) => (p === 'create' ? 'none' : 'create'))}
-                  className={cn(
-                    'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
-                    accountPanel === 'create'
-                      ? 'border-white bg-white text-slate-950'
-                      : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
-                  )}
-                >
-                  <UserPlus size={11} />
-                  <span>Create New Account</span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
-                  <span className="truncate text-xs font-bold text-white">
-                    {authSession?.activeUser?.handle ?? selfIdentity.handle}
-                  </span>
-                  <span className="font-mono-axiom hidden rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[9px] font-semibold text-emerald-300 sm:inline-flex">
-                    Stay signed in across restarts
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={!daemonOnline || accountBusy}
-                  onClick={() => void handleLogout()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-rose-500/15 px-2.5 py-1 text-[10px] font-bold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
-                >
-                  <LogOut size={11} />
-                  <span>Log Off</span>
-                </button>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={oauthBusy !== null || !daemonOnline}
-                  onClick={() => void handleStartOAuth('google')}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-100 hover:bg-white/[0.12] disabled:opacity-45"
-                >
-                  <span>Continue with Google</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={oauthBusy !== null || !daemonOnline}
-                  onClick={() => void handleStartOAuth('microsoft')}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-100 hover:bg-white/[0.12] disabled:opacity-45"
-                >
-                  <span>Continue with Microsoft</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAccountPanel((p) => (p === 'switch' ? 'none' : 'switch'))}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
-                >
-                  <ArrowLeftRight size={10} />
-                  <span>Switch User ({authSession?.savedAccounts?.length ?? 1})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAccountPanel((p) => (p === 'create' ? 'none' : 'create'))}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
-                >
-                  <UserPlus size={10} />
-                  <span>New Account</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAccountPanel((p) => (p === 'otp' ? 'none' : 'otp'))}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.1] bg-[#111216] px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
-                >
-                  <Mail size={10} />
-                  <span>Email OTP Sign In</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {oauthWait && (
-            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-sky-500/12 px-2.5 py-2 text-[11px] text-sky-200">
-              <span className="inline-flex items-center gap-1.5">
-                <Loader2 size={12} className="animate-spin" />
-                <span>Waiting for browser sign-in…</span>
-              </span>
-              <span className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl(oauthWait.authUrl)}
-                  className="cursor-pointer font-semibold underline hover:text-white"
-                >
-                  Re-open Browser
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    stopOAuthPolling();
-                    setOauthWait(null);
-                  }}
-                  className="cursor-pointer font-semibold text-slate-300 hover:text-white"
-                >
-                  Cancel
-                </button>
-              </span>
-            </div>
-          )}
-
-          {setupProvider && (
-            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[11px] font-bold text-white">
-                  1-Time OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
-                </p>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void openExternalUrl(
-                        setupProvider === 'google'
-                          ? 'https://console.cloud.google.com/apis/credentials'
-                          : 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
-                      )
-                    }
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:text-white"
-                  >
-                    <ExternalLink size={10} />
-                    <span>
-                      {setupProvider === 'google' ? 'Google Cloud Console' : 'Microsoft Entra'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Close OAuth setup"
-                    title="Close"
-                    onClick={() => setSetupProvider(null)}
-                    className="cursor-pointer rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              </div>
-              <p className="text-[10px] leading-relaxed text-slate-400">
-                Create a Desktop / public-client OAuth app and add this redirect URI, then paste its
-                Client ID below.
-              </p>
-              <div className="flex items-center gap-1.5">
-                <code className="font-mono-axiom min-w-0 flex-1 truncate rounded-lg bg-[#17181f] px-2 py-1 text-[10px] text-slate-200">
-                  {oauthProviders?.[setupProvider]?.redirectUri ??
-                    'http://127.0.0.1:43110/api/mail/oauth/callback'}
-                </code>
                 <button
                   type="button"
                   onClick={() =>
-                    void handleCopyRedirect(
-                      oauthProviders?.[setupProvider]?.redirectUri ??
-                        'http://127.0.0.1:43110/api/mail/oauth/callback',
-                    )
+                    setSessionSubPanel((p) => (p === 'offline' ? 'none' : 'offline'))
                   }
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-semibold text-slate-200 hover:text-white"
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                    sessionSubPanel === 'offline'
+                      ? 'border-white bg-white text-slate-950'
+                      : 'border-white/[0.1] bg-[#111216] text-slate-300 hover:text-white',
+                  )}
                 >
-                  <span>{copiedRedirect ? 'Copied!' : 'Copy'}</span>
+                  <User size={10} />
+                  <span>Offline / Local Handle</span>
                 </button>
               </div>
-              <input
-                type="text"
-                value={customClientId}
-                onChange={(e) => setCustomClientId(e.target.value)}
-                placeholder="Client ID"
-                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-              <input
-                type="password"
-                value={customClientSecret}
-                onChange={(e) => setCustomClientSecret(e.target.value)}
-                placeholder="Client Secret (optional)"
-                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
+            </div>
+          )}
+
+          {!isSignedIn && savedAccounts.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={customClientId.trim().length < 4 || oauthBusy !== null}
-                onClick={() => void handleStartOAuth(setupProvider)}
-                className="flex w-full cursor-pointer items-center justify-center rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+                onClick={() => setSessionSubPanel((p) => (p === 'switch' ? 'none' : 'switch'))}
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                  sessionSubPanel === 'switch'
+                    ? 'border-white bg-white text-slate-950'
+                    : 'border-white/[0.1] bg-[#111216] text-slate-200 hover:text-white',
+                )}
               >
-                Save &amp; Open Browser
+                <ArrowLeftRight size={11} />
+                <span>Switch User ({savedAccounts.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSessionSubPanel((p) => (p === 'offline' ? 'none' : 'offline'))}
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition',
+                  sessionSubPanel === 'offline'
+                    ? 'border-white bg-white text-slate-950'
+                    : 'border-white/[0.1] bg-[#111216] text-slate-300 hover:text-white',
+                )}
+              >
+                <UserPlus size={11} />
+                <span>Offline Local Handle</span>
               </button>
             </div>
           )}
 
-          {accountPanel === 'switch' && (authSession?.savedAccounts?.length ?? 0) > 0 && (
+          {/* Switch User list */}
+          {sessionSubPanel === 'switch' && savedAccounts.length > 0 && (
             <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
               <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Saved Accounts
+                Switch User · Saved Accounts
               </p>
-              {authSession!.savedAccounts.map((acc) => {
+              {savedAccounts.map((acc) => {
                 const isCurrent =
                   authSession?.authenticated && authSession.activeUser?.userId === acc.userId;
                 return (
@@ -1020,15 +797,17 @@ export function IdentityDrawer({
                     className="flex items-center justify-between gap-2 rounded-lg bg-[#17181f] px-2.5 py-1.5"
                   >
                     <div className="min-w-0">
-                      <p className="truncate text-[11px] font-semibold text-white">
-                        {acc.displayName}{' '}
+                      <p className="flex items-center gap-1 truncate text-[11px] font-semibold text-white">
+                        <span className="truncate">{acc.displayName}</span>
                         <span className="font-mono-axiom text-[10px] text-slate-400">
                           {acc.handle}
                         </span>
+                        {acc.emailVerified && (
+                          <BadgeCheck size={11} className="shrink-0 text-emerald-400" />
+                        )}
                       </p>
                       <p className="font-mono-axiom truncate text-[9px] text-slate-400">
-                        {acc.email ?? 'Local DKG identity'}
-                        {acc.oauthProvider ? ` · ${acc.oauthProvider}` : ''}
+                        {acc.email ?? 'Offline local handle'} · {acc.actorId}
                       </p>
                     </div>
                     <button
@@ -1045,368 +824,247 @@ export function IdentityDrawer({
             </div>
           )}
 
-          {accountPanel === 'create' && (
-            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
-              <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Create New Unique Account
-              </p>
-              <div className="grid grid-cols-2 gap-1.5">
-                <input
-                  type="text"
-                  value={regHandle}
-                  onChange={(e) => setRegHandle(e.target.value)}
-                  placeholder="@unique_handle"
-                  className="font-mono-axiom rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-                />
-                <input
-                  type="text"
-                  value={regDisplayName}
-                  onChange={(e) => setRegDisplayName(e.target.value)}
-                  placeholder="Display Name"
-                  className="rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-                />
-              </div>
-              <input
-                type="email"
-                value={regEmail}
-                onChange={(e) => setRegEmail(e.target.value)}
-                placeholder="Email (optional)"
-                className="w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-              <button
-                type="button"
-                disabled={!daemonOnline || !regHandle.trim() || accountBusy}
-                onClick={() => void handleRegisterNewAccount()}
-                className="flex w-full cursor-pointer items-center justify-center rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-45"
-                style={{
-                  background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-                }}
-              >
-                {accountBusy ? 'Creating…' : 'Create Account & Sign In'}
-              </button>
-            </div>
-          )}
-
-          {accountPanel === 'otp' && (
-            <div className="mt-2.5 space-y-1.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
-              <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Sign in with Email Code (OTP)
-              </p>
-              <input
-                type="email"
-                value={loginOtpEmail}
-                onChange={(e) => setLoginOtpEmail(e.target.value)}
-                placeholder="account@email.com"
-                className="w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-              <input
-                type="text"
-                value={loginOtpHandle}
-                onChange={(e) => setLoginOtpHandle(e.target.value)}
-                placeholder="Preferred @handle (if new account)"
-                className="font-mono-axiom w-full rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-              <button
-                type="button"
-                disabled={!daemonOnline || !loginOtpEmail.trim() || accountBusy}
-                onClick={() => void handleRequestLoginOtp()}
-                className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-45"
-              >
-                <Mail size={11} />
-                <span>{accountBusy ? 'Sending…' : 'Send 6-Digit Login Code'}</span>
-              </button>
-
-              {loginOtpChallenge?.delivery === 'smtp_required' && (
-                <div className="rounded-lg border border-amber-400/35 bg-amber-500/12 p-2">
-                  <p className="text-[10px] text-amber-200">{loginOtpChallenge.message}</p>
-                  <button
-                    type="button"
-                    onClick={onOpenRealEmailTab}
-                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-slate-950"
-                  >
-                    <Mail size={10} />
-                    <span>Connect Email in Mail Tab</span>
-                  </button>
-                </div>
-              )}
-
-              {loginOtpChallenge?.delivery === 'smtp' && (
-                <div className="flex items-center gap-1.5 pt-1">
+          {/* Offline Local Handle Fallback */}
+          {sessionSubPanel === 'offline' && (
+            <div className="mt-2.5 space-y-2.5 rounded-xl border border-white/[0.08] bg-[#111216] p-2.5">
+              <div>
+                <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Offline Local Handle
+                </p>
+                <p className="mt-0.5 text-[10px] text-slate-400">
+                  Update your local @handle without internet, or create a local offline profile.
+                </p>
+                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
                   <input
                     type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={loginOtpCode}
-                    onChange={(e) =>
-                      setLoginOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))
-                    }
-                    placeholder="6-digit code"
-                    className="font-mono-axiom flex-1 rounded-xl bg-[#17181f] px-2.5 py-1.5 text-center text-xs font-bold tracking-[0.3em] text-white focus:outline-none"
-                    style={{ border: `1px solid ${modeTheme.accentHex}66` }}
+                    value={selfHandle}
+                    onChange={(e) => setSelfHandle(e.target.value)}
+                    placeholder="@owner"
+                    className="font-mono-axiom rounded-xl bg-[#17181f] px-2.5 py-1.5 text-xs text-white focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
                   />
-                  <button
-                    type="button"
-                    disabled={loginOtpCode.length !== 6 || accountBusy}
-                    onClick={() => void handleVerifyLoginOtp()}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-300 disabled:opacity-45"
-                  >
-                    <KeyRound size={11} />
-                    <span>Verify</span>
-                  </button>
+                  <input
+                    type="text"
+                    value={selfName}
+                    onChange={(e) => setSelfName(e.target.value)}
+                    placeholder="Display name"
+                    className="rounded-xl bg-[#17181f] px-2.5 py-1.5 text-xs text-white focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
                 </div>
-              )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveSelf()}
+                  className="mt-1.5 flex w-full cursor-pointer items-center justify-center rounded-xl bg-white/[0.1] py-1.5 text-[11px] font-bold text-white transition hover:bg-white/[0.16] disabled:opacity-45"
+                >
+                  Save Local Handle
+                </button>
+              </div>
+
+              <div className="border-t border-white/[0.08] pt-2">
+                <p className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Create Local Offline Account
+                </p>
+                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={regHandle}
+                    onChange={(e) => setRegHandle(e.target.value)}
+                    placeholder="@local_handle"
+                    className="font-mono-axiom rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                  <input
+                    type="text"
+                    value={regDisplayName}
+                    onChange={(e) => setRegDisplayName(e.target.value)}
+                    placeholder="Display Name"
+                    className="rounded-xl bg-[#17181f] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={!daemonOnline || !regHandle.trim() || accountBusy}
+                  onClick={() => void handleRegisterLocalAccount()}
+                  className="mt-1.5 flex w-full cursor-pointer items-center justify-center rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {accountBusy ? 'Creating…' : 'Create Local Account'}
+                </button>
+              </div>
             </div>
           )}
         </section>
 
-        {/* Own Identity + Invite Card */}
+        {/* 1-Step 6-Digit Email Code (Permanent ID & Handle) via OpenDKG Auth */}
         <section
           className="rounded-2xl p-3"
           style={{
             background: '#17181f',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-          }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span
-              className="font-mono-axiom rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-[0.14em]"
-              style={{ color: modeTheme.accentHex, borderColor: `${modeTheme.accentHex}55` }}
-            >
-              NO EMAIL REQUIRED · LOCAL DKG IDENTITY
-            </span>
-            {selfIdentity.emailVerified && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                <BadgeCheck size={11} />
-                <span>Verified</span>
-              </span>
-            )}
-          </div>
-          <h3 className="mt-1.5 text-xs font-bold text-white">Your DKG Identity</h3>
-
-          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#111216] px-2.5 py-1.5">
-            <div className="min-w-0">
-              <p className="text-[9px] font-semibold uppercase tracking-wider text-slate-500">
-                Your DKG ID
-              </p>
-              <p className="font-mono-axiom truncate text-[11px] text-slate-100">
-                {selfIdentity.actorId}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleCopyId()}
-              aria-label="Copy DKG ID"
-              title="Copy DKG ID"
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-1 text-[10px] font-bold text-slate-200 hover:text-white"
-            >
-              {copiedId ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
-              <span>{copiedId ? 'Copied!' : 'Copy ID'}</span>
-            </button>
-          </div>
-
-          <div className="mt-2 grid grid-cols-2 gap-2">
-            <input
-              type="text"
-              value={selfHandle}
-              onChange={(e) => setSelfHandle(e.target.value)}
-              placeholder="@owner"
-              className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white focus:outline-none"
-              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-            />
-            <input
-              type="text"
-              value={selfName}
-              onChange={(e) => setSelfName(e.target.value)}
-              placeholder="Display name"
-              className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white focus:outline-none"
-              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-            />
-          </div>
-
-          <div className="mt-2 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyInvite()}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white"
-            >
-              {copiedCard ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-              <span>{copiedCard ? 'Copied dkgmini://actor/...' : 'Copy Invite Card'}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleSaveSelf()}
-              className="cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-40"
-              style={{
-                background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-              }}
-            >
-              Save DKG Identity
-            </button>
-          </div>
-        </section>
-
-        {/* Top Card: Verify Handle via Email OTP */}
-        <section
-          className="rounded-2xl p-3"
-          style={{
-            background: '#17181f',
-            border: `1px solid ${selfIdentity.emailVerified ? 'rgba(52, 211, 153, 0.35)' : `${modeTheme.accentHex}45`}`,
+            border: `1px solid ${
+              isEmailVerified && isSignedIn ? 'rgba(52, 211, 153, 0.3)' : `${modeTheme.accentHex}50`
+            }`,
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <ShieldCheck
                 size={14}
-                className={selfIdentity.emailVerified ? 'text-emerald-400' : undefined}
-                style={!selfIdentity.emailVerified ? { color: modeTheme.accentHex } : undefined}
+                className={isEmailVerified && isSignedIn ? 'text-emerald-400' : undefined}
+                style={
+                  !(isEmailVerified && isSignedIn) ? { color: modeTheme.accentHex } : undefined
+                }
               />
               <span className="font-mono-axiom text-[10px] font-bold uppercase tracking-wider text-white">
-                Optional: Verify Email for Verified Badge
+                6-Digit Email Code (Permanent ID &amp; Handle)
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setOtpOpen((o) => !o)}
-              aria-expanded={otpOpen}
-              aria-label={otpOpen ? 'Collapse email verification' : 'Expand email verification'}
-              className="cursor-pointer rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
-            >
-              {otpOpen ? 'Hide' : 'Show'}
-            </button>
-          </div>
-
-          {otpOpen && (
-            <div>
-          <p className="mt-2 text-[10px] leading-relaxed text-slate-400">
-            Your DKG Identity works fully without email. Email is only needed for the optional
-            Verified badge.
-          </p>
-          {!emailConnected && (
-            <div className="mt-2 rounded-xl border border-amber-400/35 bg-amber-500/12 p-2.5">
-              <p className="text-[10px] text-amber-200/90">
-                No email account is connected yet, so a 6-digit code cannot be delivered. You can
-                skip this entirely.
-              </p>
+            {isEmailVerified && isSignedIn && (
               <button
                 type="button"
-                onClick={onOpenRealEmailTab}
-                className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100"
+                onClick={() => setOtpPanelOpen((o) => !o)}
+                className="cursor-pointer rounded-lg px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
               >
-                <Mail size={12} />
-                <span>Connect Google / Microsoft / SMTP in Mail Tab</span>
+                {otpPanelOpen ? 'Hide' : 'Switch / Add Email'}
               </button>
-            </div>
-          )}
-          {selfIdentity.emailVerified && selfIdentity.email && (
-            <div className="mt-2 rounded-xl bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-200 border border-emerald-500/20">
-              <p className="font-semibold">
-                {selfIdentity.handle} · {selfIdentity.email}
-              </p>
-              <p className="font-mono-axiom text-[9px] text-emerald-300/80">
-                App ID: {selfIdentity.actorId}
-              </p>
-            </div>
-          )}
-
-          {/* Step 1: Email + @handle + Display Name */}
-          <div className="mt-2.5 space-y-1.5">
-            <input
-              type="email"
-              value={otpEmail}
-              onChange={(e) => setOtpEmail(e.target.value)}
-              placeholder="your@email.com"
-              className="w-full rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
-              style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-            />
-            <div className="grid grid-cols-2 gap-1.5">
-              <input
-                type="text"
-                value={otpHandle}
-                onChange={(e) => setOtpHandle(e.target.value)}
-                placeholder="@handle"
-                className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-              <input
-                type="text"
-                value={otpDisplayName}
-                onChange={(e) => setOtpDisplayName(e.target.value)}
-                placeholder="Display Name"
-                className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
-              />
-            </div>
-
-            <button
-              type="button"
-              disabled={otpRequestBusy || otpVerifyBusy || !otpEmail.trim()}
-              onClick={() => void handleRequestOtp()}
-              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Mail size={12} />
-              <span>{otpRequestBusy ? 'Sending…' : 'Send Code to Email'}</span>
-            </button>
+            )}
           </div>
 
-          {/* SMTP Required Callout */}
-          {otpChallenge?.delivery === 'smtp_required' && (
-            <div className="mt-2.5 rounded-xl border border-amber-400/35 bg-amber-500/12 p-2.5">
-              <p className="text-[11px] font-semibold text-amber-200">
-                Email account needed to deliver your 6-digit code
+          {otpPanelOpen && (
+            <div className="mt-2 space-y-2">
+              <p className="text-[10px] leading-relaxed text-slate-400">
+                Works with any email (Gmail, Outlook, Proton, iCloud, company email) via{' '}
+                <span className="font-mono-axiom text-slate-200">auth.opendkg.org</span>. Binds a
+                permanent <span className="font-mono-axiom text-slate-200">@handle</span> &amp;{' '}
+                <span className="font-mono-axiom text-slate-200">dkgm_u_...</span> ID to your email.
               </p>
-              <p className="mt-0.5 text-[10px] text-amber-200/80">
-                {otpChallenge.message}
-              </p>
-              <button
-                type="button"
-                onClick={onOpenRealEmailTab}
-                className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100"
-              >
-                <Mail size={12} />
-                <span>Connect Email in Mail Tab</span>
-              </button>
-            </div>
-          )}
 
-          {/* Step 2: Enter 6-digit code */}
-          {otpChallenge?.delivery === 'smtp' && (
-            <div className="mt-2.5 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
-              <p className="text-[11px] font-semibold text-white">
-                Code sent to {otpChallenge.email}
-              </p>
-              <p className="mt-0.5 text-[10px] text-slate-400">
-                {otpChallenge.message}
-              </p>
-              <div className="mt-2 flex items-center gap-1.5">
+              {/* Step 1: Email + optional @handle & Display Name */}
+              <div className="space-y-1.5">
                 <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
-                  placeholder="6-digit code"
-                  className="font-mono-axiom flex-1 rounded-xl bg-[#17181f] px-3 py-1.5 text-center text-sm font-bold tracking-[0.35em] text-white placeholder:text-xs placeholder:tracking-normal placeholder:font-normal placeholder:text-slate-500 focus:outline-none"
-                  style={{ border: `1px solid ${modeTheme.accentHex}66` }}
+                  type="email"
+                  value={otpEmail}
+                  onChange={(e) => {
+                    setOtpEmail(e.target.value);
+                    setErrorMsg(null);
+                  }}
+                  placeholder="you@domain.com (any email provider)"
+                  className="w-full rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
                 />
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={otpHandle}
+                    onChange={(e) => {
+                      setOtpHandle(e.target.value);
+                      setErrorMsg(null);
+                    }}
+                    placeholder="@handle (optional for new)"
+                    className="font-mono-axiom rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                  <input
+                    type="text"
+                    value={otpDisplayName}
+                    onChange={(e) => setOtpDisplayName(e.target.value)}
+                    placeholder="Display Name (optional)"
+                    className="rounded-xl bg-[#111216] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
+                  />
+                </div>
+
+                {/* Live @handle check hint */}
+                {otpHandle.trim().length > 0 && (
+                  <p
+                    className={cn(
+                      'font-mono-axiom text-[10px]',
+                      handleCheck.checking
+                        ? 'text-slate-400'
+                        : handleCheck.result?.valid && handleCheck.result?.available
+                          ? 'text-emerald-300'
+                          : 'text-rose-300',
+                    )}
+                  >
+                    {handleCheck.checking
+                      ? `Checking ${handleCheck.handle}…`
+                      : handleCheck.result?.valid && handleCheck.result?.available
+                        ? `${handleCheck.result.normalizedHandle} is available`
+                        : handleCheck.result?.reason ??
+                          `${handleCheck.handle} is already taken — choose another @handle`}
+                  </p>
+                )}
+
                 <button
                   type="button"
-                  disabled={otpVerifyBusy || otpCode.length !== 6}
-                  onClick={() => void handleVerifyOtp()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={otpRequestBusy || otpVerifyBusy || !otpEmail.trim() || !daemonOnline}
+                  onClick={() => void handleRequestOtp()}
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{
+                    background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                  }}
                 >
-                  <KeyRound size={12} />
-                  <span>{otpVerifyBusy ? 'Verifying…' : 'Confirm Code'}</span>
+                  {otpRequestBusy ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Mail size={12} />
+                  )}
+                  <span>{otpRequestBusy ? 'Sending 6-Digit Code…' : 'Send 6-Digit Code'}</span>
                 </button>
               </div>
-            </div>
-          )}
+
+              {/* Step 2: Enter 6-digit code */}
+              {otpChallenge && (
+                <div className="space-y-2 rounded-xl border border-white/[0.1] bg-[#111216] p-2.5">
+                  <div>
+                    {otpChallenge.mode === 'login' ? (
+                      <p className="text-[11px] font-semibold text-emerald-300">
+                        Welcome back! Sending a 6-digit code to restore your permanent handle (
+                        {otpChallenge.existingHandle ?? otpChallenge.email}).
+                      </p>
+                    ) : (
+                      <p className="text-[11px] font-semibold text-white">
+                        6-digit code sent to {otpChallenge.email}
+                      </p>
+                    )}
+                    <p className="mt-0.5 text-[10px] text-slate-400">{otpChallenge.message}</p>
+                    {otpChallenge.delivery === 'local_dev' && otpChallenge.devCode && (
+                      <p className="font-mono-axiom mt-1 inline-block rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-200">
+                        Local test mode · devCode prefilled
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                      placeholder="6-digit code"
+                      className="font-mono-axiom flex-1 rounded-xl bg-[#17181f] px-3 py-1.5 text-center text-sm font-bold tracking-[0.35em] text-white placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-500 focus:outline-none"
+                      style={{ border: `1px solid ${modeTheme.accentHex}66` }}
+                    />
+                    <button
+                      type="button"
+                      disabled={otpVerifyBusy || otpCode.length !== 6 || !daemonOnline}
+                      onClick={() => void handleVerifyOtp()}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {otpVerifyBusy ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <KeyRound size={12} />
+                      )}
+                      <span>{otpVerifyBusy ? 'Verifying…' : 'Verify & Sign In'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -1531,7 +1189,7 @@ export function IdentityDrawer({
           </div>
         </section>
 
-        {/* Add Friend / Agent by Email, @handle, or Invite Card */}
+        {/* Add Friend / Agent by Email, @handle, or Invite Card / Raw DKG ID */}
         <section
           className="rounded-2xl p-3"
           style={{
@@ -1546,7 +1204,7 @@ export function IdentityDrawer({
           </div>
 
           {/* Method selector pills */}
-          <div className="mt-2 grid grid-cols-3 gap-1 rounded-xl bg-[#111216] p-1 border border-white/[0.08]">
+          <div className="mt-2 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.08] bg-[#111216] p-1">
             {(
               [
                 { id: 'email', label: 'By Email' },
@@ -1702,7 +1360,9 @@ export function IdentityDrawer({
 
               {decodedPreview && (
                 <p
-                  className={`mt-1 text-[10px] ${decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'}`}
+                  className={`mt-1 text-[10px] ${
+                    decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
                 >
                   {decodedPreview.ok
                     ? `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
@@ -1719,7 +1379,9 @@ export function IdentityDrawer({
                 key={c.actorId}
                 className={cn(
                   'flex items-center justify-between rounded-xl px-2.5 py-1.5',
-                  c.blocked ? 'border border-rose-400/25 bg-rose-500/[0.06] opacity-80' : 'bg-[#111216]',
+                  c.blocked
+                    ? 'border border-rose-400/25 bg-rose-500/[0.06] opacity-80'
+                    : 'bg-[#111216]',
                 )}
               >
                 <div className="flex min-w-0 items-center gap-2">
