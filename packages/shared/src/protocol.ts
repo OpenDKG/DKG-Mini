@@ -363,6 +363,9 @@ export type ReorderItemsRequest = z.infer<typeof ReorderItemsRequestSchema>;
 export const EmailProviderPresetSchema = z.enum(['gmail', 'outlook', 'icloud', 'custom']);
 export type EmailProviderPreset = z.infer<typeof EmailProviderPresetSchema>;
 
+export const OAuthEmailProviderSchema = z.enum(['google', 'microsoft']);
+export type OAuthEmailProvider = z.infer<typeof OAuthEmailProviderSchema>;
+
 export const EmailAccountStatusSchema = z.object({
   connected: z.boolean(),
   email: z.string().email().optional(),
@@ -373,8 +376,32 @@ export const EmailAccountStatusSchema = z.object({
   smtpPort: z.number().int().optional(),
   lastSyncAt: z.string().optional(),
   lastError: z.string().optional(),
+  authMethod: z.enum(['password', 'oauth2']).optional(),
+  oauthProvider: OAuthEmailProviderSchema.optional(),
 });
 export type EmailAccountStatus = z.infer<typeof EmailAccountStatusSchema>;
+
+export const OAuthStartRequestSchema = z.object({
+  provider: OAuthEmailProviderSchema,
+  clientId: z.string().trim().min(4).max(256).optional(),
+  clientSecret: z.string().trim().max(256).optional(),
+  openBrowser: z.boolean().optional(),
+});
+export type OAuthStartRequest = z.infer<typeof OAuthStartRequestSchema>;
+
+export const OAuthProviderStatusSchema = z.object({
+  configured: z.boolean(),
+  clientIdConfigured: z.boolean(),
+  redirectUri: z.string(),
+  setupHint: z.string(),
+});
+export type OAuthProviderStatus = z.infer<typeof OAuthProviderStatusSchema>;
+
+export const OAuthCapabilitiesSchema = z.object({
+  google: OAuthProviderStatusSchema,
+  microsoft: OAuthProviderStatusSchema,
+});
+export type OAuthCapabilities = z.infer<typeof OAuthCapabilitiesSchema>;
 
 export const EmailMessageSchema = z.object({
   id: z.string().min(1),

@@ -136,3 +136,15 @@ export function decodeInviteCard(uri: string): ActorInviteCardPayload {
   }
   return payload;
 }
+
+export const RAW_DKG_ACTOR_ID_REGEX = /^dkgm_(u|a)_[a-z0-9_-]{6,64}$/i;
+
+export function parseRawDkgActorId(
+  raw: string,
+): { valid: true; actorId: string; kind: ActorKind } | { valid: false } {
+  const trimmed = (raw ?? '').trim();
+  if (!RAW_DKG_ACTOR_ID_REGEX.test(trimmed)) return { valid: false };
+  const kind: ActorKind = trimmed.slice(5, 6).toLowerCase() === 'a' ? 'agent' : 'human';
+  const actorId = `dkgm_${kind === 'agent' ? 'a' : 'u'}_${trimmed.slice(7)}`;
+  return { valid: true, actorId, kind };
+}
