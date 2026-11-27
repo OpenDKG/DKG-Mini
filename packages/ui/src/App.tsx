@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BellRing,
+  Camera,
   Check,
   CircleDot,
   EyeOff,
@@ -67,6 +68,7 @@ import {
   stopReminderAlarmLoop,
 } from './lib/sound';
 import {
+  captureTauriScreenPng,
   hideTauriToTray,
   isTauriRuntime,
   listenTauriDockSideChanged,
@@ -78,6 +80,7 @@ import {
   setTauriDockSide,
   setTauriWindowMode,
   startTauriWindowDrag,
+  writeTauriClipboardText,
   type DockSide,
 } from './lib/tauri';
 import {
@@ -104,6 +107,12 @@ import { HandoffWorkspace, type HandoffLogLine } from './components/workspace/Ha
 import { IdentityDrawer } from './components/workspace/IdentityDrawer';
 import { CommandPalette } from './components/workspace/CommandPalette';
 import { SettingsModal } from './components/workspace/SettingsModal';
+import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipientPicker';
+import {
+  AreaSelectionOverlay,
+  CaptureMenuPopover,
+  type CapturePillMode,
+} from './components/capture/CaptureControls';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -186,12 +195,18 @@ export function App() {
     handle: DEFAULT_SELF.handle,
     displayName: 'Only Me',
   });
+  const [selectedRecipients, setSelectedRecipients] = useState<RecipientRef[]>([]);
   const [visibility, setVisibility] = useState<Visibility>('private');
 
   const [identityOpen, setIdentityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
+  const [captureMenuOpen, setCaptureMenuOpen] = useState(false);
+  const [capturePillMode, setCapturePillMode] = useState<CapturePillMode>('idle');
+  const [captureIncludeAudio, setCaptureIncludeAudio] = useState(false);
+  const [recordingPaused, setRecordingPaused] = useState(false);
+  const [recordingDurationSec, setRecordingDurationSec] = useState(0);
   const [windowMenuCoords, setWindowMenuCoords] = useState<{ top: number; right: number }>({
     top: 56,
     right: 16,
@@ -204,6 +219,13 @@ export function App() {
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const leaveCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
+  const expandedViaHoverRef = useRef(false);
+  const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
+  const captureBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const windowMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const windowMenuRef = useRef<HTMLDivElement | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
@@ -643,11 +665,12 @@ export function App() {
   const canHoverCollapse =
     customization.hoverExpandEnabled &&
     expanded &&
-    !pinned &&
+    (!pinned || expandedViaHoverRef.current) &&
     !isTyping &&
     !voiceActive &&
     !anyPopoverOpen &&
     !windowMenuOpen &&
+    !captureMenuOpen &&
     !draggingFileOver &&
     !dropShelfOpen &&
     !identityOpen &&
@@ -663,24 +686,38 @@ export function App() {
     }
   }, []);
 
+  const scheduleLeaveCollapse = useCallback(() => {
+    if (!canHoverCollapse) return;
+    clearLeaveCollapseTimer();
+    const delay = customization.hoverCollapseDelayMs ?? 420;
+    leaveCollapseTimerRef.current = setTimeout(() => {
+      expandedViaHoverRef.current = false;
+      setWindowMode(lastNonExpandedModeRef.current);
+    }, delay);
+  }, [canHoverCollapse, clearLeaveCollapseTimer, customization.hoverCollapseDelayMs]);
+
   useEffect(() => {
     if (!canHoverCollapse) {
       clearLeaveCollapseTimer();
+      return;
     }
-    return () => clearLeaveCollapseTimer();
-  }, [canHoverCollapse, clearLeaveCollapseTimer]);
+    const onDocMouseLeave = () => scheduleLeaveCollapse();
+    const onWindowBlur = () => scheduleLeaveCollapse();
+    document.addEventListener('mouseleave', onDocMouseLeave);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      clearLeaveCollapseTimer();
+      document.removeEventListener('mouseleave', onDocMouseLeave);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [canHoverCollapse, clearLeaveCollapseTimer, scheduleLeaveCollapse]);
 
   const handlePanelMouseEnter = () => {
     clearLeaveCollapseTimer();
   };
 
   const handlePanelMouseLeave = () => {
-    if (!canHoverCollapse) return;
-    clearLeaveCollapseTimer();
-    const delay = customization.hoverCollapseDelayMs ?? 420;
-    leaveCollapseTimerRef.current = setTimeout(() => {
-      setWindowMode(lastNonExpandedModeRef.current);
-    }, delay);
+    scheduleLeaveCollapse();
   };
 
   // Mode counts, running status & reactive CSS variables
@@ -725,26 +762,33 @@ export function App() {
     [stagedAttachments, attachedIds],
   );
 
-  const expandPanel = useCallback(() => {
-    clearLeaveCollapseTimer();
-    setWindowMode('expanded');
-    playChimeIfAllowed(playOpenChime);
-  }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
+  const expandPanel = useCallback(
+    (viaHover?: boolean) => {
+      clearLeaveCollapseTimer();
+      expandedViaHoverRef.current = Boolean(viaHover);
+      setWindowMode('expanded');
+      playChimeIfAllowed(playOpenChime);
+    },
+    [clearLeaveCollapseTimer, playChimeIfAllowed],
+  );
 
   const collapseToPill = useCallback(() => {
     clearLeaveCollapseTimer();
+    expandedViaHoverRef.current = false;
     setWindowMode('pill');
     playChimeIfAllowed(playCloseChime);
   }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
 
   const minimizeToMicro = useCallback(() => {
     clearLeaveCollapseTimer();
+    expandedViaHoverRef.current = false;
     setWindowMode('micro');
     playChimeIfAllowed(playCloseChime);
   }, [clearLeaveCollapseTimer, playChimeIfAllowed]);
 
   const handleHideToTray = useCallback(() => {
     clearLeaveCollapseTimer();
+    expandedViaHoverRef.current = false;
     if (isTauriRuntime()) {
       void hideTauriToTray();
       setWindowMode('hidden');
@@ -755,6 +799,7 @@ export function App() {
   }, [clearLeaveCollapseTimer, showBanner]);
 
   const handleTogglePin = useCallback(() => {
+    expandedViaHoverRef.current = false;
     setPinned((prev) => {
       const next = !prev;
       window.localStorage.setItem(PINNED_STORAGE_KEY, String(next));
@@ -798,6 +843,303 @@ export function App() {
     }
     showBanner('Captures folder available in desktop/daemon runtime.');
   }, [daemonOnline, showBanner]);
+
+  const captureWebDisplayFrame = useCallback(
+    async (region?: { x: number; y: number; width: number; height: number }): Promise<string | null> => {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+        return null;
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      try {
+        const video = document.createElement('video');
+        video.srcObject = stream;
+        video.muted = true;
+        await video.play();
+        await new Promise((r) => setTimeout(r, 120));
+
+        const vw = video.videoWidth || window.innerWidth;
+        const vh = video.videoHeight || window.innerHeight;
+        const canvas = document.createElement('canvas');
+
+        if (region && region.width >= 4 && region.height >= 4) {
+          const scaleX = vw / Math.max(1, window.innerWidth);
+          const scaleY = vh / Math.max(1, window.innerHeight);
+          const sx = Math.max(0, Math.round(region.x * scaleX));
+          const sy = Math.max(0, Math.round(region.y * scaleY));
+          const sw = Math.max(1, Math.min(vw - sx, Math.round(region.width * scaleX)));
+          const sh = Math.max(1, Math.min(vh - sy, Math.round(region.height * scaleY)));
+          canvas.width = sw;
+          canvas.height = sh;
+          const ctx = canvas.getContext('2d');
+          ctx?.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
+        } else {
+          canvas.width = vw;
+          canvas.height = vh;
+          const ctx = canvas.getContext('2d');
+          ctx?.drawImage(video, 0, 0, vw, vh);
+        }
+        const dataUrl = canvas.toDataURL('image/png');
+        return dataUrl.split(',')[1] ?? null;
+      } finally {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    },
+    [],
+  );
+
+  const persistCapturedAsset = useCallback(
+    async (
+      kind: 'screenshot' | 'recording',
+      mimeType: string,
+      base64Data: string,
+      fileNameHint?: string,
+    ) => {
+      const ext = kind === 'screenshot' ? 'png' : 'webm';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const name = fileNameHint ?? `dkg-${kind}-${stamp}.${ext}`;
+      if (daemonOnline) {
+        const res = await daemonApi.saveCapture({
+          name,
+          kind,
+          mimeType,
+          base64Data,
+          stageToDropShelf: true,
+        });
+        if (res.attachment) {
+          setStagedAttachments((prev) => [
+            res.attachment!,
+            ...prev.filter((a) => a.id !== res.attachment!.id),
+          ]);
+        }
+        void writeTauriClipboardText(res.path);
+        showBanner(`Saved ${res.fileName} to Captures/`);
+        return;
+      }
+      const bin = atob(base64Data);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showBanner('Captured media downloaded.');
+    },
+    [daemonOnline, showBanner],
+  );
+
+  const handleCaptureFullScreen = useCallback(async () => {
+    try {
+      if (windowMode === 'capture_overlay') {
+        const restoreMode =
+          preOverlayModeRef.current === 'capture_overlay' ? 'expanded' : preOverlayModeRef.current;
+        setWindowMode(restoreMode);
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (isTauriRuntime()) {
+        const native = await captureTauriScreenPng();
+        if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
+          void writeTauriClipboardText(native.path);
+          flashMood('happy', 1500);
+          playChimeIfAllowed(playSuccessChime);
+          showBanner(`Screenshot saved: ${native.fileName}`);
+          return;
+        }
+      }
+      const b64 = await captureWebDisplayFrame();
+      if (!b64) {
+        showBanner('Screen capture canceled or unavailable.');
+        return;
+      }
+      await persistCapturedAsset('screenshot', 'image/png', b64);
+      flashMood('happy', 1500);
+      playChimeIfAllowed(playSuccessChime);
+    } catch (err) {
+      showBanner(err instanceof Error ? err.message : 'Screenshot failed');
+    }
+  }, [
+    captureWebDisplayFrame,
+    flashMood,
+    persistCapturedAsset,
+    playChimeIfAllowed,
+    showBanner,
+    windowMode,
+  ]);
+
+  const handleStartAreaSelection = useCallback(() => {
+    preOverlayModeRef.current = windowMode === 'capture_overlay' ? 'expanded' : windowMode;
+    setCaptureMenuOpen(false);
+    setWindowMode('capture_overlay');
+  }, [windowMode]);
+
+  const handleCancelAreaSelection = useCallback(() => {
+    const restoreMode =
+      preOverlayModeRef.current === 'capture_overlay' ? 'expanded' : preOverlayModeRef.current;
+    setWindowMode(restoreMode);
+  }, []);
+
+  const handleCaptureRegion = useCallback(
+    async (region: { x: number; y: number; width: number; height: number }) => {
+      handleCancelAreaSelection();
+      await new Promise((r) => setTimeout(r, 160));
+      try {
+        if (isTauriRuntime()) {
+          const dpr = window.devicePixelRatio || 1;
+          const native = await captureTauriScreenPng({
+            x: Math.round(region.x * dpr),
+            y: Math.round(region.y * dpr),
+            width: Math.max(1, Math.round(region.width * dpr)),
+            height: Math.max(1, Math.round(region.height * dpr)),
+          });
+          if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
+            void writeTauriClipboardText(native.path);
+            flashMood('happy', 1500);
+            playChimeIfAllowed(playSuccessChime);
+            showBanner(`Area screenshot saved: ${native.fileName}`);
+            return;
+          }
+        }
+        const b64 = await captureWebDisplayFrame(region);
+        if (!b64) {
+          showBanner('Area capture canceled.');
+          return;
+        }
+        await persistCapturedAsset('screenshot', 'image/png', b64);
+        flashMood('happy', 1500);
+        playChimeIfAllowed(playSuccessChime);
+      } catch (err) {
+        showBanner(err instanceof Error ? err.message : 'Area capture failed');
+      }
+    },
+    [
+      captureWebDisplayFrame,
+      flashMood,
+      handleCancelAreaSelection,
+      persistCapturedAsset,
+      playChimeIfAllowed,
+      showBanner,
+    ],
+  );
+
+  const handleStopScreenRecording = useCallback(() => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+  }, []);
+
+  const handleTogglePauseRecording = useCallback(() => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') return;
+    if (recorder.state === 'paused') {
+      recorder.resume();
+      setRecordingPaused(false);
+    } else if (recorder.state === 'recording') {
+      recorder.pause();
+      setRecordingPaused(true);
+    }
+  }, []);
+
+  const handleStartScreenRecording = useCallback(async () => {
+    if (mediaRecorderRef.current) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+      showBanner('Screen recording is not supported in this runtime.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: captureIncludeAudio,
+      });
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+        ? 'video/webm;codecs=vp9'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+          ? 'video/webm;codecs=vp8'
+          : 'video/webm';
+      const recorder = new MediaRecorder(stream, { mimeType });
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      recChunksRef.current = [];
+      setRecordingDurationSec(0);
+      setRecordingPaused(false);
+      setCapturePillMode('recording');
+      setWindowMode('pill');
+
+      recTimerRef.current = setInterval(() => {
+        setRecordingDurationSec((sec) =>
+          mediaRecorderRef.current?.state === 'recording' ? sec + 1 : sec,
+        );
+      }, 1000);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        const chunks = recChunksRef.current;
+        recChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        mediaStreamRef.current = null;
+        setCapturePillMode('idle');
+        setRecordingPaused(false);
+        expandPanel(false);
+
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mimeType });
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const b64 = result.split(',')[1];
+            if (b64) {
+              void persistCapturedAsset('recording', mimeType, b64);
+              flashMood('happy', 1600);
+              playChimeIfAllowed(playSuccessChime);
+            }
+          };
+          reader.readAsDataURL(blob);
+        }
+      };
+
+      stream.getVideoTracks()[0]?.addEventListener('ended', handleStopScreenRecording);
+      recorder.start(500);
+    } catch (err) {
+      mediaRecorderRef.current = null;
+      mediaStreamRef.current = null;
+      setCapturePillMode('idle');
+      showBanner(err instanceof Error ? err.message : 'Screen recording canceled.');
+    }
+  }, [
+    captureIncludeAudio,
+    expandPanel,
+    flashMood,
+    handleStopScreenRecording,
+    persistCapturedAsset,
+    playChimeIfAllowed,
+    showBanner,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (recTimerRef.current) clearInterval(recTimerRef.current);
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   const handleClearHistory = useCallback(
     async (target: string): Promise<number> => {
@@ -863,18 +1205,37 @@ export function App() {
     }
   };
 
+  const resolveTargetPatch = (target?: TeamRecipientPickerValue) => {
+    const nextVisibility = target?.visibility ?? visibility;
+    const nextRecipients =
+      target?.recipients && target.recipients.length > 0
+        ? target.recipients
+        : selectedRecipients.length > 0
+          ? selectedRecipients
+          : [selectedRecipient];
+    return {
+      visibility: nextVisibility,
+      recipient: nextRecipients[0] ?? selectedRecipient,
+      recipients: nextRecipients,
+    };
+  };
+
   // Magic Input Submit -> Parse Intent + optional Staged Attachments
   const handleMagicSubmit = async (text: string) => {
     setSubmitting(true);
     setBotMood('thinking');
     const attachmentsToSend = attachedFiles.length > 0 ? attachedFiles : undefined;
+    const effectiveRecipients =
+      selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient];
+    const primaryRecipient = effectiveRecipients[0] ?? selectedRecipient;
     try {
       if (daemonOnline) {
         if (attachmentsToSend) {
           const parsedRes = await daemonApi.parseIntent({
             text,
             preferredMode: activeMode,
-            recipient: selectedRecipient,
+            recipient: primaryRecipient,
+            recipients: effectiveRecipients,
             visibility,
             autoSave: false,
           });
@@ -883,7 +1244,8 @@ export function App() {
             title: parsedRes.parsed.title,
             body: parsedRes.parsed.body,
             dueAt: parsedRes.parsed.dueAt,
-            recipient: selectedRecipient,
+            recipient: primaryRecipient,
+            recipients: effectiveRecipients,
             targetAgent: parsedRes.parsed.targetAgent,
             checklist: parsedRes.parsed.checklist,
             sticky: parsedRes.parsed.stickyColor
@@ -901,7 +1263,8 @@ export function App() {
           const res = await daemonApi.parseIntent({
             text,
             preferredMode: activeMode,
-            recipient: selectedRecipient,
+            recipient: primaryRecipient,
+            recipients: effectiveRecipients,
             visibility,
             autoSave: true,
           });
@@ -929,7 +1292,8 @@ export function App() {
           senderId: selfIdentity.actorId,
           senderHandle: selfIdentity.handle,
           senderKind: 'human',
-          recipient: selectedRecipient,
+          recipient: primaryRecipient,
+          recipients: effectiveRecipients,
           attachments: attachmentsToSend,
           status: 'active',
           visibility,
@@ -967,13 +1331,15 @@ export function App() {
     mode: WorkspaceMode,
     partial: Partial<WorkspaceItem> & { title: string; body?: string },
   ) => {
+    const fallbackRecipient = partial.recipient ?? partial.recipients?.[0] ?? selectedRecipient;
     if (daemonOnline) {
       const created = await daemonApi.createItem({
         mode,
         title: partial.title,
         body: partial.body ?? '',
         dueAt: partial.dueAt,
-        recipient: partial.recipient,
+        recipient: fallbackRecipient,
+        recipients: partial.recipients,
         checklist: partial.checklist,
         sticky: partial.sticky,
         handoff: partial.handoff,
@@ -994,7 +1360,8 @@ export function App() {
       senderId: selfIdentity.actorId,
       senderHandle: selfIdentity.handle,
       senderKind: 'human',
-      recipient: partial.recipient ?? selectedRecipient,
+      recipient: fallbackRecipient,
+      recipients: partial.recipients,
       checklist: partial.checklist,
       sticky: partial.sticky,
       handoff: partial.handoff,
@@ -1024,20 +1391,29 @@ export function App() {
             : i,
         ),
       );
+      showBanner('Anchored in Verifiable Memory (preview)');
       flashMood('happy', 1800);
       playChimeIfAllowed(playSuccessChime);
       return;
     }
-    const res = await daemonApi.anchorItemVm(id);
-    if (res.item) {
-      setItems((prev) => prev.map((i) => (i.id === id ? res.item! : i)));
-    } else if (res.ual) {
-      setItems((prev) =>
-        prev.map((i) => (i.id === id ? { ...i, dkgUal: res.ual, visibility: 'verifiable_vm' } : i)),
-      );
+    showBanner('Anchoring to Verifiable Memory…');
+    try {
+      const res = await daemonApi.anchorItemVm(id);
+      if (res.item) {
+        setItems((prev) => prev.map((i) => (i.id === id ? res.item! : i)));
+      } else if (res.ual) {
+        setItems((prev) =>
+          prev.map((i) => (i.id === id ? { ...i, dkgUal: res.ual, visibility: 'verifiable_vm' } : i)),
+        );
+      }
+      showBanner('Anchored in Verifiable Memory');
+      flashMood('happy', 1800);
+      playChimeIfAllowed(playSuccessChime);
+    } catch (err) {
+      flashMood('error', 2400);
+      playChimeIfAllowed(playErrorChime);
+      showBanner(`VM anchor failed: ${err instanceof Error ? err.message : 'DKG node unavailable'}`);
     }
-    flashMood('happy', 1800);
-    playChimeIfAllowed(playSuccessChime);
   };
 
   const handleUpdateSticky = async (id: string, sticky: StickyMeta) => {
@@ -1048,37 +1424,59 @@ export function App() {
     }
   };
 
-  const handleQuickSticky = async (color: StickyColor) => {
+  const handleQuickSticky = async (color: StickyColor, target?: TeamRecipientPickerValue) => {
     playChimeIfAllowed(playSendChime);
     await createLocalOrDaemonItem('sticky', {
       title: 'Quick Sticky',
       body: 'Pinned to Cozy Board',
       sticky: { color, pinned: false },
+      ...resolveTargetPatch(target),
     });
     flashMood('happy', 1400);
   };
 
-  const handleCreateAiSticky = async (title: string, body: string, color: StickyColor) => {
+  const handleCreateAiSticky = async (
+    title: string,
+    body: string,
+    color: StickyColor,
+    target?: TeamRecipientPickerValue,
+  ) => {
     playChimeIfAllowed(playSendChime);
     await createLocalOrDaemonItem('sticky', {
       title,
       body,
       sticky: { color, pinned: false },
+      ...resolveTargetPatch(target),
     });
     flashMood('happy', 1400);
     playChimeIfAllowed(playSuccessChime);
   };
 
-  const handleCreateNote = async (title: string, body: string) => {
+  const handleCreateNote = async (
+    title: string,
+    body: string,
+    target?: TeamRecipientPickerValue,
+  ) => {
     playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('note', { title, body });
+    await createLocalOrDaemonItem('note', {
+      title,
+      body,
+      ...resolveTargetPatch(target),
+    });
     flashMood('happy', 1500);
     playChimeIfAllowed(playSuccessChime);
   };
 
   const handleUpdateItemText = async (
     id: string,
-    patch: { title?: string; body?: string },
+    patch: {
+      title?: string;
+      body?: string;
+      checklist?: ChecklistStep[];
+      recipient?: RecipientRef;
+      recipients?: RecipientRef[];
+      visibility?: Visibility;
+    },
   ) => {
     setItems((prev) =>
       prev.map((i) =>
@@ -1087,6 +1485,10 @@ export function App() {
               ...i,
               ...(patch.title !== undefined ? { title: patch.title } : {}),
               ...(patch.body !== undefined ? { body: patch.body } : {}),
+              ...(patch.checklist !== undefined ? { checklist: patch.checklist } : {}),
+              ...(patch.recipient !== undefined ? { recipient: patch.recipient } : {}),
+              ...(patch.recipients !== undefined ? { recipients: patch.recipients } : {}),
+              ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
               updatedAt: new Date().toISOString(),
             }
           : i,
@@ -1103,9 +1505,15 @@ export function App() {
     title: string,
     body: string,
     checklist: ChecklistStep[],
+    target?: TeamRecipientPickerValue,
   ) => {
     playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('plan', { title, body, checklist });
+    await createLocalOrDaemonItem('plan', {
+      title,
+      body,
+      checklist,
+      ...resolveTargetPatch(target),
+    });
     flashMood('happy', 1500);
     playChimeIfAllowed(playSuccessChime);
   };
@@ -1118,9 +1526,18 @@ export function App() {
     }
   };
 
-  const handleCreateReminder = async (title: string, dueAt: string) => {
+  const handleCreateReminder = async (
+    title: string,
+    dueAt: string,
+    target?: TeamRecipientPickerValue,
+  ) => {
     playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('reminder', { title, body: title, dueAt });
+    await createLocalOrDaemonItem('reminder', {
+      title,
+      body: title,
+      dueAt,
+      ...resolveTargetPatch(target),
+    });
     flashMood('happy', 1600);
     playChimeIfAllowed(playSuccessChime);
   };
@@ -1250,7 +1667,37 @@ export function App() {
   const handleContextMenu = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    setContextMenu({ open: true, x: e.clientX, y: e.clientY });
+    const rawTarget = e.target as HTMLElement | null;
+    const editableTarget =
+      rawTarget instanceof HTMLInputElement || rawTarget instanceof HTMLTextAreaElement
+        ? rawTarget
+        : null;
+    let selectedText = '';
+    let selectionStart: number | undefined;
+    let selectionEnd: number | undefined;
+    if (editableTarget) {
+      selectionStart = editableTarget.selectionStart ?? undefined;
+      selectionEnd = editableTarget.selectionEnd ?? undefined;
+      if (
+        selectionStart !== undefined &&
+        selectionEnd !== undefined &&
+        selectionEnd > selectionStart
+      ) {
+        selectedText = editableTarget.value.slice(selectionStart, selectionEnd);
+      }
+    }
+    if (!selectedText) {
+      selectedText = window.getSelection()?.toString() ?? '';
+    }
+    setContextMenu({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      selectedText,
+      targetEl: editableTarget,
+      selectionStart,
+      selectionEnd,
+    });
   };
 
   const handleHeaderDragPointerDown = (e: PointerEvent<HTMLElement>) => {
@@ -1377,12 +1824,21 @@ export function App() {
           }
         >
           <AnimatePresence mode="wait">
-            {!expanded && !isFullScreenMobile ? (
+            {windowMode === 'capture_overlay' ? (
+              <AreaSelectionOverlay
+                key="area-selection-overlay"
+                open
+                accentHex={modeTheme.accentHex}
+                onCancel={handleCancelAreaSelection}
+                onCaptureRegion={(region) => void handleCaptureRegion(region)}
+                onCaptureFullScreen={() => void handleCaptureFullScreen()}
+              />
+            ) : !expanded && !isFullScreenMobile ? (
               windowMode === 'hidden' && !inTauri ? (
                 <motion.button
                   key="hidden-restore-pill"
                   type="button"
-                  onClick={expandPanel}
+                  onClick={() => expandPanel(false)}
                   className="font-mono-axiom cursor-pointer rounded-full px-3 py-1.5 text-[11px] font-bold text-[var(--text-primary)] backdrop-blur-2xl"
                   style={{
                     background: 'rgba(10, 12, 22, 0.94)',
@@ -1403,9 +1859,17 @@ export function App() {
                   dkgConnected={Boolean(dkgStatus?.connected)}
                   hasRunningHandoff={hasRunningHandoff}
                   customization={customization}
+                  capturePillMode={capturePillMode}
+                  recordingDurationSec={recordingDurationSec}
+                  recordingPaused={recordingPaused}
+                  onCaptureFull={() => void handleCaptureFullScreen()}
+                  onCaptureArea={handleStartAreaSelection}
+                  onTogglePauseRecording={handleTogglePauseRecording}
+                  onStopRecording={handleStopScreenRecording}
+                  onExitCapturePill={() => setCapturePillMode('idle')}
                   onExpand={expandPanel}
                   onDragExpand={(files) => {
-                    expandPanel();
+                    expandPanel(false);
                     setDropShelfOpen(true);
                     if (files && files.length > 0) {
                       setIncomingDropFiles(files);
@@ -1490,7 +1954,7 @@ export function App() {
                   onPointerDown={handleHeaderDragPointerDown}
                   onPointerMove={handleHeaderDragPointerMove}
                   onPointerUp={handleHeaderDragPointerUp}
-                  className="pt-safe relative z-10 flex shrink-0 cursor-grab items-center justify-between gap-2 px-3.5 pt-3 pb-2 active:cursor-grabbing"
+                  className="select-none-chrome pt-safe relative z-10 flex shrink-0 cursor-grab items-center justify-between gap-2 px-3.5 pt-3 pb-2 active:cursor-grabbing"
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
                     <PocketBot
@@ -1575,6 +2039,46 @@ export function App() {
                         <span>Pill</span>
                       </button>
                     )}
+
+                    <button
+                      ref={captureBtnRef}
+                      type="button"
+                      title="Screenshot & Screen Recorder"
+                      onClick={() => {
+                        setWindowMenuOpen(false);
+                        setCaptureMenuOpen((o) => !o);
+                      }}
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                      style={
+                        captureMenuOpen || capturePillMode !== 'idle'
+                          ? {
+                              color: modeTheme.accentHex,
+                              borderColor: `${modeTheme.accentHex}66`,
+                              background: modeTheme.softTintRgba,
+                            }
+                          : undefined
+                      }
+                    >
+                      <Camera size={13} />
+                    </button>
+
+                    <CaptureMenuPopover
+                      open={captureMenuOpen}
+                      anchorEl={captureBtnRef.current}
+                      activeMode={activeMode}
+                      capturePillMode={capturePillMode}
+                      includeAudio={captureIncludeAudio}
+                      onToggleIncludeAudio={() => setCaptureIncludeAudio((v) => !v)}
+                      onClose={() => setCaptureMenuOpen(false)}
+                      onCaptureFullScreen={() => void handleCaptureFullScreen()}
+                      onStartAreaSelection={handleStartAreaSelection}
+                      onStartScreenRecording={() => void handleStartScreenRecording()}
+                      onToggleScreenshotPill={() => {
+                        setCapturePillMode((m) => (m === 'screenshot' ? 'idle' : 'screenshot'));
+                        setWindowMode('pill');
+                      }}
+                      onOpenCapturesFolder={() => void handleOpenCaptures()}
+                    />
 
                     <button
                       type="button"
@@ -1880,16 +2384,23 @@ export function App() {
                       {activeMode === 'note' && (
                         <NoteWorkspace
                           items={modeItems}
+                          selfIdentity={selfIdentity}
+                          contacts={contacts}
+                          localAgents={localAgents}
                           daemonOnline={daemonOnline}
                           onCreateNote={handleCreateNote}
                           onUpdateNote={handleUpdateItemText}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
+                          onPopoverOpenChange={setAnyPopoverOpen}
                         />
                       )}
                       {activeMode === 'sticky' && (
                         <StickyWorkspace
                           items={modeItems}
+                          selfIdentity={selfIdentity}
+                          contacts={contacts}
+                          localAgents={localAgents}
                           daemonOnline={daemonOnline}
                           onUpdateSticky={handleUpdateSticky}
                           onUpdateStickyContent={(id, title, body) =>
@@ -1898,28 +2409,38 @@ export function App() {
                           onQuickCreate={handleQuickSticky}
                           onCreateAiSticky={handleCreateAiSticky}
                           onDelete={handleDeleteItem}
+                          onPopoverOpenChange={setAnyPopoverOpen}
                         />
                       )}
                       {activeMode === 'reminder' && (
                         <ReminderWorkspace
                           items={modeItems}
                           activeAlerts={activeAlerts}
+                          selfIdentity={selfIdentity}
+                          contacts={contacts}
+                          localAgents={localAgents}
                           daemonOnline={daemonOnline}
                           onCreateReminder={handleCreateReminder}
                           onDismissAlert={handleDismissAlert}
                           onSnoozeAlert={handleSnoozeAlert}
                           onToggleDone={handleToggleReminderDone}
                           onDelete={handleDeleteItem}
+                          onPopoverOpenChange={setAnyPopoverOpen}
                         />
                       )}
                       {activeMode === 'plan' && (
                         <PlanWorkspace
                           items={modeItems}
+                          selfIdentity={selfIdentity}
+                          contacts={contacts}
+                          localAgents={localAgents}
                           daemonOnline={daemonOnline}
                           onCreatePlan={handleCreateAiPlan}
+                          onUpdatePlan={handleUpdateItemText}
                           onUpdateChecklist={handleUpdateChecklist}
                           onAnchorVm={handleAnchorVm}
                           onDelete={handleDeleteItem}
+                          onPopoverOpenChange={setAnyPopoverOpen}
                         />
                       )}
                       {activeMode === 'message' && (
@@ -2022,6 +2543,7 @@ export function App() {
                     localAgents={localAgents}
                     contacts={contacts}
                     selectedRecipient={selectedRecipient}
+                    selectedRecipients={selectedRecipients}
                     visibility={visibility}
                     submitting={submitting}
                     customization={customization}
@@ -2044,6 +2566,7 @@ export function App() {
                     }}
                     onExecuteMicroCommand={handleExecuteMicroCommand}
                     onChangeRecipient={setSelectedRecipient}
+                    onChangeRecipients={setSelectedRecipients}
                     onChangeVisibility={setVisibility}
                     onPopoverOpenChange={setAnyPopoverOpen}
                     onTypingChange={(typing) => {

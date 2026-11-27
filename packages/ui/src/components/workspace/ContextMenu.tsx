@@ -14,13 +14,17 @@ import {
   UserCheck,
 } from 'lucide-react';
 import type { ActorIdentity, UiCustomization, WorkspaceMode } from '@dkg-mini/shared';
-import { readTauriClipboardText } from '../../lib/tauri';
+import { readTauriClipboardText, writeTauriClipboardText } from '../../lib/tauri';
 import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 
 export interface ContextMenuState {
   open: boolean;
   x: number;
   y: number;
+  selectedText?: string;
+  targetEl?: HTMLInputElement | HTMLTextAreaElement | null;
+  selectionStart?: number;
+  selectionEnd?: number;
 }
 
 interface ContextMenuProps {
@@ -74,39 +78,45 @@ export function ContextMenu({
     typeof window !== 'undefined' ? Math.max(8, Math.min(menu.y, window.innerHeight - 320)) : menu.y;
 
   const handleCopy = async () => {
-    const active = document.activeElement;
-    let text = '';
-    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-      const start = active.selectionStart ?? 0;
-      const end = active.selectionEnd ?? 0;
-      text = active.value.slice(start, end);
-    } else {
-      text = window.getSelection()?.toString() ?? '';
+    let text = menu.selectedText ?? '';
+    if (!text) {
+      const target = menu.targetEl ?? document.activeElement;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        const start = menu.selectionStart ?? target.selectionStart ?? 0;
+        const end = menu.selectionEnd ?? target.selectionEnd ?? 0;
+        text = target.value.slice(start, end);
+      } else {
+        text = window.getSelection()?.toString() ?? '';
+      }
     }
+
     if (text) {
-      await navigator.clipboard?.writeText(text).catch(() => {});
+      const ok = await writeTauriClipboardText(text);
+      onStatusToast?.(ok ? 'Copied selected text' : 'Clipboard copy failed');
     } else {
-      document.execCommand?.('copy');
+      const copied = document.execCommand?.('copy');
+      onStatusToast?.(copied ? 'Copied selection' : 'Select text first to copy');
     }
     onClose();
   };
 
   const handleCut = async () => {
-    const active = document.activeElement;
-    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-      const start = active.selectionStart ?? 0;
-      const end = active.selectionEnd ?? 0;
+    const target = menu.targetEl ?? document.activeElement;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+      const start = menu.selectionStart ?? target.selectionStart ?? 0;
+      const end = menu.selectionEnd ?? target.selectionEnd ?? 0;
       if (end > start) {
-        const selected = active.value.slice(start, end);
-        await navigator.clipboard?.writeText(selected).catch(() => {});
-        const next = active.value.slice(0, start) + active.value.slice(end);
+        const selected = target.value.slice(start, end);
+        await writeTauriClipboardText(selected);
+        const next = target.value.slice(0, start) + target.value.slice(end);
         const setter = Object.getOwnPropertyDescriptor(
-          Object.getPrototypeOf(active),
+          Object.getPrototypeOf(target),
           'value',
         )?.set;
-        setter?.call(active, next);
-        active.dispatchEvent(new Event('input', { bubbles: true }));
-        active.setSelectionRange(start, start);
+        setter?.call(target, next);
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.setSelectionRange(start, start);
+        onStatusToast?.('Cut selected text');
       }
     } else {
       document.execCommand?.('cut');
@@ -116,19 +126,20 @@ export function ContextMenu({
 
   const handlePaste = async () => {
     const clip = await readTauriClipboardText();
-    const active = document.activeElement;
-    if (clip && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) {
-      const start = active.selectionStart ?? active.value.length;
-      const end = active.selectionEnd ?? active.value.length;
-      const next = active.value.slice(0, start) + clip + active.value.slice(end);
+    const target = menu.targetEl ?? document.activeElement;
+    if (clip && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+      const start = menu.selectionStart ?? target.selectionStart ?? target.value.length;
+      const end = menu.selectionEnd ?? target.selectionEnd ?? target.value.length;
+      const next = target.value.slice(0, start) + clip + target.value.slice(end);
       const setter = Object.getOwnPropertyDescriptor(
-        Object.getPrototypeOf(active),
+        Object.getPrototypeOf(target),
         'value',
       )?.set;
-      setter?.call(active, next);
-      active.dispatchEvent(new Event('input', { bubbles: true }));
+      setter?.call(target, next);
+      target.dispatchEvent(new Event('input', { bubbles: true }));
       const caret = start + clip.length;
-      active.setSelectionRange(caret, caret);
+      target.focus();
+      target.setSelectionRange(caret, caret);
     } else {
       document.execCommand?.('paste');
     }
@@ -136,18 +147,28 @@ export function ContextMenu({
   };
 
   const handleSelectAll = () => {
-    const active = document.activeElement;
-    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-      active.select();
+    const target = menu.targetEl ?? document.activeElement;
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+      target.focus();
+      target.select();
     } else {
-      document.execCommand?.('selectAll');
+      const sel = window.getSelection();
+      const mainEl = document.querySelector('main');
+      if (sel && mainEl) {
+        const range = document.createRange();
+        range.selectNodeContents(mainEl);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        document.execCommand?.('selectAll');
+      }
     }
     onClose();
   };
 
   const handleCopyIdentity = async () => {
     const label = `${selfIdentity.handle} (${selfIdentity.actorId})`;
-    await navigator.clipboard?.writeText(label).catch(() => {});
+    await writeTauriClipboardText(label);
     onStatusToast?.(`Copied ${label}`);
     onClose();
   };
@@ -227,6 +248,7 @@ export function ContextMenu({
             {row.dividerBefore && <div className="my-1 border-t border-white/[0.08]" />}
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={row.onClick}
               className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium text-slate-300 transition hover:bg-white/[0.07] hover:text-white"
             >

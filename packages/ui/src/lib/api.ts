@@ -397,6 +397,23 @@ export const daemonApi = {
       body: JSON.stringify({ open }),
     }),
 
+  saveCapture: (payload: {
+    name: string;
+    kind: 'screenshot' | 'recording';
+    mimeType: string;
+    base64Data: string;
+    stageToDropShelf?: boolean;
+  }) =>
+    apiFetch<{
+      path: string;
+      fileName: string;
+      sizeBytes: number;
+      attachment?: StagedAttachment;
+    }>('/api/tools/save-capture', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   // v0.3 Real Email (IMAP / SMTP)
   getMailAccount: () =>
     apiFetch<{ account?: EmailAccountStatus } & Partial<EmailAccountStatus>>('/api/mail/account').then(

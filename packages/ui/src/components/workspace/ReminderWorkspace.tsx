@@ -1,21 +1,30 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlarmClock, BellRing, Check, Clock, Plus, Trash2, Volume2 } from 'lucide-react';
-import { MODE_THEMES, type WorkspaceItem } from '@dkg-mini/shared';
+import { MODE_THEMES, type ActorIdentity, type WorkspaceItem } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { AiAssistBar } from './AiAssistBar';
+import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
 
 interface ReminderWorkspaceProps {
   items: WorkspaceItem[];
   activeAlerts: WorkspaceItem[];
+  selfIdentity: ActorIdentity;
+  contacts: ActorIdentity[];
+  localAgents: ActorIdentity[];
   daemonOnline?: boolean;
-  onCreateReminder: (title: string, dueAt: string) => Promise<void>;
+  onCreateReminder: (
+    title: string,
+    dueAt: string,
+    target?: TeamRecipientPickerValue,
+  ) => Promise<void>;
   onDismissAlert: (itemId: string) => Promise<void>;
   onSnoozeAlert: (itemId: string, minutes?: number) => Promise<void>;
   onToggleDone: (item: WorkspaceItem) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 function toLocalDatetimeInputValue(date: Date): string {
@@ -50,17 +59,27 @@ function formatCountdown(targetMs: number, nowMs: number): string {
 export function ReminderWorkspace({
   items,
   activeAlerts,
+  selfIdentity,
+  contacts,
+  localAgents,
   daemonOnline = true,
   onCreateReminder,
   onDismissAlert,
   onSnoozeAlert,
   onToggleDone,
   onDelete,
+  onPopoverOpenChange,
 }: ReminderWorkspaceProps) {
   const [title, setTitle] = useState('');
   const [dueLocal, setDueLocal] = useState(() => toLocalDatetimeInputValue(getQuickDate('5m')));
   const [submitting, setSubmitting] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [target, setTarget] = useState<TeamRecipientPickerValue>({
+    visibility: 'private',
+    recipients: [
+      { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
+    ],
+  });
   const theme = MODE_THEMES.reminder;
 
   useEffect(() => {
@@ -79,7 +98,7 @@ export function ReminderWorkspace({
     const targetDate = overrideDate ?? (dueLocal ? new Date(dueLocal) : getQuickDate('5m'));
     setSubmitting(true);
     try {
-      await onCreateReminder(cleanTitle, targetDate.toISOString());
+      await onCreateReminder(cleanTitle, targetDate.toISOString(), target);
       setTitle('');
     } finally {
       setSubmitting(false);
@@ -234,7 +253,23 @@ export function ReminderWorkspace({
           </button>
         </div>
 
-        {/* AI Smart Reminder (EN/SR natural language parser) */}
+        {/* Team SWM Multi-Select Target */}
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
+          <span className="font-mono-axiom text-[9px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+            Notify / Sync To
+          </span>
+          <TeamRecipientPicker
+            mode="reminder"
+            selfIdentity={selfIdentity}
+            contacts={contacts}
+            localAgents={localAgents}
+            value={target}
+            onChange={setTarget}
+            onPopoverOpenChange={onPopoverOpenChange}
+          />
+        </div>
+
+        {/* AI Smart Reminder (English natural language parser) */}
         <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2">
           <AiAssistBar
             mode="reminder"
@@ -242,7 +277,7 @@ export function ReminderWorkspace({
             compact
             showTone={false}
             triggerLabel="AI Smart Reminder"
-            placeholder="e.g. Remind me tomorrow at 10:00 to review PR (or 'za 15 min proveri mail')…"
+            placeholder="e.g. Remind me tomorrow at 10:00 to review PR or in 15m…"
             defaultAction="reminder"
             currentTitle={title}
             onApply={(res) => {

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type PointerEvent } from 'react';
 import { motion } from 'motion/react';
+import { Camera, Crop, Monitor, Pause, Play, Square, X } from 'lucide-react';
 import type { BotMood, UiCustomization, WorkspaceMode } from '@dkg-mini/shared';
-import { isTauriRuntime, startTauriWindowDrag, type DockSide } from '../../lib/tauri';
+import { isTauriRuntime, setTauriPillSize, startTauriWindowDrag, type DockSide } from '../../lib/tauri';
 import { getIconShapeStyle, resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { formatRecTime, type CapturePillMode } from '../capture/CaptureControls';
 import { PocketBot } from '../mascot/PocketBot';
 
 interface EdgePillProps {
@@ -15,7 +17,15 @@ interface EdgePillProps {
   dkgConnected: boolean;
   hasRunningHandoff: boolean;
   customization: UiCustomization;
-  onExpand: () => void;
+  capturePillMode?: CapturePillMode;
+  recordingDurationSec?: number;
+  recordingPaused?: boolean;
+  onCaptureFull?: () => void;
+  onCaptureArea?: () => void;
+  onTogglePauseRecording?: () => void;
+  onStopRecording?: () => void;
+  onExitCapturePill?: () => void;
+  onExpand: (viaHover?: boolean) => void;
   onDragExpand: (files?: File[]) => void;
   onPreviewDragDelta?: (dx: number, dy: number) => void;
   onContextMenu?: (e: MouseEvent) => void;
@@ -30,6 +40,14 @@ export function EdgePill({
   dkgConnected,
   hasRunningHandoff,
   customization,
+  capturePillMode = 'idle',
+  recordingDurationSec = 0,
+  recordingPaused = false,
+  onCaptureFull,
+  onCaptureArea,
+  onTogglePauseRecording,
+  onStopRecording,
+  onExitCapturePill,
   onExpand,
   onDragExpand,
   onPreviewDragDelta,
@@ -65,6 +83,15 @@ export function EdgePill({
     };
   }, []);
 
+  useEffect(() => {
+    if (isMicro) return;
+    if (capturePillMode !== 'idle') {
+      void setTauriPillSize(128, 152);
+    } else {
+      void setTauriPillSize(76, 128);
+    }
+  }, [capturePillMode, isMicro]);
+
   const clearHoverTimer = () => {
     if (hoverTimerRef.current) {
       clearTimeout(hoverTimerRef.current);
@@ -74,11 +101,11 @@ export function EdgePill({
 
   const handleMouseEnter = () => {
     setHovered(true);
-    if (customization.hoverExpandEnabled && !draggingPointer) {
+    if (customization.hoverExpandEnabled && !draggingPointer && capturePillMode === 'idle') {
       clearHoverTimer();
       const delay = customization.hoverExpandDelayMs ?? 150;
       hoverTimerRef.current = setTimeout(() => {
-        onExpand();
+        onExpand(true);
       }, delay);
     }
   };
@@ -146,7 +173,7 @@ export function EdgePill({
     }
     if (!wasDrag) {
       clearHoverTimer();
-      onExpand();
+      onExpand(false);
     }
   };
 
@@ -187,7 +214,7 @@ export function EdgePill({
         whileHover={{ scale: 1.09 }}
         whileTap={{ scale: 0.94 }}
         transition={SPRING_COZY}
-        className="group relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center overflow-visible backdrop-blur-2xl cozy-morph focus:outline-none"
+        className="select-none-chrome group relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center overflow-visible backdrop-blur-2xl cozy-morph focus:outline-none"
         style={{
           ...shapeStyle,
           background: `radial-gradient(circle at 32% 28%, ${modeTheme.accentHex}30, #111216 74%)`,
@@ -195,7 +222,6 @@ export function EdgePill({
           boxShadow: `0 8px 22px -4px rgba(0,0,0,0.75), 0 0 18px ${modeTheme.glowRgba}, inset 0 1px 0 rgba(255,255,255,0.12)`,
         }}
       >
-        {/* Live Progress Ring SVG */}
         {hasRunningHandoff && (
           <svg
             aria-hidden="true"
@@ -218,7 +244,6 @@ export function EdgePill({
           </svg>
         )}
 
-        {/* Glowing visor core with expressive mini PocketBot eyes */}
         <div
           className={cn(
             'relative flex h-[22px] w-[24px] items-center justify-center gap-1 rounded-[9px] cozy-morph',
@@ -261,6 +286,150 @@ export function EdgePill({
     );
   }
 
+  if (capturePillMode === 'recording') {
+    return (
+      <motion.div
+        onContextMenu={onContextMenu}
+        initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
+        animate={{ opacity: 1, x: 0, scale: 1 }}
+        exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
+        transition={SPRING_COZY}
+        className={cn(
+          'select-none-chrome relative flex h-[138px] w-[112px] flex-col items-center justify-between p-2.5 text-slate-100 backdrop-blur-2xl',
+          isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
+        )}
+        style={{
+          background: 'linear-gradient(165deg, #1a1218, #111216)',
+          border: '1.5px solid rgba(251, 113, 133, 0.78)',
+          boxShadow: '0 14px 32px -6px rgba(0,0,0,0.8), 0 0 22px -4px rgba(251,113,133,0.4)',
+        }}
+      >
+        <div className="flex w-full items-center justify-between gap-1">
+          <span className="flex items-center gap-1.5">
+            <span className={cn('h-2 w-2 rounded-full bg-rose-500', !recordingPaused && 'animate-pulse')} />
+            <span className="font-mono-axiom text-[10px] font-bold text-rose-200">
+              {recordingPaused ? 'PAUSED' : 'REC'}
+            </span>
+          </span>
+          <button
+            type="button"
+            title="Expand Panel"
+            onClick={() => onExpand(false)}
+            className="font-mono-axiom cursor-pointer rounded px-1 text-[9px] text-slate-400 hover:bg-white/10 hover:text-white"
+          >
+            Open
+          </button>
+        </div>
+
+        <div className="font-mono-axiom text-base font-extrabold tracking-wider text-white">
+          {formatRecTime(recordingDurationSec)}
+        </div>
+
+        <div className="flex w-full items-center gap-1">
+          <button
+            type="button"
+            title={recordingPaused ? 'Resume recording' : 'Pause recording'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePauseRecording?.();
+            }}
+            className="flex flex-1 cursor-pointer items-center justify-center rounded-lg bg-white/10 py-1.5 text-slate-200 transition hover:bg-white/20"
+          >
+            {recordingPaused ? <Play size={12} /> : <Pause size={12} />}
+          </button>
+          <button
+            type="button"
+            title="Stop recording and save WebM"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStopRecording?.();
+            }}
+            className="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-rose-500 py-1.5 text-[10px] font-bold text-slate-950 transition hover:bg-rose-400"
+          >
+            <Square size={11} className="fill-current" />
+            <span>Stop</span>
+          </button>
+        </div>
+      </motion.div>
+    );
+  }
+
+  if (capturePillMode === 'screenshot') {
+    return (
+      <motion.div
+        onContextMenu={onContextMenu}
+        initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
+        animate={{ opacity: 1, x: 0, scale: 1 }}
+        exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
+        transition={SPRING_COZY}
+        className={cn(
+          'select-none-chrome relative flex h-[138px] w-[112px] flex-col items-center justify-between p-2 text-slate-100 backdrop-blur-2xl',
+          isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
+        )}
+        style={{
+          background: `linear-gradient(165deg, #17181f, #111216), ${modeTheme.softTintRgba}`,
+          border: `1.5px solid ${modeTheme.accentHex}90`,
+          boxShadow: `0 14px 32px -6px rgba(0,0,0,0.8), 0 0 22px -4px ${modeTheme.glowRgba}`,
+        }}
+      >
+        <div className="flex w-full items-center justify-between">
+          <span
+            className="font-mono-axiom flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider"
+            style={{ color: modeTheme.accentHex }}
+          >
+            <Camera size={10} />
+            <span>Snap</span>
+          </span>
+          <button
+            type="button"
+            title="Exit Screenshot Pill"
+            onClick={(e) => {
+              e.stopPropagation();
+              onExitCapturePill?.();
+            }}
+            className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+          >
+            <X size={11} />
+          </button>
+        </div>
+
+        <div className="flex w-full flex-col gap-1">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCaptureFull?.();
+            }}
+            className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white/10 py-1.5 text-[11px] font-semibold text-white transition hover:bg-white/20"
+          >
+            <Monitor size={11} style={{ color: modeTheme.accentHex }} />
+            <span>Full</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCaptureArea?.();
+            }}
+            className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition hover:opacity-95"
+            style={{ backgroundColor: modeTheme.accentHex }}
+          >
+            <Crop size={11} />
+            <span>Area</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onExpand(false)}
+          className="font-mono-axiom w-full cursor-pointer rounded-lg py-0.5 text-center text-[9px] font-semibold text-slate-400 hover:bg-white/5 hover:text-white"
+        >
+          Expand Panel
+        </button>
+      </motion.div>
+    );
+  }
+
   return (
     <motion.button
       type="button"
@@ -282,7 +451,7 @@ export function EdgePill({
       whileTap={{ scale: 0.96 }}
       transition={SPRING_COZY}
       className={cn(
-        'group relative flex h-[108px] w-[48px] cursor-pointer flex-col items-center justify-between overflow-visible py-2.5 text-slate-100 backdrop-blur-2xl cozy-morph focus:outline-none',
+        'select-none-chrome group relative flex h-[108px] w-[48px] cursor-pointer flex-col items-center justify-between overflow-visible py-2.5 text-slate-100 backdrop-blur-2xl cozy-morph focus:outline-none',
         isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
       )}
       style={{
@@ -291,7 +460,6 @@ export function EdgePill({
         boxShadow: `0 14px 30px -6px rgba(0,0,0,0.75), 0 0 22px -4px ${modeTheme.glowRgba}, inset 0 1px 0 rgba(255,255,255,0.07)`,
       }}
     >
-      {/* Live Progress Ring SVG around Pill while any handoff has status === 'running' */}
       {hasRunningHandoff && (
         <svg
           aria-hidden="true"
@@ -315,7 +483,6 @@ export function EdgePill({
         </svg>
       )}
 
-      {/* Active mode neon edge glow strip */}
       <span
         aria-hidden="true"
         className={cn(
@@ -328,7 +495,6 @@ export function EdgePill({
         }}
       />
 
-      {/* Unread / Inbox badge */}
       {unreadCount > 0 && (
         <motion.span
           initial={{ scale: 0 }}
@@ -347,7 +513,6 @@ export function EdgePill({
         </motion.span>
       )}
 
-      {/* Top DKG status dot */}
       <div className="flex items-center gap-1">
         <span
           className={cn(
@@ -361,7 +526,6 @@ export function EdgePill({
         />
       </div>
 
-      {/* Peeking PocketBot */}
       <div className="relative flex items-center justify-center">
         <PocketBot
           mood={effectiveMood}
@@ -375,7 +539,6 @@ export function EdgePill({
         />
       </div>
 
-      {/* Mode short eyebrow */}
       <span
         className="font-mono-axiom text-[8px] font-semibold uppercase tracking-[0.14em] opacity-85"
         style={{ color: modeTheme.accentHex }}

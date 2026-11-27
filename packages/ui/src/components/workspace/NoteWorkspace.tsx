@@ -1,17 +1,36 @@
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Copy, Loader2, Search, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
-import { MODE_THEMES, type AiAssistAction, type WorkspaceItem } from '@dkg-mini/shared';
+import {
+  MODE_THEMES,
+  type ActorIdentity,
+  type AiAssistAction,
+  type RecipientRef,
+  type Visibility,
+  type WorkspaceItem,
+} from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
+import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
 
 interface NoteWorkspaceProps {
   items: WorkspaceItem[];
+  selfIdentity: ActorIdentity;
+  contacts: ActorIdentity[];
+  localAgents: ActorIdentity[];
   daemonOnline?: boolean;
-  onCreateNote?: (title: string, body: string) => Promise<void>;
-  onUpdateNote?: (id: string, patch: { title?: string; body?: string }) => Promise<void>;
+  onCreateNote?: (
+    title: string,
+    body: string,
+    target?: TeamRecipientPickerValue,
+  ) => Promise<void>;
+  onUpdateNote?: (
+    id: string,
+    patch: { title?: string; body?: string; recipient?: RecipientRef; recipients?: RecipientRef[]; visibility?: Visibility },
+  ) => Promise<void>;
   onAnchorVm: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 const NOTE_INLINE_AI_ACTIONS: Array<{
@@ -23,16 +42,19 @@ const NOTE_INLINE_AI_ACTIONS: Array<{
   { id: 'improve', label: 'Polish', action: 'improve', prompt: 'Polish clarity, grammar, and structure of this note.' },
   { id: 'shorten', label: 'Summarize', action: 'shorten', prompt: 'Summarize this note into concise key takeaways.' },
   { id: 'expand', label: 'Expand', action: 'expand', prompt: 'Expand this note with structured details and next steps.' },
-  { id: 'translate', label: 'Translate', action: 'translate', prompt: 'Translate this note between English and Serbian cleanly.' },
 ];
 
 export function NoteWorkspace({
   items,
+  selfIdentity,
+  contacts,
+  localAgents,
   daemonOnline = true,
   onCreateNote,
   onUpdateNote,
   onAnchorVm,
   onDelete,
+  onPopoverOpenChange,
 }: NoteWorkspaceProps) {
   const [query, setQuery] = useState('');
   const [anchoringId, setAnchoringId] = useState<string | null>(null);
@@ -41,6 +63,12 @@ export function NoteWorkspace({
   const [aiBusyNoteId, setAiBusyNoteId] = useState<string | null>(null);
   const [aiNoteProvider, setAiNoteProvider] = useState<Record<string, string>>({});
   const [aiNoteError, setAiNoteError] = useState<string | null>(null);
+  const [createTarget, setCreateTarget] = useState<TeamRecipientPickerValue>({
+    visibility: 'private',
+    recipients: [
+      { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
+    ],
+  });
   const theme = MODE_THEMES.note;
 
   const handleNoteAiAction = async (
@@ -110,7 +138,22 @@ export function NoteWorkspace({
         />
       </div>
 
-      {/* AI Write Note */}
+      {/* AI Write Note + Team SWM Target */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono-axiom text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
+          New Note Target
+        </span>
+        <TeamRecipientPicker
+          mode="note"
+          selfIdentity={selfIdentity}
+          contacts={contacts}
+          localAgents={localAgents}
+          value={createTarget}
+          onChange={setCreateTarget}
+          onPopoverOpenChange={onPopoverOpenChange}
+        />
+      </div>
+
       <AiAssistBar
         mode="note"
         daemonOnline={daemonOnline}
@@ -119,7 +162,7 @@ export function NoteWorkspace({
         placeholder="Describe a note, meeting summary, or thought to create…"
         onApply={async (res) => {
           if (onCreateNote) {
-            await onCreateNote(res.title || res.text.slice(0, 64), res.text);
+            await onCreateNote(res.title || res.text.slice(0, 64), res.text, createTarget);
           }
         }}
       />

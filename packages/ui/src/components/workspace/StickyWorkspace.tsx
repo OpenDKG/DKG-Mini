@@ -3,6 +3,7 @@ import { motion } from 'motion/react';
 import { Loader2, Pin, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
   STICKY_COLORS,
+  type ActorIdentity,
   type StickyColor,
   type StickyMeta,
   type WorkspaceItem,
@@ -10,30 +11,50 @@ import {
 import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
+import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
 
 interface StickyWorkspaceProps {
   items: WorkspaceItem[];
+  selfIdentity: ActorIdentity;
+  contacts: ActorIdentity[];
+  localAgents: ActorIdentity[];
   daemonOnline?: boolean;
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
   onUpdateStickyContent?: (id: string, title: string, body: string) => Promise<void>;
-  onQuickCreate: (color: StickyColor) => Promise<void>;
-  onCreateAiSticky?: (title: string, body: string, color: StickyColor) => Promise<void>;
+  onQuickCreate: (color: StickyColor, target?: TeamRecipientPickerValue) => Promise<void>;
+  onCreateAiSticky?: (
+    title: string,
+    body: string,
+    color: StickyColor,
+    target?: TeamRecipientPickerValue,
+  ) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 const DEFAULT_ROTATIONS = [-2.2, 1.8, -1.2, 2.4, -1.6, 1.4];
 
 export function StickyWorkspace({
   items,
+  selfIdentity,
+  contacts,
+  localAgents,
   daemonOnline = true,
   onUpdateSticky,
   onUpdateStickyContent,
   onQuickCreate,
   onCreateAiSticky,
   onDelete,
+  onPopoverOpenChange,
 }: StickyWorkspaceProps) {
   const [polishingId, setPolishingId] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [stickyTarget, setStickyTarget] = useState<TeamRecipientPickerValue>({
+    visibility: 'private',
+    recipients: [
+      { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
+    ],
+  });
   const sorted = [...items].sort((a, b) => {
     const aPin = a.sticky?.pinned ? 1 : 0;
     const bPin = b.sticky?.pinned ? 1 : 0;
@@ -67,33 +88,49 @@ export function StickyWorkspace({
 
   return (
     <div className="flex flex-col gap-2.5">
-      {/* Quick color bar to spawn a fresh sticky */}
+      {/* Quick color bar + Team SWM Target */}
       <div
-        className="flex items-center justify-between rounded-xl px-3 py-2"
+        className="flex flex-col gap-2 rounded-xl px-3 py-2"
         style={{
           background: 'var(--surface-card)',
           border: '1px solid var(--border-subtle)',
         }}
       >
-        <span className="font-mono-axiom text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
-          Quick Pin Sticky
-        </span>
-        <div className="flex items-center gap-1.5">
-          {STICKY_COLORS.map((color) => {
-            const palette = STICKY_PALETTE[color];
-            return (
-              <button
-                key={color}
-                type="button"
-                title={`New ${palette.label} sticky`}
-                onClick={() => void onQuickCreate(color)}
-                className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-white/30 transition hover:scale-110"
-                style={{ backgroundColor: palette.swatch }}
-              >
-                <Plus size={10} className="text-slate-950 opacity-80" />
-              </button>
-            );
-          })}
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-mono-axiom text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
+            Quick Pin Sticky
+          </span>
+          <div className="flex items-center gap-1.5">
+            {STICKY_COLORS.map((color) => {
+              const palette = STICKY_PALETTE[color];
+              return (
+                <button
+                  key={color}
+                  type="button"
+                  title={`New ${palette.label} sticky`}
+                  onClick={() => void onQuickCreate(color, stickyTarget)}
+                  className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-white/30 transition hover:scale-110"
+                  style={{ backgroundColor: palette.swatch }}
+                >
+                  <Plus size={10} className="text-slate-950 opacity-80" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-1.5">
+          <span className="font-mono-axiom text-[9px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+            Send To
+          </span>
+          <TeamRecipientPicker
+            mode="sticky"
+            selfIdentity={selfIdentity}
+            contacts={contacts}
+            localAgents={localAgents}
+            value={stickyTarget}
+            onChange={setStickyTarget}
+            onPopoverOpenChange={onPopoverOpenChange}
+          />
         </div>
       </div>
 
@@ -111,6 +148,7 @@ export function StickyWorkspace({
               res.title || res.text.slice(0, 48),
               res.text,
               res.stickyColor ?? 'sun',
+              stickyTarget,
             );
           }
         }}

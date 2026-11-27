@@ -90,6 +90,72 @@ export async function readTauriClipboardText(): Promise<string> {
   return '';
 }
 
+export async function writeTauriClipboardText(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('write_clipboard_text', { text });
+      return true;
+    } catch (err) {
+      console.warn('[tauri] write_clipboard_text failed:', err);
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function setTauriPillSize(width: number, height: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_pill_compact_size', { width, height });
+  } catch (err) {
+    console.warn('[tauri] set_pill_compact_size failed:', err);
+  }
+}
+
+export interface CaptureScreenRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TauriCaptureScreenResult {
+  path: string;
+  fileName: string;
+  base64Png: string;
+}
+
+export async function captureTauriScreenPng(
+  region?: CaptureScreenRegion,
+): Promise<TauriCaptureScreenResult | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<{ path: string; file_name: string; base64_png: string }>(
+      'capture_screen_png',
+      { region: region ?? null },
+    );
+    return {
+      path: res.path,
+      fileName: res.file_name,
+      base64Png: res.base64_png,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function openTauriCapturesFolder(path?: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   try {

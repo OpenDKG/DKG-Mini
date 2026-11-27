@@ -58,31 +58,27 @@ const DEFAULT_ACTIONS_BY_MODE: Record<WorkspaceMode, AiActionChip[]> = {
     { id: 'improve', label: 'Polish', action: 'improve' },
     { id: 'shorten', label: 'Shorter', action: 'shorten' },
     { id: 'expand', label: 'Expand', action: 'expand' },
-    { id: 'translate', label: 'EN↔SR', action: 'translate' },
   ],
   sticky: [
     { id: 'sticky', label: 'Draft', action: 'sticky' },
     { id: 'improve', label: 'Polish', action: 'improve' },
     { id: 'shorten', label: 'Shorter', action: 'shorten' },
-    { id: 'translate', label: 'EN↔SR', action: 'translate' },
   ],
   reminder: [
     { id: 'reminder', label: 'Parse Time', action: 'reminder' },
     { id: 'improve', label: 'Polish', action: 'improve' },
-    { id: 'translate', label: 'EN↔SR', action: 'translate' },
+    { id: 'shorten', label: 'Shorter', action: 'shorten' },
   ],
   plan: [
     { id: 'checklist', label: 'Checklist', action: 'checklist' },
     { id: 'expand', label: 'More Steps', action: 'expand' },
     { id: 'shorten', label: 'Condense', action: 'shorten' },
-    { id: 'translate', label: 'EN↔SR', action: 'translate' },
   ],
   message: [
     { id: 'draft', label: 'Draft', action: 'draft' },
     { id: 'reply', label: 'Reply', action: 'reply' },
     { id: 'improve', label: 'Polish', action: 'improve' },
     { id: 'shorten', label: 'Shorter', action: 'shorten' },
-    { id: 'translate', label: 'EN↔SR', action: 'translate' },
   ],
   handoff: [
     { id: 'handoff', label: 'Write Spec', action: 'handoff' },
@@ -106,10 +102,10 @@ function normalizeSentence(input: string): string {
 
 function inferStickyColor(text: string): StickyColor {
   const lower = text.toLowerCase();
-  if (/urgent|asap|bug|fix|error|blocker|hitno|kvar/.test(lower)) return 'rose';
-  if (/done|ship|idea|win|launch|ideja|super/.test(lower)) return 'mint';
-  if (/meet|call|sync|today|danas|sastanak/.test(lower)) return 'sun';
-  if (/spec|doc|note|read|api|code|bele/.test(lower)) return 'sky';
+  if (/urgent|asap|bug|fix|error|blocker/.test(lower)) return 'rose';
+  if (/done|ship|idea|win|launch/.test(lower)) return 'mint';
+  if (/meet|call|sync|today/.test(lower)) return 'sun';
+  if (/spec|doc|note|read|api|code/.test(lower)) return 'sky';
   if (/ai|agent|design|prompt|model/.test(lower)) return 'lavender';
   return 'peach';
 }
@@ -119,28 +115,28 @@ function parseOfflineReminderDueAt(prompt: string): { dueAt?: string; cleanTitle
   const text = prompt.trim();
   const lower = text.toLowerCase();
 
-  // "in Xm / in X min / za X minuta / za Xh / za X sata"
+  // "in Xm / in X min / in Xh / in Xd"
   const relMatch = lower.match(
-    /(?:in|za)\s+(\d+)\s*(s|sec|sek|sekundi|m|min|minuta|h|hr|hrs|hour|hours|sat|sata|sati|d|day|days|dan|dana)\b/i,
+    /in\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\b/i,
   );
   if (relMatch) {
     const qty = Number.parseInt(relMatch[1], 10);
     const unit = relMatch[2].toLowerCase();
     let ms = qty * 60_000;
-    if (unit.startsWith('s') && !unit.startsWith('sat')) ms = qty * 1000;
-    else if (unit.startsWith('h') || unit.startsWith('sat')) ms = qty * 3_600_000;
+    if (unit.startsWith('s')) ms = qty * 1000;
+    else if (unit.startsWith('h')) ms = qty * 3_600_000;
     else if (unit.startsWith('d')) ms = qty * 86_400_000;
     const target = new Date(now.getTime() + ms);
     const cleanTitle = text
       .replace(relMatch[0], '')
-      .replace(/\b(remind me|podseti me|to|da)\b/gi, '')
+      .replace(/\b(remind me|to)\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
     return { dueAt: target.toISOString(), cleanTitle: cleanTitle || text };
   }
 
-  // "tomorrow at HH:MM" / "sutra u HH:MM"
-  const tomorrowMatch = lower.match(/(?:tomorrow|sutra)(?:\s+(?:at|u))?\s*(\d{1,2})(?::(\d{2}))?/i);
+  // "tomorrow at HH:MM"
+  const tomorrowMatch = lower.match(/tomorrow(?:\s+at)?\s*(\d{1,2})(?::(\d{2}))?/i);
   if (tomorrowMatch) {
     const hour = Math.min(23, Number.parseInt(tomorrowMatch[1], 10));
     const minute = tomorrowMatch[2] ? Math.min(59, Number.parseInt(tomorrowMatch[2], 10)) : 0;
@@ -149,14 +145,14 @@ function parseOfflineReminderDueAt(prompt: string): { dueAt?: string; cleanTitle
     target.setHours(hour, minute, 0, 0);
     const cleanTitle = text
       .replace(tomorrowMatch[0], '')
-      .replace(/\b(remind me|podseti me|to|da)\b/gi, '')
+      .replace(/\b(remind me|to)\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
     return { dueAt: target.toISOString(), cleanTitle: cleanTitle || text };
   }
 
-  // "at HH:MM" / "u HH:MM"
-  const timeMatch = lower.match(/\b(?:at|u)\s*(\d{1,2}):(\d{2})\b/i);
+  // "at HH:MM"
+  const timeMatch = lower.match(/\bat\s*(\d{1,2}):(\d{2})\b/i);
   if (timeMatch) {
     const hour = Math.min(23, Number.parseInt(timeMatch[1], 10));
     const minute = Math.min(59, Number.parseInt(timeMatch[2], 10));
@@ -167,7 +163,7 @@ function parseOfflineReminderDueAt(prompt: string): { dueAt?: string; cleanTitle
     }
     const cleanTitle = text
       .replace(timeMatch[0], '')
-      .replace(/\b(remind me|podseti me|to|da)\b/gi, '')
+      .replace(/\b(remind me|to)\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
     return { dueAt: target.toISOString(), cleanTitle: cleanTitle || text };
@@ -176,7 +172,7 @@ function parseOfflineReminderDueAt(prompt: string): { dueAt?: string; cleanTitle
   // Default 15m from now
   const fallback = new Date(now.getTime() + 15 * 60_000);
   const cleanTitle = text
-    .replace(/\b(remind me|podseti me|to|da)\b/gi, '')
+    .replace(/\b(remind me|to)\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
   return { dueAt: fallback.toISOString(), cleanTitle: cleanTitle || text };
@@ -267,11 +263,10 @@ export function runOfflineAiAssist(req: AiAssistRequest): AiAssistResponse {
   }
 
   if (req.action === 'translate') {
-    const looksSerbian = /[čćžšđ]|(\b(za|sutra|podseti|zdravo|hvala|molim|uradi|proveri)\b)/i.test(sourceText);
-    const label = looksSerbian ? 'EN (Offline Draft)' : 'SR (Offline Draft)';
+    const label = req.targetLanguage?.trim() || 'English';
     return {
       title: req.currentTitle?.trim() || undefined,
-      text: `[${label}] ${sourceText}\n(Connect daemon AI provider for full neural EN↔SR translation.)`,
+      text: `[${label}] ${sourceText}\n(Connect daemon AI provider for full neural translation.)`,
       providerUsed: 'local-offline',
     };
   }

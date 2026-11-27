@@ -1,32 +1,86 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
-import { Loader2, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
-import { MODE_THEMES, type ChecklistStep, type WorkspaceItem } from '@dkg-mini/shared';
+import {
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import {
+  MODE_THEMES,
+  type ActorIdentity,
+  type ChecklistStep,
+  type RecipientRef,
+  type Visibility,
+  type WorkspaceItem,
+} from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
+import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
 
 interface PlanWorkspaceProps {
   items: WorkspaceItem[];
+  selfIdentity: ActorIdentity;
+  contacts: ActorIdentity[];
+  localAgents: ActorIdentity[];
   daemonOnline?: boolean;
-  onCreatePlan?: (title: string, body: string, checklist: ChecklistStep[]) => Promise<void>;
+  onCreatePlan?: (
+    title: string,
+    body: string,
+    checklist: ChecklistStep[],
+    target?: TeamRecipientPickerValue,
+  ) => Promise<void>;
+  onUpdatePlan?: (
+    itemId: string,
+    patch: {
+      title?: string;
+      body?: string;
+      checklist?: ChecklistStep[];
+      recipient?: RecipientRef;
+      recipients?: RecipientRef[];
+      visibility?: Visibility;
+    },
+  ) => Promise<void>;
   onUpdateChecklist: (itemId: string, checklist: ChecklistStep[]) => Promise<void>;
   onAnchorVm: (itemId: string) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
+  onPopoverOpenChange?: (open: boolean) => void;
 }
 
 export function PlanWorkspace({
   items,
+  selfIdentity,
+  contacts,
+  localAgents,
   daemonOnline = true,
   onCreatePlan,
+  onUpdatePlan,
   onUpdateChecklist,
   onAnchorVm,
   onDelete,
+  onPopoverOpenChange,
 }: PlanWorkspaceProps) {
   const [newSteps, setNewSteps] = useState<Record<string, string>>({});
   const [generatingStepsId, setGeneratingStepsId] = useState<string | null>(null);
   const [aiStepsError, setAiStepsError] = useState<string | null>(null);
+  const [expandedPlanIds, setExpandedPlanIds] = useState<Record<string, boolean>>({});
+  const [editingBodies, setEditingBodies] = useState<Record<string, string>>({});
+  const [editingTitles, setEditingTitles] = useState<Record<string, string>>({});
+  const [savingMetaId, setSavingMetaId] = useState<string | null>(null);
+  const [planTarget, setPlanTarget] = useState<TeamRecipientPickerValue>({
+    visibility: 'private',
+    recipients: [
+      { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
+    ],
+  });
   const theme = MODE_THEMES.plan;
 
   const normalizeStepsFromText = (text: string, prefix: string): ChecklistStep[] => {
@@ -93,8 +147,41 @@ export function PlanWorkspace({
   const toggleStep = async (item: WorkspaceItem, stepId: string) => {
     playClickTick();
     const steps = item.checklist ?? [];
-    const updated = steps.map((s) => (s.id === stepId ? { ...s, done: !s.done } : s));
+    const nowIso = new Date().toISOString();
+    const updated = steps.map((s) => {
+      if (s.id !== stepId) return s;
+      const nextDone = !s.done;
+      return {
+        ...s,
+        done: nextDone,
+        completedBy: nextDone ? selfIdentity.handle : undefined,
+        completedAt: nextDone ? nowIso : undefined,
+      };
+    });
     await onUpdateChecklist(item.id, updated);
+  };
+
+  const toggleExpandCard = (item: WorkspaceItem) => {
+    setExpandedPlanIds((prev) => {
+      const next = !prev[item.id];
+      if (next) {
+        setEditingTitles((t) => ({ ...t, [item.id]: item.title }));
+        setEditingBodies((b) => ({ ...b, [item.id]: item.body ?? '' }));
+      }
+      return { ...prev, [item.id]: next };
+    });
+  };
+
+  const saveExpandedDetails = async (item: WorkspaceItem) => {
+    if (!onUpdatePlan) return;
+    const nextTitle = (editingTitles[item.id] ?? item.title).trim() || item.title;
+    const nextBody = editingBodies[item.id] ?? item.body;
+    setSavingMetaId(item.id);
+    try {
+      await onUpdatePlan(item.id, { title: nextTitle, body: nextBody });
+    } finally {
+      setSavingMetaId(null);
+    }
   };
 
   const addStep = async (item: WorkspaceItem) => {
@@ -111,7 +198,22 @@ export function PlanWorkspace({
 
   return (
     <div className="flex flex-col gap-2.5">
-      {/* AI Generate Plan bar (always available, even with 0 plans) */}
+      {/* Team SWM Target + AI Generate Plan bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono-axiom text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
+          New Plan Sync Target
+        </span>
+        <TeamRecipientPicker
+          mode="plan"
+          selfIdentity={selfIdentity}
+          contacts={contacts}
+          localAgents={localAgents}
+          value={planTarget}
+          onChange={setPlanTarget}
+          onPopoverOpenChange={onPopoverOpenChange}
+        />
+      </div>
+
       <AiAssistBar
         mode="plan"
         daemonOnline={daemonOnline}
@@ -129,7 +231,7 @@ export function PlanWorkspace({
                   done: Boolean(s.done),
                 }))
               : normalizeStepsFromText(res.text, 'step');
-          await onCreatePlan(res.title || 'AI Action Plan', res.text, steps);
+          await onCreatePlan(res.title || 'AI Action Plan', res.text, steps, planTarget);
         }}
       />
 
@@ -151,6 +253,14 @@ export function PlanWorkspace({
         const steps = item.checklist ?? [];
         const completedCount = steps.filter((s) => s.done).length;
         const pct = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0;
+        const isExpanded = Boolean(expandedPlanIds[item.id]);
+        const itemRecipients =
+          item.recipients && item.recipients.length > 0
+            ? item.recipients
+            : item.recipient
+              ? [item.recipient]
+              : [];
+        const visibleSteps = isExpanded ? steps : steps.slice(0, 4);
 
         return (
           <motion.div
@@ -162,18 +272,29 @@ export function PlanWorkspace({
             className="group rounded-2xl p-3"
             style={{
               background: 'var(--surface-card)',
-              border: '1px solid var(--border-subtle)',
+              border: `1px solid ${isExpanded ? `${theme.accentHex}55` : 'var(--border-subtle)'}`,
             }}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className="font-mono-axiom rounded-md px-1.5 py-0.5 text-[9px] font-bold"
                     style={{ background: theme.softTintRgba, color: theme.accentHex }}
                   >
                     {completedCount}/{steps.length} · {pct}%
                   </span>
+                  {item.visibility !== 'private' && (
+                    <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-sky-300">
+                      <Users size={9} />
+                      <span>
+                        {itemRecipients.length > 0
+                          ? itemRecipients.map((r) => r.handle).slice(0, 2).join(', ') +
+                            (itemRecipients.length > 2 ? ` +${itemRecipients.length - 2}` : '')
+                          : 'Team SWM'}
+                      </span>
+                    </span>
+                  )}
                   {item.dkgUal && (
                     <span className="font-mono-axiom text-[9px] text-emerald-400">
                       ● VM Anchored
@@ -183,9 +304,23 @@ export function PlanWorkspace({
                 <h3 className="mt-1 text-[13px] font-bold text-[var(--text-primary)]">
                   {item.title}
                 </h3>
+                {!isExpanded && item.body && item.body !== item.title && (
+                  <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
+                    {item.body}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title={isExpanded ? 'Collapse plan details' : 'Expand plan details & team sync'}
+                  onClick={() => toggleExpandCard(item)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-1.5 py-1 text-[10px] font-semibold text-slate-300 transition hover:bg-white/[0.12] hover:text-white"
+                >
+                  {isExpanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                  <span>{isExpanded ? 'Collapse' : 'Expand'}</span>
+                </button>
                 {!item.dkgUal && (
                   <button
                     type="button"
@@ -207,6 +342,75 @@ export function PlanWorkspace({
               </div>
             </div>
 
+            {/* Expanded Plan Details: Editable Title, Description & Team SWM Recipients */}
+            {isExpanded && (
+              <div
+                className="mt-2.5 space-y-2 rounded-xl bg-[#111216] p-2.5"
+                style={{ border: `1px solid ${theme.accentHex}38` }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.14em] text-slate-400">
+                    Plan Details & Team Sync
+                  </span>
+                  {onUpdatePlan && (
+                    <TeamRecipientPicker
+                      mode="plan"
+                      selfIdentity={selfIdentity}
+                      contacts={contacts}
+                      localAgents={localAgents}
+                      value={{
+                        visibility: item.visibility,
+                        recipients: itemRecipients,
+                      }}
+                      onChange={(nextTarget) => {
+                        void onUpdatePlan(item.id, {
+                          visibility: nextTarget.visibility,
+                          recipient: nextTarget.recipients[0],
+                          recipients: nextTarget.recipients,
+                        });
+                      }}
+                      onPopoverOpenChange={onPopoverOpenChange}
+                    />
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={editingTitles[item.id] ?? item.title}
+                  onChange={(e) =>
+                    setEditingTitles((prev) => ({ ...prev, [item.id]: e.target.value }))
+                  }
+                  placeholder="Plan title…"
+                  className="w-full rounded-lg bg-[#17181f] px-2.5 py-1.5 text-xs font-semibold text-white focus:outline-none"
+                  style={{ border: '1px solid rgba(255,255,255,0.08)' }}
+                />
+                <textarea
+                  rows={3}
+                  value={editingBodies[item.id] ?? item.body}
+                  onChange={(e) =>
+                    setEditingBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
+                  }
+                  placeholder="Detailed plan notes, milestones, or context for teammates…"
+                  className="w-full resize-y rounded-lg bg-[#17181f] px-2.5 py-1.5 text-xs leading-relaxed text-slate-200 focus:outline-none"
+                  style={{ border: '1px solid rgba(255,255,255,0.08)' }}
+                />
+                {onUpdatePlan && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={savingMetaId === item.id}
+                      onClick={() => void saveExpandedDetails(item)}
+                      className="cursor-pointer rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950 transition disabled:opacity-50"
+                      style={{
+                        background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
+                      }}
+                    >
+                      {savingMetaId === item.id ? 'Syncing…' : 'Save & Sync Details'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Progress bar */}
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-chip)]">
               <motion.div
@@ -222,15 +426,15 @@ export function PlanWorkspace({
 
             {/* Interactive checklist with animated SVG pathLength checkmarks */}
             <div className="mt-2.5 flex flex-col gap-1.5">
-              {steps.map((step) => (
+              {visibleSteps.map((step) => (
                 <button
                   key={step.id}
                   type="button"
                   onClick={() => void toggleStep(item, step.id)}
-                  className="flex cursor-pointer items-center gap-2 rounded-xl px-2 py-1 text-left transition hover:bg-[var(--surface-chip)]"
+                  className="flex cursor-pointer items-start gap-2 rounded-xl px-2 py-1 text-left transition hover:bg-[var(--surface-chip)]"
                 >
                   <span
-                    className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md border transition"
+                    className="mt-0.5 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md border transition"
                     style={{
                       borderColor: step.done ? theme.accentHex : 'var(--border-strong)',
                       backgroundColor: step.done ? `${theme.accentHex}24` : 'transparent',
@@ -249,16 +453,45 @@ export function PlanWorkspace({
                       />
                     </svg>
                   </span>
-                  <span
-                    className={cn(
-                      'text-xs transition',
-                      step.done ? 'line-through text-[var(--text-muted)]' : 'text-[var(--text-primary)]',
+                  <div className="min-w-0 flex-1">
+                    <span
+                      className={cn(
+                        'block text-xs transition',
+                        isExpanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
+                        step.done ? 'line-through text-[var(--text-muted)]' : 'text-[var(--text-primary)]',
+                      )}
+                    >
+                      {step.text}
+                    </span>
+                    {step.done && step.completedBy && (
+                      <span className="font-mono-axiom text-[9px] text-emerald-400">
+                        completed by {step.completedBy}
+                      </span>
                     )}
-                  >
-                    {step.text}
-                  </span>
+                  </div>
                 </button>
               ))}
+              {!isExpanded && steps.length > 4 && (
+                <button
+                  type="button"
+                  onClick={() => toggleExpandCard(item)}
+                  className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[10px] font-semibold hover:underline"
+                  style={{ color: theme.accentHex }}
+                >
+                  <ChevronDown size={11} />
+                  <span>Show {steps.length - 4} more step(s)</span>
+                </button>
+              )}
+              {isExpanded && steps.length > 4 && (
+                <button
+                  type="button"
+                  onClick={() => toggleExpandCard(item)}
+                  className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[10px] font-semibold text-slate-400 hover:text-white"
+                >
+                  <ChevronUp size={11} />
+                  <span>Collapse steps</span>
+                </button>
+              )}
             </div>
 
             {/* Inline add step */}

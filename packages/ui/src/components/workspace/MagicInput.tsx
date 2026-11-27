@@ -84,6 +84,7 @@ interface MagicInputProps {
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
   selectedRecipient: RecipientRef;
+  selectedRecipients?: RecipientRef[];
   visibility: Visibility;
   submitting: boolean;
   customization: UiCustomization;
@@ -96,6 +97,7 @@ interface MagicInputProps {
   onVoiceActiveChange: (active: boolean) => void;
   onExecuteMicroCommand: (result: MicroToolResult) => Promise<void> | void;
   onChangeRecipient: (r: RecipientRef) => void;
+  onChangeRecipients?: (r: RecipientRef[]) => void;
   onChangeVisibility: (v: Visibility) => void;
   onPopoverOpenChange?: (open: boolean) => void;
   onTypingChange: (isTyping: boolean) => void;
@@ -129,6 +131,7 @@ export function MagicInput({
   localAgents,
   contacts,
   selectedRecipient,
+  selectedRecipients,
   visibility,
   submitting,
   customization,
@@ -141,6 +144,7 @@ export function MagicInput({
   onVoiceActiveChange,
   onExecuteMicroCommand,
   onChangeRecipient,
+  onChangeRecipients,
   onChangeVisibility,
   onPopoverOpenChange,
   onTypingChange,
@@ -713,12 +717,14 @@ export function MagicInput({
             ) : (
               <User size={11} style={{ color: modeTheme.accentHex }} className="shrink-0" />
             )}
-            <span className="max-w-[82px] truncate">
-              {selectedRecipient.kind === 'self'
-                ? 'Only Me'
-                : selectedRecipient.kind === 'team'
-                  ? 'Team SWM'
-                  : selectedRecipient.handle}
+            <span className="max-w-[96px] truncate">
+              {selectedRecipients && selectedRecipients.length > 1
+                ? `${selectedRecipients[0].displayName || selectedRecipients[0].handle} +${selectedRecipients.length - 1}`
+                : selectedRecipient.kind === 'self'
+                  ? 'Only Me'
+                  : selectedRecipient.kind === 'team'
+                    ? 'Team SWM'
+                    : selectedRecipient.handle}
             </span>
             <ChevronDown
               size={11}
@@ -778,23 +784,66 @@ export function MagicInput({
                     }}
                   >
                     <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.16em] text-slate-400">
-                      Route To Recipient
+                      Route To Recipients (Multi-Select)
                     </div>
                     {recipientOptions.map((opt) => {
-                      const isSelected =
-                        opt.ref.kind === selectedRecipient.kind &&
-                        opt.ref.handle === selectedRecipient.handle;
+                      const activeList =
+                        selectedRecipients && selectedRecipients.length > 0
+                          ? selectedRecipients
+                          : [selectedRecipient];
+                      const isSelected = activeList.some(
+                        (r) =>
+                          r.kind === opt.ref.kind &&
+                          r.handle.toLowerCase() === opt.ref.handle.toLowerCase(),
+                      );
+                      const isIndividual = opt.ref.kind === 'human' || opt.ref.kind === 'agent';
+
+                      const handleSelectOption = () => {
+                        if (!isIndividual || !onChangeRecipients) {
+                          onChangeRecipient(opt.ref);
+                          onChangeRecipients?.([opt.ref]);
+                          if (opt.ref.kind !== 'self' && visibility === 'private') {
+                            onChangeVisibility('team_swm');
+                          }
+                          setRecipientMenuOpen(false);
+                          return;
+                        }
+
+                        const currentSpecific = activeList.filter(
+                          (r) => r.kind === 'human' || r.kind === 'agent',
+                        );
+                        const exists = currentSpecific.some(
+                          (r) => r.handle.toLowerCase() === opt.ref.handle.toLowerCase(),
+                        );
+                        const nextList = exists
+                          ? currentSpecific.filter(
+                              (r) => r.handle.toLowerCase() !== opt.ref.handle.toLowerCase(),
+                            )
+                          : [...currentSpecific, opt.ref];
+
+                        if (nextList.length === 0) {
+                          const selfRef: RecipientRef = {
+                            kind: 'self',
+                            actorId: selfIdentity.actorId,
+                            handle: selfIdentity.handle,
+                            displayName: 'Only Me',
+                          };
+                          onChangeRecipient(selfRef);
+                          onChangeRecipients([selfRef]);
+                        } else {
+                          onChangeRecipient(nextList[0]);
+                          onChangeRecipients(nextList);
+                          if (visibility === 'private') {
+                            onChangeVisibility('team_swm');
+                          }
+                        }
+                      };
+
                       return (
                         <button
                           key={`${opt.ref.kind}:${opt.ref.handle}`}
                           type="button"
-                          onClick={() => {
-                            onChangeRecipient(opt.ref);
-                            if (opt.ref.kind !== 'self' && visibility === 'private') {
-                              onChangeVisibility('team_swm');
-                            }
-                            setRecipientMenuOpen(false);
-                          }}
+                          onClick={handleSelectOption}
                           className={cn(
                             'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition',
                             isSelected
@@ -807,13 +856,32 @@ export function MagicInput({
                               : undefined
                           }
                         >
-                          <span className="truncate">
-                            {opt.ref.displayName || opt.ref.handle}{' '}
-                            {opt.ref.kind !== 'self' && opt.ref.kind !== 'team' && (
-                              <span className="font-mono-axiom text-[10px] opacity-70">
-                                {opt.ref.handle}
+                          <span className="flex min-w-0 items-center gap-2">
+                            {isIndividual && onChangeRecipients && (
+                              <span
+                                className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border"
+                                style={{
+                                  borderColor: isSelected
+                                    ? modeTheme.accentHex
+                                    : 'rgba(255,255,255,0.28)',
+                                  backgroundColor: isSelected
+                                    ? modeTheme.accentHex
+                                    : 'transparent',
+                                }}
+                              >
+                                {isSelected && (
+                                  <Check size={9} className="text-slate-950" strokeWidth={3} />
+                                )}
                               </span>
                             )}
+                            <span className="truncate">
+                              {opt.ref.displayName || opt.ref.handle}{' '}
+                              {opt.ref.kind !== 'self' && opt.ref.kind !== 'team' && (
+                                <span className="font-mono-axiom text-[10px] opacity-70">
+                                  {opt.ref.handle}
+                                </span>
+                              )}
+                            </span>
                           </span>
                           <span className="font-mono-axiom ml-2 shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85">
                             {opt.badge}
