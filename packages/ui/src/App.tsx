@@ -53,6 +53,7 @@ import {
   type StagedAttachment,
   type StickyColor,
   type StickyMeta,
+  type TeamGroup,
   type UiCustomization,
   type Visibility,
   type WindowDisplayMode,
@@ -206,6 +207,7 @@ export function App() {
   const [selfIdentity, setSelfIdentity] = useState<ActorIdentity>(DEFAULT_SELF);
   const [localAgents, setLocalAgents] = useState<ActorIdentity[]>([]);
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
+  const [teams, setTeams] = useState<TeamGroup[]>([]);
   const [dkgStatus, setDkgStatus] = useState<DkgStatus | null>(null);
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
@@ -513,6 +515,7 @@ export function App() {
         fetchedStaging,
         fetchedClipboard,
         fetchedSettings,
+        fetchedTeams,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
@@ -523,6 +526,7 @@ export function App() {
         daemonApi.getStaging().catch(() => []),
         daemonApi.getClipboardHistory().catch(() => []),
         daemonApi.getSettings().catch(() => null),
+        daemonApi.getTeams().catch(() => []),
       ]);
 
       if (health.ok) setDaemonOnline(true);
@@ -533,6 +537,7 @@ export function App() {
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
+      setTeams(fetchedTeams);
       setRuns(fetchedHandoffs.runs);
       setStagedAttachments(fetchedStaging);
       setClipboardHistory(fetchedClipboard.slice(0, 20));
@@ -2971,6 +2976,8 @@ export function App() {
                       customization={customization}
                       localAgents={localAgents}
                       contacts={contacts}
+                      teams={teams}
+                      onTeamsAndContactsChanged={refreshAll}
                       onUpdateCustomization={updateCustomization}
                       onClearHistory={handleClearHistory}
                       onClose={() => setSettingsOpen(false)}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   BadgeCheck,
+  Ban,
   Bot,
   Check,
   Copy,
@@ -360,6 +361,8 @@ export function IdentityDrawer({
         <button
           type="button"
           onClick={onClose}
+          aria-label="Close identity drawer"
+          title="Close identity drawer"
           className="cursor-pointer rounded-full p-1.5 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <X size={16} />
@@ -503,7 +506,7 @@ export function IdentityDrawer({
                   type="button"
                   disabled={otpVerifyBusy || otpCode.length !== 6}
                   onClick={() => void handleVerifyOtp()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:opacity-45"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <KeyRound size={12} />
                   <span>{otpVerifyBusy ? 'Verifying…' : 'Confirm Code'}</span>
@@ -564,7 +567,7 @@ export function IdentityDrawer({
               type="button"
               disabled={saving}
               onClick={() => void handleSaveSelf()}
-              className="cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-bold text-slate-950 transition disabled:opacity-50"
+              className="cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-40"
               style={{
                 background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
               }}
@@ -610,6 +613,7 @@ export function IdentityDrawer({
                     <button
                       type="button"
                       title="Delegate handoff"
+                      aria-label={`Delegate handoff to ${agent.handle}`}
                       onClick={() =>
                         onRouteToRecipient(
                           {
@@ -627,6 +631,8 @@ export function IdentityDrawer({
                     </button>
                     <button
                       type="button"
+                      title="Remove agent"
+                      aria-label="Remove agent"
                       onClick={() => void onDeleteAgent(agent.actorId)}
                       className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
                     >
@@ -680,7 +686,7 @@ export function IdentityDrawer({
               type="button"
               disabled={saving}
               onClick={() => void handleAddLocalAgent()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-bold text-slate-950"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-40"
               style={{
                 background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
               }}
@@ -760,7 +766,7 @@ export function IdentityDrawer({
                 type="button"
                 disabled={!friendEmail.trim() || saving}
                 onClick={() => void handleAddByEmail()}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-40"
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/25 disabled:text-slate-400"
               >
                 <UserPlus size={12} />
                 <span>Add Friend by Email</span>
@@ -802,7 +808,7 @@ export function IdentityDrawer({
                   type="button"
                   disabled={!manualHandle.trim() || saving}
                   onClick={() => void handleManualContact()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:opacity-40"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/25 disabled:text-slate-400"
                 >
                   <UserPlus size={12} />
                   <span>Add</span>
@@ -826,7 +832,7 @@ export function IdentityDrawer({
                   type="button"
                   disabled={!decodedPreview?.ok || saving}
                   onClick={() => void handleImportCard()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-950 disabled:opacity-40"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/25 disabled:text-slate-400"
                 >
                   <Download size={12} />
                   <span>Import</span>
@@ -850,7 +856,10 @@ export function IdentityDrawer({
             {contacts.map((c) => (
               <div
                 key={c.actorId}
-                className="flex items-center justify-between rounded-xl bg-[#111216] px-2.5 py-1.5"
+                className={cn(
+                  'flex items-center justify-between rounded-xl px-2.5 py-1.5',
+                  c.blocked ? 'border border-rose-400/25 bg-rose-500/[0.06] opacity-80' : 'bg-[#111216]',
+                )}
               >
                 <div className="flex min-w-0 items-center gap-2">
                   {c.kind === 'agent' ? (
@@ -865,6 +874,12 @@ export function IdentityDrawer({
                         {c.handle}
                       </span>
                       {c.emailVerified && <Check size={11} className="shrink-0 text-emerald-400" />}
+                      {c.blocked && (
+                        <span className="font-mono-axiom inline-flex shrink-0 items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-300">
+                          <Ban size={9} />
+                          <span>Blocked</span>
+                        </span>
+                      )}
                     </p>
                     <p className="font-mono-axiom flex items-center gap-1 truncate text-[9px] text-slate-400">
                       <Shield size={9} />
@@ -877,7 +892,9 @@ export function IdentityDrawer({
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    title="Send message or handoff"
+                    disabled={Boolean(c.blocked)}
+                    title={c.blocked ? 'Blocked contact' : 'Send message or handoff'}
+                    aria-label={`Send message or handoff to ${c.handle}`}
                     onClick={() =>
                       onRouteToRecipient(
                         {
@@ -889,12 +906,14 @@ export function IdentityDrawer({
                         c.kind === 'agent' ? 'handoff' : 'message',
                       )
                     }
-                    className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-white"
+                    className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <Send size={12} />
                   </button>
                   <button
                     type="button"
+                    title="Remove contact"
+                    aria-label={`Remove contact ${c.handle}`}
                     onClick={() => void onDeleteContact(c.actorId)}
                     className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
                   >

@@ -6,6 +6,7 @@ import {
   MODE_THEMES,
   type ActorIdentity,
   type RecipientRef,
+  type TeamGroup,
   type Visibility,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
@@ -22,6 +23,7 @@ interface TeamRecipientPickerProps {
   selfIdentity: ActorIdentity;
   contacts: ActorIdentity[];
   localAgents: ActorIdentity[];
+  teams?: TeamGroup[];
   value: TeamRecipientPickerValue;
   onChange: (next: TeamRecipientPickerValue) => void;
   onPopoverOpenChange?: (open: boolean) => void;
@@ -46,6 +48,7 @@ export function TeamRecipientPicker({
   selfIdentity,
   contacts,
   localAgents,
+  teams = [],
   value,
   onChange,
   onPopoverOpenChange,
@@ -99,8 +102,10 @@ export function TeamRecipientPicker({
     };
   }, [open]);
 
+  const activeContacts = contacts.filter((c) => c.blocked !== true);
+
   const members: Array<{ ref: RecipientRef; badge: string }> = [
-    ...contacts.map((c) => ({
+    ...activeContacts.map((c) => ({
       ref: {
         kind: c.kind,
         actorId: c.actorId,
@@ -119,6 +124,32 @@ export function TeamRecipientPicker({
       badge: a.agentRuntime ?? 'agent',
     })),
   ];
+
+  const resolveTeamRecipients = (team: TeamGroup): RecipientRef[] => {
+    const out: RecipientRef[] = [];
+    for (const actorId of team.memberActorIds) {
+      const contact = activeContacts.find((c) => c.actorId === actorId);
+      if (contact) {
+        out.push({
+          kind: contact.kind,
+          actorId: contact.actorId,
+          handle: contact.handle,
+          displayName: contact.displayName,
+        });
+        continue;
+      }
+      const agent = localAgents.find((a) => a.actorId === actorId);
+      if (agent) {
+        out.push({
+          kind: 'agent',
+          actorId: agent.actorId,
+          handle: agent.handle,
+          displayName: agent.displayName,
+        });
+      }
+    }
+    return out;
+  };
 
   const isOnlyMe = value.visibility === 'private' || value.recipients.length === 0;
   const isAllTeam =
@@ -269,12 +300,62 @@ export function TeamRecipientPicker({
                   )}
                   style={isAllTeam ? { background: theme.softTintRgba, color: theme.accentHex } : undefined}
                 >
-                  <span className="flex items-center gap-2">
-                    <Users size={12} />
-                    <span>All Team (@team)</span>
-                  </span>
+                  <span>All Team (@team)</span>
                   {isAllTeam && <Check size={12} />}
                 </button>
+
+                {teams.length > 0 && (
+                  <>
+                    <div className="my-1.5 border-t border-white/[0.08]" />
+                    <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      Teams
+                    </div>
+                    {teams.map((team) => {
+                      const teamRefs = resolveTeamRecipients(team);
+                      const isTeamActive =
+                        !isOnlyMe &&
+                        !isAllTeam &&
+                        teamRefs.length > 0 &&
+                        teamRefs.every((tr) =>
+                          value.recipients.some(
+                            (vr) =>
+                              (tr.actorId && vr.actorId === tr.actorId) ||
+                              vr.handle.toLowerCase() === tr.handle.toLowerCase(),
+                          ),
+                        );
+
+                      return (
+                        <button
+                          key={team.id}
+                          type="button"
+                          disabled={teamRefs.length === 0}
+                          onClick={() => {
+                            if (teamRefs.length === 0) return;
+                            onChange({
+                              visibility: 'team_swm',
+                              recipients: teamRefs,
+                            });
+                            setOpen(false);
+                          }}
+                          className={cn(
+                            'flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition disabled:cursor-not-allowed disabled:opacity-40',
+                            isTeamActive
+                              ? 'bg-white/[0.06] font-semibold text-white'
+                              : 'text-slate-300 hover:bg-white/[0.05] hover:text-white',
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Users size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                            <span className="truncate">{team.name}</span>
+                          </span>
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                            {teamRefs.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
 
                 <div className="my-1.5 border-t border-white/[0.08]" />
                 <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">

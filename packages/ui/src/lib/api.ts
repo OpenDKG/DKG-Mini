@@ -6,6 +6,7 @@ import type {
   BlackboxStatus,
   ClipboardEntry,
   CreateItemRequest,
+  CreateTeamRequest,
   DaemonWsEvent,
   DkgStatus,
   EmailAccountStatus,
@@ -16,14 +17,19 @@ import type {
   GuardSource,
   HandoffRun,
   InboxAckRequest,
+  OffboardContactRequest,
   OtpRequestResponse,
   ParseIntentRequest,
   ParseIntentResult,
   RegisterAgentRequest,
+  ReorderItemsRequest,
   SandboxPolicy,
   SecurityEvent,
   StagedAttachment,
+  TeamGroup,
+  UpdateContactRequest,
   UpdateItemRequest,
+  UpdateTeamRequest,
   WorkspaceItem,
   WorkspaceMode,
 } from '@dkg-mini/shared';
@@ -56,6 +62,8 @@ export interface DaemonSettings {
   ollamaModel?: string;
   aiProviderApiKey?: string;
   hasAiApiKey?: boolean;
+  teamSwmPassphrase?: string;
+  hasCustomSwmPassphrase?: boolean;
   dkgApiUrl?: string;
   dkgContextGraphId?: string;
   autoAcceptTrustedHandoffs?: boolean;
@@ -277,6 +285,65 @@ export const daemonApi = {
     apiFetch<void>(`/api/contacts/${encodeURIComponent(actorId)}`, {
       method: 'DELETE',
     }),
+
+  updateContact: (actorId: string, payload: UpdateContactRequest) =>
+    apiFetch<{ contact: ActorIdentity }>(`/api/contacts/${encodeURIComponent(actorId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  offboardContact: (actorId: string, payload: OffboardContactRequest = { block: true }) =>
+    apiFetch<{
+      actorId: string;
+      removedFromTeams: string[];
+      blocked: boolean;
+      deleted: boolean;
+    }>(`/api/contacts/${encodeURIComponent(actorId)}/offboard`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getTeams: () =>
+    apiFetch<{ teams: TeamGroup[] }>('/api/teams').then((r) => r.teams ?? []),
+
+  createTeam: (payload: CreateTeamRequest) =>
+    apiFetch<{ team: TeamGroup }>('/api/teams', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTeam: (teamId: string, payload: UpdateTeamRequest) =>
+    apiFetch<{ team: TeamGroup }>(`/api/teams/${encodeURIComponent(teamId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  addTeamMember: (teamId: string, actorId: string) =>
+    apiFetch<{ team: TeamGroup }>(`/api/teams/${encodeURIComponent(teamId)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ actorId }),
+    }),
+
+  removeTeamMember: (teamId: string, actorId: string) =>
+    apiFetch<{ team: TeamGroup }>(
+      `/api/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(actorId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  deleteTeam: (teamId: string) =>
+    apiFetch<{ deleted?: boolean; id?: string }>(`/api/teams/${encodeURIComponent(teamId)}`, {
+      method: 'DELETE',
+    }),
+
+  reorderItems: (mode: WorkspaceMode, orderedIds: string[]) => {
+    const payload: ReorderItemsRequest = { mode, orderedIds };
+    return apiFetch<{ items: WorkspaceItem[] }>('/api/items/reorder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 
   getInbox: (handleOrId: string, params?: { status?: string; mode?: WorkspaceMode }) => {
     const qs = new URLSearchParams();

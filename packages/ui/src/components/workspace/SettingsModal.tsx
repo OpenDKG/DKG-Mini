@@ -27,6 +27,7 @@ import {
   type GuardMode,
   type IconShape,
   type SandboxPolicy,
+  type TeamGroup,
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
@@ -45,6 +46,7 @@ import {
   SPRING_COZY,
 } from '../../lib/theme';
 import { SecurityGuardCard } from './SecurityGuardCard';
+import { TeamsAndMembersSection } from './TeamsAndMembersSection';
 
 interface SettingsModalProps {
   open: boolean;
@@ -56,6 +58,8 @@ interface SettingsModalProps {
   customization: UiCustomization;
   localAgents: ActorIdentity[];
   contacts: ActorIdentity[];
+  teams: TeamGroup[];
+  onTeamsAndContactsChanged: () => Promise<void> | void;
   onUpdateCustomization: (next: UiCustomization) => void;
   onClearHistory: (target: string) => Promise<number>;
   onClose: () => void;
@@ -83,6 +87,8 @@ export function SettingsModal({
   customization,
   localAgents,
   contacts,
+  teams,
+  onTeamsAndContactsChanged,
   onUpdateCustomization,
   onClearHistory,
   onClose,
@@ -93,7 +99,10 @@ export function SettingsModal({
   onGuardModeChanged,
 }: SettingsModalProps) {
   const [daemonUrl, setDaemonUrl] = useState(() => getConfiguredDaemonUrl());
-  const [bearerToken, setBearerToken] = useState(() => getConfiguredBearerToken());
+  const [bearerToken, setBearerToken] = useState(() => {
+    const savedToken = getConfiguredBearerToken();
+    return savedToken === '[REDACTED]' ? '' : savedToken;
+  });
   const [aiProvider, setAiProvider] = useState<string>('auto');
   const [opencodeUrl, setOpencodeUrl] = useState<string>('http://127.0.0.1:4096');
   const [ollamaModel, setOllamaModel] = useState<string>('llama3.2');
@@ -295,6 +304,8 @@ export function SettingsModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close settings"
+            title="Close settings"
             className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             <X size={15} />
@@ -404,6 +415,7 @@ export function SettingsModal({
                     key={hex}
                     type="button"
                     onClick={() => applyAccentHex(hex)}
+                    aria-label={`Select accent color ${hex}`}
                     title={hex}
                     className="h-5 w-5 cursor-pointer rounded-full border border-white/25 transition hover:scale-110"
                     style={{
@@ -452,6 +464,17 @@ export function SettingsModal({
               />
             </label>
           </div>
+
+          {/* Teams, Members & Offboarding */}
+          <TeamsAndMembersSection
+            daemonOnline={daemonOnline}
+            accentHex={modeTheme.accentHex}
+            softTintRgba={modeTheme.softTintRgba}
+            contacts={contacts}
+            localAgents={localAgents}
+            teams={teams}
+            onChanged={onTeamsAndContactsChanged}
+          />
 
           {/* Clear Chat History */}
           <div
@@ -636,7 +659,7 @@ export function SettingsModal({
                     setSyncing(false);
                   }
                 }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
                 style={{ background: modeTheme.softTintRgba, color: modeTheme.accentHex }}
               >
                 <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
@@ -766,7 +789,7 @@ export function SettingsModal({
                     type="button"
                     disabled={savingAi}
                     onClick={() => void handleSaveAiSettings(false)}
-                    className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition disabled:opacity-50"
+                    className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-45"
                     style={{
                       background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
                     }}
@@ -779,7 +802,7 @@ export function SettingsModal({
                       type="button"
                       disabled={savingAi}
                       onClick={() => void handleSaveAiSettings(true)}
-                      className="cursor-pointer rounded-xl bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      className="cursor-pointer rounded-xl bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       Clear Key
                     </button>
