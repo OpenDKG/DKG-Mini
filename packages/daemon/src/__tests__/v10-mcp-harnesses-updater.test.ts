@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { HarnessesReportSchema } from '@dkg-mini/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
@@ -443,6 +444,7 @@ describe('v1.0 AI coding harness auto-detector', () => {
       env: fakeEnv,
     });
 
+    expect(() => HarnessesReportSchema.parse(result)).not.toThrow();
     expect(result.mcpHttpUrl).toBe('http://127.0.0.1:43110/mcp');
     expect(result.mcpStdioCommand).toBe('dkg-mini-mcp');
     expect(result.harnesses.map((h) => h.id)).toEqual([

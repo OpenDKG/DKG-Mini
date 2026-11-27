@@ -393,22 +393,24 @@ export type AuthSessionState = z.infer<typeof AuthSessionStateSchema>;
 export const HarnessStatusSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
-  category: z.string().min(1),
   detected: z.boolean(),
   running: z.boolean(),
-  configPathHint: z.string(),
-  supportsHttpMcp: z.boolean(),
-  supportsStdioMcp: z.boolean(),
+  detectionSource: z.array(z.string()),
+  configPath: z.string(),
+  mcpSupported: z.boolean(),
+  mcpTransport: z.enum(['http', 'stdio', 'none']),
   mcpSnippet: z.string(),
-  instructions: z.string(),
+  notes: z.string(),
 });
 export type HarnessStatus = z.infer<typeof HarnessStatusSchema>;
 
 export const ApiKeyProviderInfoSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
-  envKey: z.string().min(1),
-  setupHint: z.string(),
+  envVar: z.string().min(1),
+  configured: z.boolean(),
+  requiresApiKey: z.boolean(),
+  docsUrl: z.string(),
 });
 export type ApiKeyProviderInfo = z.infer<typeof ApiKeyProviderInfoSchema>;
 
