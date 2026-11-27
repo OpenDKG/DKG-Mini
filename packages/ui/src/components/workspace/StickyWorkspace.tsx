@@ -8,6 +8,7 @@ import {
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
   Bot,
   Check,
   GripVertical,
@@ -91,6 +92,7 @@ export function StickyWorkspace({
 }: StickyWorkspaceProps) {
   const [polishingId, setPolishingId] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [stickyTarget, setStickyTarget] = useState<TeamRecipientPickerValue>({
     visibility: 'private',
     recipients: [
@@ -186,6 +188,7 @@ export function StickyWorkspace({
 
   const handleMiniSend = async (itemId: string, target: TeamRecipientPickerValue) => {
     if (sendingId) return;
+    setSendError(null);
     setSendingId(itemId);
     try {
       await onSendSticky?.(itemId, target);
@@ -194,6 +197,8 @@ export function StickyWorkspace({
       setTimeout(() => {
         setSentFeedbackId((cur) => (cur === itemId ? null : cur));
       }, 1800);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Unable to send sticky right now.');
     } finally {
       setSendingId(null);
     }
@@ -330,6 +335,22 @@ export function StickyWorkspace({
         </p>
       )}
 
+      {sendError && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2.5 py-2 text-[11px] text-amber-200">
+          <div className="flex min-w-0 items-start gap-1.5">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-400" />
+            <span className="break-words">{sendError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSendError(null)}
+            className="shrink-0 cursor-pointer text-[10px] font-semibold text-amber-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {sorted.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
           <p className="text-xs font-semibold text-[var(--text-primary)]">
@@ -437,6 +458,7 @@ export function StickyWorkspace({
                         onPointerDown={() => setDragDisabled(true)}
                         onClick={(e) => {
                           e.stopPropagation();
+                          setSendError(null);
                           sendAnchorRef.current = e.currentTarget;
                           setSendMenuItemId((cur) => (cur === item.id ? null : item.id));
                         }}
@@ -577,6 +599,13 @@ export function StickyWorkspace({
                 <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.15em] text-slate-400">
                   Send Sticky via SWM
                 </div>
+
+                {sendError && (
+                  <div className="mx-1 mb-1.5 flex items-start gap-1.5 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[10px] text-amber-200">
+                    <AlertTriangle size={12} className="mt-0.5 shrink-0 text-amber-400" />
+                    <span className="break-words">{sendError}</span>
+                  </div>
+                )}
 
                 <button
                   type="button"

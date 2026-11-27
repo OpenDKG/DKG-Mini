@@ -1,20 +1,33 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlarmClock,
+  AlertTriangle,
   BellRing,
+  Bot,
   Check,
   ChevronDown,
   ChevronUp,
   Clock,
   GripVertical,
   Plus,
+  Send,
   Trash2,
+  User,
+  Users,
   Volume2,
 } from 'lucide-react';
 import {
   MODE_THEMES,
   type ActorIdentity,
+  type RecipientRef,
   type TeamGroup,
   type WorkspaceItem,
   type WorkspaceMode,
@@ -23,7 +36,11 @@ import { SPRING_COZY } from '../../lib/theme';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { AiAssistBar } from './AiAssistBar';
-import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
+import {
+  formatRecipientSummary,
+  TeamRecipientPicker,
+  type TeamRecipientPickerValue,
+} from './TeamRecipientPicker';
 
 interface ReminderWorkspaceProps {
   items: WorkspaceItem[];
@@ -38,12 +55,22 @@ interface ReminderWorkspaceProps {
     dueAt: string,
     target?: TeamRecipientPickerValue,
   ) => Promise<void>;
+  onSendReminder?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
   onDismissAlert: (itemId: string) => Promise<void>;
   onSnoozeAlert: (itemId: string, minutes?: number) => Promise<void>;
   onToggleDone: (item: WorkspaceItem) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
+}
+
+function actorToRecipientRef(actor: ActorIdentity): RecipientRef {
+  return {
+    kind: actor.kind === 'agent' ? 'agent' : 'human',
+    actorId: actor.actorId,
+    handle: actor.handle,
+    displayName: actor.displayName,
+  };
 }
 
 function toLocalDatetimeInputValue(date: Date): string {
@@ -84,6 +111,7 @@ export function ReminderWorkspace({
   teams = [],
   daemonOnline = true,
   onCreateReminder,
+  onSendReminder,
   onDismissAlert,
   onSnoozeAlert,
   onToggleDone,
@@ -104,6 +132,21 @@ export function ReminderWorkspace({
     ],
   });
 
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [sendMenuItemId, setSendMenuItemId] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const [sentItemId, setSentItemId] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const sendMenuRef = useRef<HTMLDivElement | null>(null);
+  const sendAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const prevSendOpenRef = useRef(false);
+  const [sendMenuPos, setSendMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  }>({ top: 120, left: 24, width: 244 });
+
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
@@ -120,6 +163,48 @@ export function ReminderWorkspace({
       setSchedulerOpen(items.length === 0);
     }
   }, [items.length]);
+
+  useEffect(() => {
+    const isOpen = sendMenuItemId !== null;
+    if (prevSendOpenRef.current !== isOpen) {
+      prevSendOpenRef.current = isOpen;
+      onPopoverOpenChange?.(isOpen);
+    }
+  }, [sendMenuItemId, onPopoverOpenChange]);
+
+  useLayoutEffect(() => {
+    if (!sendMenuItemId || !sendAnchorRef.current || typeof window === 'undefined') return;
+    const rect = sendAnchorRef.current.getBoundingClientRect();
+    const width = 244;
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceBelow >= 200 || spaceBelow >= spaceAbove) {
+      setSendMenuPos({ top: rect.bottom + 6, left, width });
+    } else {
+      setSendMenuPos({ bottom: window.innerHeight - rect.top + 6, left, width });
+    }
+  }, [sendMenuItemId]);
+
+  useEffect(() => {
+    if (!sendMenuItemId) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const targetNode = e.target as Node;
+      if (sendMenuRef.current?.contains(targetNode) || sendAnchorRef.current?.contains(targetNode)) {
+        return;
+      }
+      setSendMenuItemId(null);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setSendMenuItemId(null);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sendMenuItemId]);
 
   useEffect(() => {
     const resetDragLock = () => setDragDisabled(false);
@@ -179,6 +264,34 @@ export function ReminderWorkspace({
 
   const activeContacts = contacts.filter((c) => !c.blocked);
   const activeAgents = localAgents.filter((a) => !a.blocked);
+  const actorDirectory = new Map<string, ActorIdentity>();
+  for (const actor of [...activeContacts, ...activeAgents]) {
+    actorDirectory.set(actor.actorId, actor);
+  }
+
+  const handleMiniSend = async (itemId: string, sendTarget: TeamRecipientPickerValue) => {
+    if (sendingId) return;
+    setSendError(null);
+    setSendingId(itemId);
+    try {
+      await onSendReminder?.(itemId, sendTarget);
+      setSendMenuItemId(null);
+      setSentItemId(itemId);
+      setTimeout(() => {
+        setSentItemId((cur) => (cur === itemId ? null : cur));
+      }, 1800);
+    } catch (err) {
+      setSendError(
+        err instanceof Error ? err.message : 'Unable to send reminder right now.',
+      );
+    } finally {
+      setSendingId(null);
+    }
+  };
+
+  const activeSendItem = sendMenuItemId
+    ? sorted.find((r) => r.id === sendMenuItemId) ?? null
+    : null;
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
@@ -405,6 +518,23 @@ export function ReminderWorkspace({
         </AnimatePresence>
       </div>
 
+      {/* Anti-spam / Send Error Banner */}
+      {sendError && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2.5 py-2 text-[11px] text-amber-200">
+          <div className="flex min-w-0 items-start gap-1.5">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-400" />
+            <span className="break-words">{sendError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSendError(null)}
+            className="shrink-0 cursor-pointer text-[10px] font-semibold text-amber-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Reminders List */}
       {sorted.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-7 text-center">
@@ -419,6 +549,15 @@ export function ReminderWorkspace({
             const done = item.status === 'done';
             const dueDate = item.dueAt ? new Date(item.dueAt) : null;
             const overdue = Boolean(!done && dueDate && dueDate.getTime() <= nowMs);
+            const isExpanded = Boolean(expandedIds[item.id]);
+            const isMenuOpen = sendMenuItemId === item.id;
+            const justSent = sentItemId === item.id;
+            const itemRecipients =
+              item.recipients && item.recipients.length > 0
+                ? item.recipients
+                : item.recipient
+                  ? [item.recipient]
+                  : [];
             const isDragging = draggedId === item.id;
             const isDragTarget = dragOverId === item.id && draggedId !== item.id;
 
@@ -451,82 +590,347 @@ export function ReminderWorkspace({
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={SPRING_COZY}
-                  className="group flex min-w-0 items-center justify-between gap-2 rounded-2xl p-3"
+                  className="group min-w-0 rounded-2xl p-3"
                   style={{
                     background: 'var(--surface-card)',
-                    border: `1px solid ${overdue ? 'rgba(251, 191, 36, 0.55)' : 'var(--border-subtle)'}`,
+                    border: `1px solid ${
+                      isMenuOpen || overdue
+                        ? 'rgba(251, 191, 36, 0.55)'
+                        : isExpanded
+                          ? `${theme.accentHex}45`
+                          : 'var(--border-subtle)'
+                    }`,
                   }}
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <span
-                      title="Drag to reorder reminders"
-                      className="shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
-                    >
-                      <GripVertical size={13} />
-                    </span>
-                    <button
-                      type="button"
-                      onPointerDown={() => setDragDisabled(true)}
-                      onClick={() => void onToggleDone(item)}
-                      aria-label={done ? 'Mark reminder active' : 'Mark reminder done'}
-                      title={done ? 'Mark active' : 'Mark done'}
-                      className={cn(
-                        'flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition',
-                        done
-                          ? 'border-emerald-400 bg-emerald-400 text-slate-950'
-                          : 'border-amber-400/60 hover:border-amber-400',
-                      )}
-                    >
-                      {done && <Check size={12} strokeWidth={3} />}
-                    </button>
-                    <div className="min-w-0 flex-1">
-                      <p
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span
+                        title="Drag to reorder reminders"
+                        className="shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                      >
+                        <GripVertical size={13} />
+                      </span>
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() => void onToggleDone(item)}
+                        aria-label={done ? 'Mark reminder active' : 'Mark reminder done'}
+                        title={done ? 'Mark active' : 'Mark done'}
                         className={cn(
-                          'truncate text-xs font-semibold',
-                          done ? 'line-through text-[var(--text-muted)]' : 'text-[var(--text-primary)]',
+                          'flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition',
+                          done
+                            ? 'border-emerald-400 bg-emerald-400 text-slate-950'
+                            : 'border-amber-400/60 hover:border-amber-400',
                         )}
                       >
-                        {item.title}
-                      </p>
-                      {dueDate && (
-                        <div className="mt-0.5 flex items-center gap-1.5">
-                          <Clock
-                            size={10}
-                            style={{ color: overdue ? '#fbbf24' : 'var(--text-muted)' }}
-                          />
-                          <span
-                            className="font-mono-axiom text-[10px]"
-                            style={{ color: overdue ? '#fbbf24' : 'var(--text-muted)' }}
-                          >
-                            {dueDate.toLocaleString([], {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                            {!done ? ` · ${formatCountdown(dueDate.getTime(), nowMs)}` : ''}
-                          </span>
+                        {done && <Check size={12} strokeWidth={3} />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() =>
+                          setExpandedIds((prev) => ({
+                            ...prev,
+                            [item.id]: !isExpanded,
+                          }))
+                        }
+                        className="min-w-0 flex-1 cursor-pointer text-left focus:outline-none"
+                      >
+                        <p
+                          className={cn(
+                            'text-xs font-semibold',
+                            isExpanded ? 'break-words' : 'truncate',
+                            done
+                              ? 'line-through text-[var(--text-muted)]'
+                              : 'text-[var(--text-primary)]',
+                          )}
+                        >
+                          {item.title}
+                        </p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                          {dueDate && (
+                            <span className="inline-flex items-center gap-1">
+                              <Clock
+                                size={10}
+                                style={{ color: overdue ? '#fbbf24' : 'var(--text-muted)' }}
+                              />
+                              <span
+                                className="font-mono-axiom text-[10px]"
+                                style={{ color: overdue ? '#fbbf24' : 'var(--text-muted)' }}
+                              >
+                                {dueDate.toLocaleString([], {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                                {!done ? ` · ${formatCountdown(dueDate.getTime(), nowMs)}` : ''}
+                              </span>
+                            </span>
+                          )}
+                          {justSent ? (
+                            <span className="font-mono-axiom inline-flex items-center gap-0.5 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                              <Check size={9} />
+                              <span>Sent!</span>
+                            </span>
+                          ) : (
+                            item.visibility !== 'private' && (
+                              <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-amber-300">
+                                <Users size={9} />
+                                <span>
+                                  Shared · {formatRecipientSummary(item.visibility, itemRecipients)}
+                                </span>
+                              </span>
+                            )
+                          )}
                         </div>
-                      )}
+                      </button>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        ref={isMenuOpen ? sendAnchorRef : undefined}
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSendError(null);
+                          sendAnchorRef.current = e.currentTarget;
+                          setSendMenuItemId((cur) => (cur === item.id ? null : item.id));
+                        }}
+                        aria-label="Send reminder"
+                        title="Send reminder to teammate or team"
+                        className={cn(
+                          'cursor-pointer rounded-lg p-1 transition hover:bg-white/[0.08]',
+                          isMenuOpen
+                            ? 'bg-white/[0.12] text-amber-300 opacity-100'
+                            : 'text-[var(--text-muted)] opacity-75 hover:text-amber-300 group-hover:opacity-100',
+                        )}
+                        style={justSent ? { color: '#34d399' } : undefined}
+                      >
+                        {justSent ? <Check size={13} /> : <Send size={13} />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() =>
+                          setExpandedIds((prev) => ({
+                            ...prev,
+                            [item.id]: !isExpanded,
+                          }))
+                        }
+                        aria-label="Toggle reminder details"
+                        title={isExpanded ? 'Collapse details' : 'Expand details'}
+                        className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-75 transition hover:bg-white/[0.08] hover:text-white group-hover:opacity-100"
+                      >
+                        {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() => void onDelete(item.id)}
+                        aria-label="Delete reminder"
+                        title="Delete reminder"
+                        className="cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onPointerDown={() => setDragDisabled(true)}
-                    onClick={() => void onDelete(item.id)}
-                    aria-label="Delete reminder"
-                    title="Delete reminder"
-                    className="shrink-0 cursor-pointer rounded-lg p-1 text-[var(--text-muted)] opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  {/* Expanded Reminder Details */}
+                  <AnimatePresence initial={false}>
+                    {isExpanded && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: 'auto' }}
+                        exit={{ opacity: 0, height: 0 }}
+                        className="overflow-hidden"
+                      >
+                        <div className="mt-2.5 space-y-2 border-t border-white/[0.08] pt-2.5 text-[11px]">
+                          {item.body.trim() && (
+                            <p className="whitespace-pre-wrap break-words leading-relaxed text-[var(--text-secondary)]">
+                              {item.body}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[var(--text-muted)]">
+                            <span>
+                              Status:{' '}
+                              <strong className="font-semibold text-[var(--text-primary)]">
+                                {done ? 'Done' : overdue ? 'Overdue' : 'Scheduled'}
+                              </strong>
+                            </span>
+                            {dueDate && (
+                              <span className="font-mono-axiom">
+                                Due: {dueDate.toLocaleString()}
+                              </span>
+                            )}
+                          </div>
+                          {item.visibility !== 'private' && itemRecipients.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="font-mono-axiom text-[9px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                                Shared with:
+                              </span>
+                              {itemRecipients.map((rec, idx) => (
+                                <span
+                                  key={`${rec.actorId ?? rec.handle}-${idx}`}
+                                  className="font-mono-axiom rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-amber-200"
+                                >
+                                  {rec.displayName || rec.handle}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </motion.div>
               </div>
             );
           })}
         </div>
       )}
+
+      {/* Portaled Mini Send Reminder Popup */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {activeSendItem && (
+              <motion.div
+                ref={sendMenuRef}
+                initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.96 }}
+                transition={SPRING_COZY}
+                onClick={(e) => e.stopPropagation()}
+                className="cozy-scroll fixed z-[9999] max-h-[280px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                style={{
+                  ...(sendMenuPos.top !== undefined ? { top: sendMenuPos.top } : {}),
+                  ...(sendMenuPos.bottom !== undefined ? { bottom: sendMenuPos.bottom } : {}),
+                  left: sendMenuPos.left,
+                  width: sendMenuPos.width,
+                  background: '#111216',
+                  border: `1px solid ${theme.accentHex}55`,
+                  boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${theme.glowRgba}`,
+                }}
+              >
+                <div className="font-mono-axiom px-2 py-1 text-[9px] font-bold uppercase tracking-[0.15em] text-slate-400">
+                  Remind Teammate / Team via SWM
+                </div>
+
+                {sendError && (
+                  <div className="mx-1 mb-1.5 flex items-start gap-1.5 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[10px] text-amber-200">
+                    <AlertTriangle size={12} className="mt-0.5 shrink-0 text-amber-400" />
+                    <span className="break-words">{sendError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={sendingId === activeSendItem.id}
+                  onClick={() =>
+                    void handleMiniSend(activeSendItem.id, {
+                      visibility: 'team_swm',
+                      recipients: [{ kind: 'team', handle: '@team', displayName: 'Team SWM' }],
+                    })
+                  }
+                  className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <Users size={12} style={{ color: theme.accentHex }} />
+                    <span className="font-semibold">All Team (@team)</span>
+                  </span>
+                  <Send size={10} className="text-slate-400" />
+                </button>
+
+                {teams.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-white/[0.08]" />
+                    <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      Teams
+                    </div>
+                    {teams.map((team) => {
+                      const memberRefs: RecipientRef[] = [];
+                      const seen = new Set<string>();
+                      for (const id of team.memberActorIds) {
+                        const actor = actorDirectory.get(id);
+                        if (actor && !seen.has(actor.actorId)) {
+                          seen.add(actor.actorId);
+                          memberRefs.push(actorToRecipientRef(actor));
+                        }
+                      }
+                      return (
+                        <button
+                          key={team.id}
+                          type="button"
+                          disabled={memberRefs.length === 0 || sendingId === activeSendItem.id}
+                          onClick={() =>
+                            void handleMiniSend(activeSendItem.id, {
+                              visibility: 'team_swm',
+                              recipients: memberRefs,
+                            })
+                          }
+                          className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Users size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                            <span className="truncate font-medium">{team.name}</span>
+                          </span>
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                            {memberRefs.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                <div className="my-1 border-t border-white/[0.08]" />
+                <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  Teammates & Agents
+                </div>
+
+                {activeContacts.length === 0 && activeAgents.length === 0 ? (
+                  <p className="px-2.5 py-2 text-[11px] text-slate-400">
+                    No active teammates or agents yet.
+                  </p>
+                ) : (
+                  [...activeContacts, ...activeAgents].map((actor) => (
+                    <button
+                      key={actor.actorId}
+                      type="button"
+                      disabled={sendingId === activeSendItem.id}
+                      onClick={() =>
+                        void handleMiniSend(activeSendItem.id, {
+                          visibility: 'team_swm',
+                          recipients: [actorToRecipientRef(actor)],
+                        })
+                      }
+                      className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {actor.kind === 'agent' ? (
+                          <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        ) : (
+                          <User size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        )}
+                        <span className="truncate">{actor.displayName || actor.handle}</span>
+                      </span>
+                      <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                        {actor.kind === 'agent' ? actor.agentRuntime ?? 'agent' : 'member'}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </div>
   );
 }

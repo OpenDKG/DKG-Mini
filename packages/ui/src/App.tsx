@@ -229,7 +229,10 @@ export function App() {
   const [injectedDraft, setInjectedDraft] = useState<{ nonce: number; text: string } | null>(null);
   const [peekToasts, setPeekToasts] = useState<PeekNotificationData[]>([]);
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
-  const [toastBanner, setToastBanner] = useState<string | null>(null);
+  const [toastBanner, setToastBanner] = useState<{
+    text: string;
+    tone: 'default' | 'warning';
+  } | null>(null);
 
   const [isTyping, setIsTyping] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
@@ -292,12 +295,15 @@ export function App() {
   const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
   const focusDnd = customization.focusDndMode;
 
-  const showBanner = useCallback((msg: string) => {
-    setToastBanner(msg);
-    setTimeout(() => {
-      setToastBanner((cur) => (cur === msg ? null : cur));
-    }, 2800);
-  }, []);
+  const showBanner = useCallback(
+    (msg: string, tone: 'default' | 'warning' = 'default') => {
+      setToastBanner({ text: msg, tone });
+      setTimeout(() => {
+        setToastBanner((cur) => (cur?.text === msg ? null : cur));
+      }, tone === 'warning' ? 4000 : 2800);
+    },
+    [],
+  );
 
   const flashMood = useCallback((mood: BotMood, durationMs = 2000) => {
     if (moodTimerRef.current) clearTimeout(moodTimerRef.current);
@@ -1789,6 +1795,7 @@ export function App() {
       visibility?: Visibility;
     },
   ) => {
+    const prevItem = items.find((i) => i.id === id);
     setItems((prev) =>
       prev.map((i) =>
         i.id === id
@@ -1805,11 +1812,18 @@ export function App() {
           : i,
       ),
     );
-    if (daemonOnline && !id.startsWith('local_')) {
-      const updated = await daemonApi.updateItem(id, patch);
-      setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+    try {
+      if (daemonOnline && !id.startsWith('local_')) {
+        const updated = await daemonApi.updateItem(id, patch);
+        setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+      }
+      flashMood('happy', 1400);
+    } catch (err) {
+      if (prevItem) {
+        setItems((prev) => prev.map((i) => (i.id === id ? prevItem : i)));
+      }
+      throw err;
     }
-    flashMood('happy', 1400);
   };
 
   const handleReorderItems = useCallback(
@@ -1839,16 +1853,39 @@ export function App() {
     [daemonOnline],
   );
 
+  const formatTargetLabel = (patch: ReturnType<typeof resolveTargetPatch>) =>
+    patch.visibility === 'private'
+      ? 'Only Me'
+      : patch.recipients.length === 1
+        ? patch.recipients[0].displayName || patch.recipients[0].handle
+        : `${patch.recipients[0]?.displayName || patch.recipients[0]?.handle} +${patch.recipients.length - 1}`;
+
   const handleSendSticky = async (itemId: string, target: TeamRecipientPickerValue) => {
     const patch = resolveTargetPatch(target);
-    await handleUpdateItemText(itemId, patch);
-    const targetLabel =
-      patch.visibility === 'private'
-        ? 'Only Me'
-        : patch.recipients.length === 1
-          ? patch.recipients[0].displayName || patch.recipients[0].handle
-          : `${patch.recipients[0]?.displayName || patch.recipients[0]?.handle} +${patch.recipients.length - 1}`;
-    showBanner(`Sticky sent to ${targetLabel}`);
+    try {
+      await handleUpdateItemText(itemId, patch);
+      showBanner(`Sticky sent to ${formatTargetLabel(patch)}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send sticky';
+      showBanner(msg, 'warning');
+      flashMood('error', 2000);
+      playChimeIfAllowed(playErrorChime);
+      throw err;
+    }
+  };
+
+  const handleSendReminder = async (itemId: string, target: TeamRecipientPickerValue) => {
+    const patch = resolveTargetPatch(target);
+    try {
+      await handleUpdateItemText(itemId, patch);
+      showBanner(`Reminder sent to ${formatTargetLabel(patch)}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send reminder';
+      showBanner(msg, 'warning');
+      flashMood('error', 2000);
+      playChimeIfAllowed(playErrorChime);
+      throw err;
+    }
   };
 
   const handleCreateAiPlan = async (
@@ -2814,13 +2851,21 @@ export function App() {
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -6 }}
                       className="font-mono-axiom mx-3 mb-1.5 rounded-xl px-2.5 py-1 text-[10px] font-semibold"
-                      style={{
-                        background: modeTheme.softTintRgba,
-                        border: `1px solid ${modeTheme.accentHex}55`,
-                        color: modeTheme.accentHex,
-                      }}
+                      style={
+                        toastBanner.tone === 'warning'
+                          ? {
+                              background: 'rgba(251, 191, 36, 0.16)',
+                              border: '1px solid rgba(251, 191, 36, 0.55)',
+                              color: '#fcd34d',
+                            }
+                          : {
+                              background: modeTheme.softTintRgba,
+                              border: `1px solid ${modeTheme.accentHex}55`,
+                              color: modeTheme.accentHex,
+                            }
+                      }
                     >
-                      {toastBanner}
+                      {toastBanner.text}
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -2898,6 +2943,7 @@ export function App() {
                           teams={teams}
                           daemonOnline={daemonOnline}
                           onCreateReminder={handleCreateReminder}
+                          onSendReminder={handleSendReminder}
                           onReorderItems={handleReorderItems}
                           onDismissAlert={handleDismissAlert}
                           onSnoozeAlert={handleSnoozeAlert}
