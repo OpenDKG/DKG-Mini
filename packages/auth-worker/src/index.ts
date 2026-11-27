@@ -1,0 +1,856 @@
+/**
+ * OpenDKG Zero-Telemetry Auth Worker (`auth.opendkg.org`)
+ *
+ * Lightweight Cloudflare Worker providing 6-digit email OTP verification,
+ * permanent `dkgm_u_...` actor IDs + unique `@handle` binding in D1, and
+ * multi-provider email delivery (SMTP2GO, Resend, Cloudflare Email Service).
+ *
+ * Zero runtime npm dependencies: uses only Web Standard APIs + D1/Email interfaces.
+ */
+
+export interface D1Meta {
+  changes?: number;
+  last_row_id?: number;
+  duration?: number;
+}
+
+export interface D1RunResult {
+  success: boolean;
+  meta?: D1Meta;
+}
+
+export interface D1AllResult<T = Record<string, unknown>> {
+  results: T[];
+  success: boolean;
+  meta?: D1Meta;
+}
+
+export interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<D1AllResult<T>>;
+  run(): Promise<D1RunResult>;
+}
+
+export interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+}
+
+export interface EmailSendMessage {
+  to: string;
+  from: { email: string; name?: string } | string;
+  subject: string;
+  text?: string;
+  html?: string;
+}
+
+export interface CloudflareEmailBinding {
+  send(message: EmailSendMessage): Promise<unknown>;
+}
+
+export interface AuthWorkerEnv {
+  DB: D1Database;
+  EMAIL?: CloudflareEmailBinding;
+  SMTP2GO_API_KEY?: string;
+  RESEND_API_KEY?: string;
+  MAIL_FROM?: string;
+  CF_MAIL_FROM?: string;
+  DEV_RETURN_OTP?: string;
+}
+
+export type MailProvider = 'smtp2go' | 'resend' | 'cloudflare' | 'local_dev' | 'unconfigured';
+
+export interface HandleCheckResult {
+  valid: boolean;
+  available: boolean;
+  normalizedHandle: string;
+  reason?: string;
+}
+
+export interface AccountRecord {
+  actorId: string;
+  handle: string;
+  displayName: string;
+  email: string;
+  emailVerified: boolean;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
+interface AccountRow {
+  email_normalized: string;
+  email: string;
+  actor_id: string;
+  handle: string;
+  display_name: string;
+  email_verified: number;
+  created_at: string;
+  last_login_at: string;
+}
+
+interface OtpChallengeRow {
+  challenge_id: string;
+  email_normalized: string;
+  email: string;
+  desired_handle: string | null;
+  display_name: string | null;
+  code_hash: string;
+  attempts: number;
+  expires_at: string;
+  created_at: string;
+}
+
+interface RateLimitRow {
+  bucket: string;
+  count: number;
+  window_start_ms: number;
+}
+
+class HttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const SERVICE_NAME = 'opendkg-auth';
+const SERVICE_VERSION = '1.1.0';
+const DEFAULT_MAIL_FROM = 'DKG Mini <noreply@opendkg.org>';
+const DEFAULT_CF_MAIL_FROM = 'noreply@auth.opendkg.org';
+const HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const OTP_TTL_MS = 10 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
+const MAX_IP_REQUESTS_PER_WINDOW = 15;
+const MAX_OTP_ATTEMPTS = 5;
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '86400',
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+function errorResponse(status: number, error: string, code?: string): Response {
+  return jsonResponse(code ? { error, code } : { error }, status);
+}
+
+export function resolveMailProvider(env: AuthWorkerEnv): MailProvider {
+  if (env.SMTP2GO_API_KEY?.trim()) return 'smtp2go';
+  if (env.RESEND_API_KEY?.trim()) return 'resend';
+  if (env.EMAIL && typeof env.EMAIL.send === 'function') return 'cloudflare';
+  if (env.DEV_RETURN_OTP === '1') return 'local_dev';
+  return 'unconfigured';
+}
+
+function normalizeHandle(raw: string): { valid: boolean; normalizedHandle: string; reason?: string } {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return { valid: false, normalizedHandle: '', reason: 'Handle is required' };
+  }
+  const normalized = trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
+  if (!HANDLE_REGEX.test(normalized)) {
+    return {
+      valid: false,
+      normalizedHandle: normalized,
+      reason: 'Handle must start with @ followed by 2-32 lowercase characters (a-z, 0-9, ., _, -)',
+    };
+  }
+  return { valid: true, normalizedHandle: normalized };
+}
+
+function normalizeAndValidateEmail(raw: unknown): { valid: boolean; email: string; emailNormalized: string } {
+  if (typeof raw !== 'string') {
+    return { valid: false, email: '', emailNormalized: '' };
+  }
+  const email = raw.trim();
+  const emailNormalized = email.toLowerCase();
+  if (!email || email.length > 254 || !EMAIL_REGEX.test(emailNormalized)) {
+    return { valid: false, email, emailNormalized };
+  }
+  return { valid: true, email, emailNormalized };
+}
+
+function randomHex(length: number): string {
+  const byteCount = Math.ceil(length / 2);
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex.slice(0, length);
+}
+
+function generateSixDigitCode(): string {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return String(100000 + (arr[0]! % 900000));
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const encoded = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildOtpEmailContent(params: {
+  code: string;
+  mode: 'login' | 'register';
+  handleHint: string | null;
+}): { subject: string; text: string; html: string } {
+  const { code, mode, handleHint } = params;
+  const actionLabel = mode === 'login' ? 'sign in to your OpenDKG account' : 'verify your email and create your OpenDKG account';
+  const handleLine = handleHint ? `Handle: ${handleHint}\n` : '';
+  const subject = `Your OpenDKG verification code: ${code}`;
+
+  const text = [
+    `Use this 6-digit code to ${actionLabel}:`,
+    '',
+    `  ${code}`,
+    '',
+    handleLine ? handleLine.trimEnd() : '',
+    'This code expires in 10 minutes and can be used once.',
+    'Security notice: Never share this code with anyone. OpenDKG support will never ask for your verification code.',
+    'If you did not request this code, you can safely ignore this email.',
+  ]
+    .filter((line, idx, arr) => !(line === '' && (idx === 0 || arr[idx - 1] === '')))
+    .join('\n');
+
+  const safeCode = escapeHtml(code);
+  const safeHandle = handleHint ? `<p style="margin:0 0 12px;color:#475569;font-size:14px;">Handle: <strong>${escapeHtml(handleHint)}</strong></p>` : '';
+  const html = [
+    '<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#0f172a;">',
+    '<h2 style="margin:0 0 12px;font-size:18px;">OpenDKG Verification Code</h2>',
+    `<p style="margin:0 0 16px;font-size:14px;line-height:1.5;">Use this 6-digit code to ${escapeHtml(actionLabel)}:</p>`,
+    `<div style="margin:0 0 16px;padding:14px 18px;background:#f1f5f9;border-radius:8px;font-size:28px;font-weight:700;letter-spacing:6px;text-align:center;font-family:monospace;">${safeCode}</div>`,
+    safeHandle,
+    '<p style="margin:0 0 8px;color:#475569;font-size:13px;">This code expires in 10 minutes and can only be used once.</p>',
+    '<p style="margin:0;color:#64748b;font-size:12px;">Security notice: Never share this code with anyone. If you did not request it, you can safely ignore this email.</p>',
+    '</div>',
+  ].join('');
+
+  return { subject, text, html };
+}
+
+async function sendOtpEmail(
+  env: AuthWorkerEnv,
+  provider: MailProvider,
+  to: string,
+  content: { subject: string; text: string; html: string },
+  fetchFn: typeof fetch
+): Promise<void> {
+  if (provider === 'unconfigured') {
+    throw new HttpError(503, 'Email delivery provider is not configured on auth.opendkg.org yet', 'MAIL_UNCONFIGURED');
+  }
+  if (provider === 'local_dev') {
+    return;
+  }
+
+  const mailFrom = env.MAIL_FROM?.trim() || DEFAULT_MAIL_FROM;
+
+  if (provider === 'smtp2go') {
+    const res = await fetchFn('https://api.smtp2go.com/v3/email/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: env.SMTP2GO_API_KEY!.trim(),
+        to: [to],
+        sender: mailFrom,
+        subject: content.subject,
+        text_body: content.text,
+        html_body: content.html,
+      }),
+    });
+    if (!res.ok) {
+      throw new HttpError(502, `SMTP2GO email delivery failed (HTTP ${res.status})`, 'MAIL_DELIVERY_FAILED');
+    }
+    return;
+  }
+
+  if (provider === 'resend') {
+    const res = await fetchFn('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${env.RESEND_API_KEY!.trim()}`,
+      },
+      body: JSON.stringify({
+        from: mailFrom,
+        to: [to],
+        subject: content.subject,
+        text: content.text,
+        html: content.html,
+      }),
+    });
+    if (!res.ok) {
+      throw new HttpError(502, `Resend email delivery failed (HTTP ${res.status})`, 'MAIL_DELIVERY_FAILED');
+    }
+    return;
+  }
+
+  // Cloudflare Email Service binding
+  const cfFrom = env.CF_MAIL_FROM?.trim() || DEFAULT_CF_MAIL_FROM;
+  try {
+    await env.EMAIL!.send({
+      to,
+      from: { email: cfFrom, name: 'DKG Mini (OpenDKG)' },
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+    });
+  } catch {
+    try {
+      await env.EMAIL!.send({
+        to,
+        from: cfFrom,
+        subject: content.subject,
+        text: content.text,
+        html: content.html,
+      });
+    } catch {
+      throw new HttpError(502, 'Cloudflare Email Service delivery failed', 'MAIL_DELIVERY_FAILED');
+    }
+  }
+}
+
+async function checkAndIncrementRateLimit(
+  db: D1Database,
+  buckets: Array<{ bucket: string; limit: number }>,
+  nowMs: number
+): Promise<void> {
+  const states: Array<{ bucket: string; exists: boolean; nextCount: number; nextWindowStart: number }> = [];
+
+  for (const { bucket, limit } of buckets) {
+    const row = await db
+      .prepare('SELECT bucket, count, window_start_ms FROM rate_limits WHERE bucket = ?')
+      .bind(bucket)
+      .first<RateLimitRow>();
+
+    if (!row) {
+      states.push({ bucket, exists: false, nextCount: 1, nextWindowStart: nowMs });
+    } else if (nowMs - row.window_start_ms >= RATE_LIMIT_WINDOW_MS) {
+      states.push({ bucket, exists: true, nextCount: 1, nextWindowStart: nowMs });
+    } else if (row.count >= limit) {
+      throw new HttpError(
+        429,
+        'Too many verification code requests. Please wait before trying again.',
+        'RATE_LIMITED'
+      );
+    } else {
+      states.push({ bucket, exists: true, nextCount: row.count + 1, nextWindowStart: row.window_start_ms });
+    }
+  }
+
+  for (const state of states) {
+    if (!state.exists) {
+      await db
+        .prepare('INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, ?, ?)')
+        .bind(state.bucket, state.nextCount, state.nextWindowStart)
+        .run();
+    } else {
+      await db
+        .prepare('UPDATE rate_limits SET count = ?, window_start_ms = ? WHERE bucket = ?')
+        .bind(state.nextCount, state.nextWindowStart, state.bucket)
+        .run();
+    }
+  }
+}
+
+function rowToAccount(row: AccountRow): AccountRecord {
+  return {
+    actorId: row.actor_id,
+    handle: row.handle,
+    displayName: row.display_name,
+    email: row.email,
+    emailVerified: row.email_verified === 1,
+    createdAt: row.created_at,
+    lastLoginAt: row.last_login_at,
+  };
+}
+
+function sanitizeHandleBaseFromEmail(emailNormalized: string): string {
+  const localPart = emailNormalized.split('@')[0] ?? 'user';
+  let base = localPart
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/[._-]+$/, '');
+  if (!base) base = 'user';
+  if (base.length === 1) base = `${base}0`;
+  return base.slice(0, 32);
+}
+
+async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: string): Promise<string> {
+  const base = sanitizeHandleBaseFromEmail(emailNormalized);
+  for (let suffixNum = 1; suffixNum <= 1000; suffixNum++) {
+    const suffix = suffixNum === 1 ? '' : String(suffixNum);
+    const maxBaseLen = 32 - suffix.length;
+    let stem = base.slice(0, maxBaseLen);
+    if (stem.length === 0) stem = 'u';
+    if (stem.length + suffix.length < 2) stem = `${stem}0`;
+    const candidate = `@${stem}${suffix}`;
+    const existing = await db
+      .prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
+      .bind(candidate)
+      .first<{ email_normalized: string }>();
+    if (!existing) {
+      return candidate;
+    }
+  }
+  return `@u_${randomHex(8)}`;
+}
+
+function isDefaultDisplayName(current: string, handle: string, email: string): boolean {
+  const local = email.split('@')[0] ?? '';
+  return current === handle.slice(1) || current === handle || current === local;
+}
+
+async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    throw new HttpError(400, 'Invalid JSON request body', 'INVALID_JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'Request body must be a JSON object', 'INVALID_JSON');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function handleCheckHandle(url: URL, env: AuthWorkerEnv): Promise<Response> {
+  const raw = url.searchParams.get('handle') ?? '';
+  const check = normalizeHandle(raw);
+  if (!check.valid) {
+    const result: HandleCheckResult = {
+      valid: false,
+      available: false,
+      normalizedHandle: check.normalizedHandle,
+      reason: check.reason,
+    };
+    return jsonResponse(result, 200);
+  }
+
+  const existing = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
+    .bind(check.normalizedHandle)
+    .first<{ email_normalized: string }>();
+
+  const result: HandleCheckResult = existing
+    ? {
+        valid: true,
+        available: false,
+        normalizedHandle: check.normalizedHandle,
+        reason: 'Handle is already registered',
+      }
+    : {
+        valid: true,
+        available: true,
+        normalizedHandle: check.normalizedHandle,
+      };
+  return jsonResponse(result, 200);
+}
+
+async function handleOtpRequest(
+  request: Request,
+  env: AuthWorkerEnv,
+  fetchFn: typeof fetch
+): Promise<Response> {
+  const body = await parseJsonBody(request);
+  const { valid, email, emailNormalized } = normalizeAndValidateEmail(body.email);
+  if (!valid) {
+    throw new HttpError(400, 'Valid email address is required', 'INVALID_EMAIL');
+  }
+
+  const mailProvider = resolveMailProvider(env);
+  if (mailProvider === 'unconfigured') {
+    throw new HttpError(
+      503,
+      'Email delivery provider is not configured on auth.opendkg.org yet',
+      'MAIL_UNCONFIGURED'
+    );
+  }
+
+  const clientIp =
+    request.headers.get('cf-connecting-ip')?.trim() ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown';
+
+  const nowMs = Date.now();
+  await checkAndIncrementRateLimit(
+    env.DB,
+    [
+      { bucket: `email:${emailNormalized}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
+      { bucket: `ip:${clientIp}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
+    ],
+    nowMs
+  );
+
+  const existingAccount = await env.DB.prepare(
+    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
+  )
+    .bind(emailNormalized)
+    .first<AccountRow>();
+
+  const mode: 'login' | 'register' = existingAccount ? 'login' : 'register';
+  const existingHandle = existingAccount ? existingAccount.handle : null;
+
+  let normalizedDesiredHandle: string | null = null;
+  if (mode === 'register' && typeof body.desiredHandle === 'string' && body.desiredHandle.trim() !== '') {
+    const check = normalizeHandle(body.desiredHandle);
+    if (!check.valid) {
+      throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
+    }
+    const handleOwner = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
+      .bind(check.normalizedHandle)
+      .first<{ email_normalized: string }>();
+    if (handleOwner && handleOwner.email_normalized !== emailNormalized) {
+      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    }
+    normalizedDesiredHandle = check.normalizedHandle;
+  }
+
+  const displayName =
+    typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null;
+
+  const code = generateSixDigitCode();
+  const codeHash = await sha256Hex(code);
+  const challengeId = crypto.randomUUID();
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
+  const effectiveDesiredHandle = existingHandle ?? normalizedDesiredHandle;
+
+  await env.DB.prepare(
+    'INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
+  )
+    .bind(
+      challengeId,
+      emailNormalized,
+      email,
+      effectiveDesiredHandle,
+      displayName,
+      codeHash,
+      expiresAt,
+      createdAt
+    )
+    .run();
+
+  const emailContent = buildOtpEmailContent({
+    code,
+    mode,
+    handleHint: effectiveDesiredHandle,
+  });
+
+  try {
+    await sendOtpEmail(env, mailProvider, email, emailContent, fetchFn);
+  } catch (err) {
+    await env.DB.prepare('DELETE FROM otp_challenges WHERE challenge_id = ?').bind(challengeId).run();
+    throw err;
+  }
+
+  const delivery = mailProvider === 'local_dev' ? 'local_dev' : 'opendkg_auth';
+  const message =
+    delivery === 'local_dev'
+      ? 'Verification code generated in local_dev mode.'
+      : 'Verification code sent to your email address.';
+
+  return jsonResponse(
+    {
+      challengeId,
+      email,
+      desiredHandle: effectiveDesiredHandle,
+      mode,
+      existingHandle,
+      expiresAt,
+      delivery,
+      message,
+      ...(env.DEV_RETURN_OTP === '1' ? { devCode: code } : {}),
+    },
+    200
+  );
+}
+
+async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Response> {
+  const body = await parseJsonBody(request);
+  const rawCode = typeof body.code === 'string' ? body.code.trim() : '';
+  if (!rawCode) {
+    throw new HttpError(400, 'Verification code is required', 'INVALID_OTP');
+  }
+
+  const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+  const emailInput = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+  if (!challengeId && !emailInput) {
+    throw new HttpError(400, 'challengeId or email is required', 'MISSING_CHALLENGE');
+  }
+
+  const challenge = challengeId
+    ? await env.DB.prepare(
+        'SELECT challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at FROM otp_challenges WHERE challenge_id = ?'
+      )
+        .bind(challengeId)
+        .first<OtpChallengeRow>()
+    : await env.DB.prepare(
+        'SELECT challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at FROM otp_challenges WHERE email_normalized = ? ORDER BY created_at DESC LIMIT 1'
+      )
+        .bind(emailInput)
+        .first<OtpChallengeRow>();
+
+  if (!challenge) {
+    throw new HttpError(400, 'Verification challenge not found or expired', 'CHALLENGE_NOT_FOUND');
+  }
+
+  if (emailInput && emailInput !== challenge.email_normalized) {
+    throw new HttpError(400, 'Verification challenge does not match email address', 'CHALLENGE_EMAIL_MISMATCH');
+  }
+
+  const nowMs = Date.now();
+  if (Date.parse(challenge.expires_at) <= nowMs) {
+    await env.DB.prepare('DELETE FROM otp_challenges WHERE challenge_id = ?')
+      .bind(challenge.challenge_id)
+      .run();
+    throw new HttpError(400, 'Verification code has expired. Please request a new code.', 'OTP_EXPIRED');
+  }
+
+  if (challenge.attempts >= MAX_OTP_ATTEMPTS) {
+    throw new HttpError(
+      429,
+      'Too many failed verification attempts. Please request a new code.',
+      'OTP_ATTEMPTS_EXCEEDED'
+    );
+  }
+
+  const attemptUpdate = await env.DB.prepare(
+    'UPDATE otp_challenges SET attempts = attempts + 1 WHERE challenge_id = ? AND attempts < ?'
+  )
+    .bind(challenge.challenge_id, MAX_OTP_ATTEMPTS)
+    .run();
+
+  if (attemptUpdate.meta && typeof attemptUpdate.meta.changes === 'number' && attemptUpdate.meta.changes === 0) {
+    throw new HttpError(
+      429,
+      'Too many failed verification attempts. Please request a new code.',
+      'OTP_ATTEMPTS_EXCEEDED'
+    );
+  }
+
+  const candidateHash = await sha256Hex(rawCode);
+  if (!timingSafeEqual(candidateHash, challenge.code_hash)) {
+    throw new HttpError(400, 'Invalid 6-digit verification code', 'INVALID_OTP');
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const explicitDisplayName =
+    (typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null) ??
+    challenge.display_name;
+
+  const existing = await env.DB.prepare(
+    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
+  )
+    .bind(challenge.email_normalized)
+    .first<AccountRow>();
+
+  if (existing) {
+    const nextDisplayName =
+      explicitDisplayName && isDefaultDisplayName(existing.display_name, existing.handle, existing.email)
+        ? explicitDisplayName
+        : existing.display_name;
+
+    await env.DB.prepare('UPDATE accounts SET last_login_at = ?, display_name = ? WHERE email_normalized = ?')
+      .bind(nowIso, nextDisplayName, existing.email_normalized)
+      .run();
+
+    await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
+      .bind(challenge.email_normalized)
+      .run();
+
+    return jsonResponse(
+      {
+        verified: true,
+        isNewAccount: false,
+        account: {
+          ...rowToAccount(existing),
+          displayName: nextDisplayName,
+          lastLoginAt: nowIso,
+        },
+      },
+      200
+    );
+  }
+
+  const explicitHandleRaw =
+    typeof body.desiredHandle === 'string' && body.desiredHandle.trim()
+      ? body.desiredHandle.trim()
+      : challenge.desired_handle;
+
+  let finalHandle: string;
+  if (explicitHandleRaw) {
+    const check = normalizeHandle(explicitHandleRaw);
+    if (!check.valid) {
+      throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
+    }
+    const handleOwner = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
+      .bind(check.normalizedHandle)
+      .first<{ email_normalized: string }>();
+    if (handleOwner) {
+      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    }
+    finalHandle = check.normalizedHandle;
+  } else {
+    finalHandle = await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized);
+  }
+
+  const finalDisplayName = explicitDisplayName ?? finalHandle.slice(1);
+  const actorId = `dkgm_u_${randomHex(16)}`;
+
+  try {
+    await env.DB.prepare(
+      'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
+    )
+      .bind(
+        challenge.email_normalized,
+        challenge.email,
+        actorId,
+        finalHandle,
+        finalDisplayName,
+        nowIso,
+        nowIso
+      )
+      .run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
+      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    }
+    throw err;
+  }
+
+  await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
+    .bind(challenge.email_normalized)
+    .run();
+
+  const account: AccountRecord = {
+    actorId,
+    handle: finalHandle,
+    displayName: finalDisplayName,
+    email: challenge.email,
+    emailVerified: true,
+    createdAt: nowIso,
+    lastLoginAt: nowIso,
+  };
+
+  return jsonResponse(
+    {
+      verified: true,
+      isNewAccount: true,
+      account,
+    },
+    200
+  );
+}
+
+export async function handleRequest(
+  request: Request,
+  env: AuthWorkerEnv,
+  opts?: { fetchFn?: typeof fetch }
+): Promise<Response> {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  const fetchFn = opts?.fetchFn ?? globalThis.fetch.bind(globalThis);
+  const url = new URL(request.url);
+  const path = url.pathname.length > 1 && url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
+
+  try {
+    if (path === '/health') {
+      if (request.method !== 'GET') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          service: SERVICE_NAME,
+          version: SERVICE_VERSION,
+          mailProvider: resolveMailProvider(env),
+          zeroTelemetry: true,
+        },
+        200
+      );
+    }
+
+    if (path === '/v1/handles/check') {
+      if (request.method !== 'GET') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleCheckHandle(url, env);
+    }
+
+    if (path === '/v1/otp/request') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleOtpRequest(request, env, fetchFn);
+    }
+
+    if (path === '/v1/otp/verify') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleOtpVerify(request, env);
+    }
+
+    return errorResponse(404, 'Not found', 'NOT_FOUND');
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return errorResponse(err.status, err.message, err.code);
+    }
+    return errorResponse(500, 'Internal authentication service error', 'INTERNAL_ERROR');
+  }
+}
+
+export default {
+  async fetch(request: Request, env: AuthWorkerEnv): Promise<Response> {
+    return handleRequest(request, env);
+  },
+};

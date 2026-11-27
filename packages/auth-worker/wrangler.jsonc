@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "dkg-mini-auth",
+  "main": "dist/index.js",
+  "compatibility_date": "2026-10-15",
+  // Bind custom domain route when deploying to production:
+  // "routes": [{ "pattern": "auth.opendkg.org", "custom_domain": true }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "opendkg-auth",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  "vars": {
+    "MAIL_FROM": "DKG Mini <noreply@opendkg.org>",
+    "CF_MAIL_FROM": "noreply@auth.opendkg.org"
+  }
+}
