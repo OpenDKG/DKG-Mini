@@ -38,11 +38,32 @@ interface RateLimitRow {
   window_start_ms: number;
 }
 
+interface KeyAccountRow {
+  public_key: string;
+  actor_id: string;
+  handle: string;
+  display_name: string;
+  email: string | null;
+  created_at: string;
+  last_login_at: string;
+}
+
+interface AuthChallengeRow {
+  challenge_id: string;
+  nonce: string;
+  purpose: string;
+  public_key: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
 /**
  * Minimal in-memory D1 mock implementing the exact queries used by auth-worker.
  */
 class MockD1Database implements D1Database {
   accounts = new Map<string, AccountRow>();
+  keyAccounts = new Map<string, KeyAccountRow>();
+  authChallenges = new Map<string, AuthChallengeRow>();
   otpChallenges = new Map<string, OtpChallengeRow>();
   rateLimits = new Map<string, RateLimitRow>();
 
@@ -83,6 +104,28 @@ class MockD1PreparedStatement implements D1PreparedStatement {
         }
       }
       return { results: [], success: true };
+    }
+
+    if (q.startsWith('SELECT public_key FROM key_accounts WHERE handle = ?')) {
+      const handle = String(this.params[0]).toLowerCase();
+      for (const acc of this.db.keyAccounts.values()) {
+        if (acc.handle.toLowerCase() === handle) {
+          return { results: [{ public_key: acc.public_key } as T], success: true };
+        }
+      }
+      return { results: [], success: true };
+    }
+
+    if (q.includes('FROM key_accounts WHERE public_key = ?')) {
+      const key = String(this.params[0]);
+      const acc = this.db.keyAccounts.get(key);
+      return { results: acc ? ([{ ...acc }] as T[]) : [], success: true };
+    }
+
+    if (q.includes('FROM auth_challenges WHERE challenge_id = ?')) {
+      const id = String(this.params[0]);
+      const row = this.db.authChallenges.get(id);
+      return { results: row ? ([{ ...row }] as T[]) : [], success: true };
     }
 
     if (q.includes('FROM accounts WHERE email_normalized = ?')) {
@@ -219,6 +262,73 @@ class MockD1PreparedStatement implements D1PreparedStatement {
       return { success: true, meta: { changes: 1 } };
     }
 
+    if (q.startsWith('INSERT INTO auth_challenges')) {
+      const [challengeId, nonce, purpose, publicKey, expiresAt, createdAt] = this.params as [
+        string,
+        string,
+        string,
+        string | null,
+        string,
+        string,
+      ];
+      this.db.authChallenges.set(challengeId, {
+        challenge_id: challengeId,
+        nonce,
+        purpose,
+        public_key: publicKey,
+        expires_at: expiresAt,
+        created_at: createdAt,
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
+
+    if (q.startsWith('DELETE FROM auth_challenges WHERE challenge_id = ?')) {
+      const id = String(this.params[0]);
+      const existed = this.db.authChallenges.delete(id);
+      return { success: true, meta: { changes: existed ? 1 : 0 } };
+    }
+
+    if (q.startsWith('INSERT INTO key_accounts')) {
+      const [publicKey, actorId, handle, displayName, email, createdAt, lastLoginAt] = this.params as [
+        string,
+        string,
+        string,
+        string,
+        string | null,
+        string,
+        string,
+      ];
+      if (this.db.keyAccounts.has(publicKey)) {
+        throw new Error('UNIQUE constraint failed: key_accounts.public_key');
+      }
+      for (const acc of this.db.keyAccounts.values()) {
+        if (acc.handle.toLowerCase() === handle.toLowerCase()) {
+          throw new Error('UNIQUE constraint failed: key_accounts.handle');
+        }
+        if (acc.actor_id === actorId) {
+          throw new Error('UNIQUE constraint failed: key_accounts.actor_id');
+        }
+      }
+      this.db.keyAccounts.set(publicKey, {
+        public_key: publicKey,
+        actor_id: actorId,
+        handle,
+        display_name: displayName,
+        email,
+        created_at: createdAt,
+        last_login_at: lastLoginAt,
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
+
+    if (q.startsWith('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')) {
+      const [lastLoginAt, publicKey] = this.params as [string, string];
+      const acc = this.db.keyAccounts.get(publicKey);
+      if (!acc) return { success: true, meta: { changes: 0 } };
+      acc.last_login_at = lastLoginAt;
+      return { success: true, meta: { changes: 1 } };
+    }
+
     throw new Error(`MockD1 unsupported RUN query: ${q}`);
   }
 }
@@ -267,7 +377,8 @@ describe('@dkg-mini/auth-worker', () => {
     expect(health).toEqual({
       ok: true,
       service: 'opendkg-auth',
-      version: '1.1.0',
+      version: '1.2.0',
+      authMethods: ['ed25519', 'otp'],
       mailProvider: 'resend',
       zeroTelemetry: true,
     });
@@ -656,5 +767,299 @@ describe('@dkg-mini/auth-worker', () => {
       env
     );
     expect(ipLimited.status).toBe(429);
+  });
+
+  it('supports Ed25519 challenge-response registration, login, cross-table handle checks, and replay/signature protection', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-27T14:00:00.000Z'));
+
+    function bytesToHex(buf: ArrayBuffer): string {
+      return Array.from(new Uint8Array(buf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+
+    async function generateEd25519Keypair() {
+      const kp = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+      const rawPub = await crypto.subtle.exportKey('raw', kp.publicKey);
+      return {
+        publicKeyHex: bytesToHex(rawPub),
+        privateKey: kp.privateKey,
+      };
+    }
+
+    async function signText(privateKey: CryptoKey, message: string): Promise<string> {
+      const sig = await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(message));
+      return bytesToHex(sig);
+    }
+
+    const db = new MockD1Database();
+    const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
+
+    const aliceKey = await generateEd25519Keypair();
+    const bobKey = await generateEd25519Keypair();
+
+    // 1. Challenge + register Alice (201 + deterministic dkgm_u_... actorId)
+    const ch1Res = await handleRequest(
+      makeRequest('/v1/key/challenge', {
+        method: 'POST',
+        body: { purpose: 'register', publicKey: aliceKey.publicKeyHex.toUpperCase() },
+        headers: { 'cf-connecting-ip': '203.0.113.50' },
+      }),
+      env
+    );
+    expect(ch1Res.status).toBe(200);
+    const ch1 = (await ch1Res.json()) as { challengeId: string; nonce: string; expiresAt: string };
+    expect(ch1.nonce).toMatch(/^[0-9a-f]{64}$/);
+
+    const regMsg = `opendkg-auth:v1:register:${ch1.challengeId}:${ch1.nonce}:@alice_key:${aliceKey.publicKeyHex}`;
+    const regSig = await signText(aliceKey.privateKey, regMsg);
+
+    const regRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: ch1.challengeId,
+          publicKey: ` ${aliceKey.publicKeyHex.toUpperCase()} `,
+          handle: 'Alice_Key',
+          displayName: 'Alice Key',
+          email: 'alice.key@opendkg.org',
+          signature: regSig,
+        },
+      }),
+      env
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = (await regRes.json()) as {
+      registered: boolean;
+      account: {
+        actorId: string;
+        handle: string;
+        displayName: string;
+        publicKey: string;
+        email?: string;
+        verified: boolean;
+        createdAt: string;
+        lastLoginAt: string;
+      };
+    };
+    expect(regJson.registered).toBe(true);
+    expect(regJson.account.actorId).toMatch(/^dkgm_u_[0-9a-f]{16}$/);
+    expect(regJson.account.handle).toBe('@alice_key');
+    expect(regJson.account.displayName).toBe('Alice Key');
+    expect(regJson.account.publicKey).toBe(aliceKey.publicKeyHex);
+    expect(regJson.account.email).toBe('alice.key@opendkg.org');
+    expect(regJson.account.verified).toBe(true);
+    expect(db.authChallenges.size).toBe(0);
+
+    // 2. Replayed challenge must fail with 400
+    const replayRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: ch1.challengeId,
+          publicKey: aliceKey.publicKeyHex,
+          handle: '@alice_key',
+          signature: regSig,
+        },
+      }),
+      env
+    );
+    expect(replayRes.status).toBe(400);
+
+    // 3. Re-registering same publicKey returns 200 registered: false with existing account
+    const chReRegRes = await handleRequest(
+      makeRequest('/v1/key/challenge', {
+        method: 'POST',
+        body: { purpose: 'register', publicKey: aliceKey.publicKeyHex },
+      }),
+      env
+    );
+    const chReReg = (await chReRegRes.json()) as { challengeId: string; nonce: string };
+    const reRegSig = await signText(
+      aliceKey.privateKey,
+      `opendkg-auth:v1:register:${chReReg.challengeId}:${chReReg.nonce}:@alice_key:${aliceKey.publicKeyHex}`
+    );
+    const reRegRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: chReReg.challengeId,
+          publicKey: aliceKey.publicKeyHex,
+          handle: '@alice_key',
+          signature: reRegSig,
+        },
+      }),
+      env
+    );
+    expect(reRegRes.status).toBe(200);
+    const reRegJson = (await reRegRes.json()) as { registered: boolean; account: { actorId: string; handle: string } };
+    expect(reRegJson.registered).toBe(false);
+    expect(reRegJson.account.actorId).toBe(regJson.account.actorId);
+    expect(reRegJson.account.handle).toBe('@alice_key');
+
+    // 4. /v1/handles/check sees @alice_key in key_accounts and @otp_user in accounts
+    db.accounts.set('otp@example.com', {
+      email_normalized: 'otp@example.com',
+      email: 'otp@example.com',
+      actor_id: 'dkgm_u_fedcba9876543210',
+      handle: '@otp_user',
+      display_name: 'OTP User',
+      email_verified: 1,
+      created_at: '2026-11-27T10:00:00.000Z',
+      last_login_at: '2026-11-27T10:00:00.000Z',
+    });
+
+    const checkKeyHandle = await handleRequest(makeRequest('/v1/handles/check?handle=ALICE_KEY'), env);
+    expect(checkKeyHandle.status).toBe(200);
+    expect(await checkKeyHandle.json()).toEqual({
+      valid: true,
+      available: false,
+      normalizedHandle: '@alice_key',
+      reason: 'Handle is already registered',
+    });
+
+    // 5. Duplicate handle collisions (409) across key_accounts and accounts, plus OTP -> key_accounts collision
+    const chDup1 = (await (
+      await handleRequest(makeRequest('/v1/key/challenge', { method: 'POST', body: { purpose: 'register' } }), env)
+    ).json()) as { challengeId: string; nonce: string };
+    const dupKeySig = await signText(
+      bobKey.privateKey,
+      `opendkg-auth:v1:register:${chDup1.challengeId}:${chDup1.nonce}:@alice_key:${bobKey.publicKeyHex}`
+    );
+    const dupKeyRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: chDup1.challengeId,
+          publicKey: bobKey.publicKeyHex,
+          handle: '@alice_key',
+          signature: dupKeySig,
+        },
+      }),
+      env
+    );
+    expect(dupKeyRes.status).toBe(409);
+    expect(await dupKeyRes.json()).toMatchObject({ code: 'HANDLE_TAKEN' });
+
+    const chDup2 = (await (
+      await handleRequest(makeRequest('/v1/key/challenge', { method: 'POST', body: { purpose: 'register' } }), env)
+    ).json()) as { challengeId: string; nonce: string };
+    const dupOtpSig = await signText(
+      bobKey.privateKey,
+      `opendkg-auth:v1:register:${chDup2.challengeId}:${chDup2.nonce}:@otp_user:${bobKey.publicKeyHex}`
+    );
+    const dupOtpRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: chDup2.challengeId,
+          publicKey: bobKey.publicKeyHex,
+          handle: '@otp_user',
+          signature: dupOtpSig,
+        },
+      }),
+      env
+    );
+    expect(dupOtpRes.status).toBe(409);
+    expect(await dupOtpRes.json()).toMatchObject({ code: 'HANDLE_TAKEN' });
+
+    const otpCollisionRes = await handleRequest(
+      makeRequest('/v1/otp/request', {
+        method: 'POST',
+        body: { email: 'newuser@opendkg.org', desiredHandle: '@alice_key' },
+      }),
+      env
+    );
+    expect(otpCollisionRes.status).toBe(409);
+    expect(await otpCollisionRes.json()).toMatchObject({ code: 'HANDLE_TAKEN' });
+
+    // 6. Invalid signature -> 401 INVALID_SIGNATURE
+    const chBadSig = (await (
+      await handleRequest(makeRequest('/v1/key/challenge', { method: 'POST', body: { purpose: 'register' } }), env)
+    ).json()) as { challengeId: string; nonce: string };
+    const wrongSig = await signText(
+      aliceKey.privateKey,
+      `opendkg-auth:v1:register:${chBadSig.challengeId}:${chBadSig.nonce}:@bob_key:${bobKey.publicKeyHex}`
+    );
+    const badSigRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: {
+          challengeId: chBadSig.challengeId,
+          publicKey: bobKey.publicKeyHex,
+          handle: '@bob_key',
+          signature: wrongSig,
+        },
+      }),
+      env
+    );
+    expect(badSigRes.status).toBe(401);
+    expect(await badSigRes.json()).toMatchObject({ code: 'INVALID_SIGNATURE' });
+
+    // 7. Challenge + login restores exact actorId & handle (200)
+    vi.advanceTimersByTime(60 * 1000);
+    const chLogin = (await (
+      await handleRequest(
+        makeRequest('/v1/key/challenge', {
+          method: 'POST',
+          body: { purpose: 'login', publicKey: aliceKey.publicKeyHex },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; nonce: string };
+    const loginSig = await signText(
+      aliceKey.privateKey,
+      `opendkg-auth:v1:login:${chLogin.challengeId}:${chLogin.nonce}:${aliceKey.publicKeyHex}`
+    );
+    const loginRes = await handleRequest(
+      makeRequest('/v1/key/login', {
+        method: 'POST',
+        body: {
+          challengeId: chLogin.challengeId,
+          publicKey: aliceKey.publicKeyHex,
+          signature: loginSig,
+        },
+      }),
+      env
+    );
+    expect(loginRes.status).toBe(200);
+    const loginJson = (await loginRes.json()) as {
+      verified: boolean;
+      account: { actorId: string; handle: string; publicKey: string; lastLoginAt: string };
+    };
+    expect(loginJson.verified).toBe(true);
+    expect(loginJson.account.actorId).toBe(regJson.account.actorId);
+    expect(loginJson.account.handle).toBe('@alice_key');
+    expect(loginJson.account.publicKey).toBe(aliceKey.publicKeyHex);
+    expect(loginJson.account.lastLoginAt).not.toBe(regJson.account.createdAt);
+
+    // 8. Unknown key login -> 404 ACCOUNT_NOT_FOUND
+    const chUnknown = (await (
+      await handleRequest(
+        makeRequest('/v1/key/challenge', {
+          method: 'POST',
+          body: { purpose: 'login', publicKey: bobKey.publicKeyHex },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; nonce: string };
+    const unknownSig = await signText(
+      bobKey.privateKey,
+      `opendkg-auth:v1:login:${chUnknown.challengeId}:${chUnknown.nonce}:${bobKey.publicKeyHex}`
+    );
+    const unknownLoginRes = await handleRequest(
+      makeRequest('/v1/key/login', {
+        method: 'POST',
+        body: {
+          challengeId: chUnknown.challengeId,
+          publicKey: bobKey.publicKeyHex,
+          signature: unknownSig,
+        },
+      }),
+      env
+    );
+    expect(unknownLoginRes.status).toBe(404);
+    expect(await unknownLoginRes.json()).toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
   });
 });

@@ -77,6 +77,17 @@ export interface AccountRecord {
   lastLoginAt: string;
 }
 
+export interface KeyAccountRecord {
+  actorId: string;
+  handle: string;
+  displayName: string;
+  publicKey: string;
+  email?: string;
+  verified: boolean;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
 interface AccountRow {
   email_normalized: string;
   email: string;
@@ -86,6 +97,25 @@ interface AccountRow {
   email_verified: number;
   created_at: string;
   last_login_at: string;
+}
+
+interface KeyAccountRow {
+  public_key: string;
+  actor_id: string;
+  handle: string;
+  display_name: string;
+  email: string | null;
+  created_at: string;
+  last_login_at: string;
+}
+
+interface AuthChallengeRow {
+  challenge_id: string;
+  nonce: string;
+  purpose: string;
+  public_key: string | null;
+  expires_at: string;
+  created_at: string;
 }
 
 interface OtpChallengeRow {
@@ -118,15 +148,18 @@ class HttpError extends Error {
 }
 
 const SERVICE_NAME = 'opendkg-auth';
-const SERVICE_VERSION = '1.1.0';
+const SERVICE_VERSION = '1.2.0';
 const DEFAULT_MAIL_FROM = 'DKG Mini <noreply@opendkg.org>';
 const DEFAULT_CF_MAIL_FROM = 'noreply@auth.opendkg.org';
 const HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const HEX_REGEX = /^[0-9a-f]+$/i;
 const OTP_TTL_MS = 10 * 60 * 1000;
+const KEY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
 const MAX_IP_REQUESTS_PER_WINDOW = 15;
+const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
 const MAX_OTP_ATTEMPTS = 5;
 
 const CORS_HEADERS: Record<string, string> = {
@@ -213,6 +246,56 @@ async function sha256Hex(input: string): Promise<string> {
     hex += bytes[i]!.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+function hexToBytes(hex: string, expectedBytes: number): Uint8Array<ArrayBuffer> | null {
+  if (hex.length !== expectedBytes * 2 || !HEX_REGEX.test(hex)) {
+    return null;
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(expectedBytes));
+  for (let i = 0; i < expectedBytes; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function normalizePublicKeyHex(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return hexToBytes(normalized, 32) ? normalized : null;
+}
+
+function normalizeSignatureHex(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return hexToBytes(normalized, 64) ? normalized : null;
+}
+
+async function verifyEd25519Signature(
+  publicKeyHex: string,
+  signatureHex: string,
+  message: string
+): Promise<boolean> {
+  const pubBytes = hexToBytes(publicKeyHex, 32);
+  const sigBytes = hexToBytes(signatureHex, 64);
+  if (!pubBytes || !sigBytes) {
+    return false;
+  }
+  try {
+    const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+    const msgBytes = new TextEncoder().encode(message);
+    return await crypto.subtle.verify('Ed25519', key, sigBytes, msgBytes);
+  } catch {
+    return false;
+  }
+}
+
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get('cf-connecting-ip')?.trim() ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -409,6 +492,38 @@ function rowToAccount(row: AccountRow): AccountRecord {
   };
 }
 
+function rowToKeyAccount(row: KeyAccountRow, lastLoginAtOverride?: string): KeyAccountRecord {
+  return {
+    actorId: row.actor_id,
+    handle: row.handle,
+    displayName: row.display_name,
+    publicKey: row.public_key,
+    ...(row.email ? { email: row.email } : {}),
+    verified: true,
+    createdAt: row.created_at,
+    lastLoginAt: lastLoginAtOverride ?? row.last_login_at,
+  };
+}
+
+async function isHandleRegisteredElsewhere(
+  db: D1Database,
+  normalizedHandle: string,
+  excludeEmailNormalized?: string
+): Promise<boolean> {
+  const emailOwner = await db
+    .prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
+    .bind(normalizedHandle)
+    .first<{ email_normalized: string }>();
+  if (emailOwner && emailOwner.email_normalized !== excludeEmailNormalized) {
+    return true;
+  }
+  const keyOwner = await db
+    .prepare('SELECT public_key FROM key_accounts WHERE handle = ?')
+    .bind(normalizedHandle)
+    .first<{ public_key: string }>();
+  return Boolean(keyOwner);
+}
+
 function sanitizeHandleBaseFromEmail(emailNormalized: string): string {
   const localPart = emailNormalized.split('@')[0] ?? 'user';
   let base = localPart
@@ -430,11 +545,7 @@ async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: strin
     if (stem.length === 0) stem = 'u';
     if (stem.length + suffix.length < 2) stem = `${stem}0`;
     const candidate = `@${stem}${suffix}`;
-    const existing = await db
-      .prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
-      .bind(candidate)
-      .first<{ email_normalized: string }>();
-    if (!existing) {
+    if (!(await isHandleRegisteredElsewhere(db, candidate))) {
       return candidate;
     }
   }
@@ -472,11 +583,9 @@ async function handleCheckHandle(url: URL, env: AuthWorkerEnv): Promise<Response
     return jsonResponse(result, 200);
   }
 
-  const existing = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
-    .bind(check.normalizedHandle)
-    .first<{ email_normalized: string }>();
+  const taken = await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle);
 
-  const result: HandleCheckResult = existing
+  const result: HandleCheckResult = taken
     ? {
         valid: true,
         available: false,
@@ -511,10 +620,7 @@ async function handleOtpRequest(
     );
   }
 
-  const clientIp =
-    request.headers.get('cf-connecting-ip')?.trim() ||
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown';
+  const clientIp = getClientIp(request);
 
   const nowMs = Date.now();
   await checkAndIncrementRateLimit(
@@ -541,10 +647,7 @@ async function handleOtpRequest(
     if (!check.valid) {
       throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
     }
-    const handleOwner = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
-      .bind(check.normalizedHandle)
-      .first<{ email_normalized: string }>();
-    if (handleOwner && handleOwner.email_normalized !== emailNormalized) {
+    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle, emailNormalized)) {
       throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
     }
     normalizedDesiredHandle = check.normalizedHandle;
@@ -729,10 +832,7 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     if (!check.valid) {
       throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
     }
-    const handleOwner = await env.DB.prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
-      .bind(check.normalizedHandle)
-      .first<{ email_normalized: string }>();
-    if (handleOwner) {
+    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
       throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
     }
     finalHandle = check.normalizedHandle;
@@ -789,6 +889,232 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
   );
 }
 
+async function consumeKeyChallenge(
+  db: D1Database,
+  challengeId: string,
+  expectedPurpose: 'register' | 'login',
+  publicKey: string,
+  nowMs: number
+): Promise<AuthChallengeRow> {
+  const challenge = await db
+    .prepare(
+      'SELECT challenge_id, nonce, purpose, public_key, expires_at, created_at FROM auth_challenges WHERE challenge_id = ?'
+    )
+    .bind(challengeId)
+    .first<AuthChallengeRow>();
+
+  if (!challenge) {
+    throw new HttpError(400, 'Auth challenge not found or expired', 'CHALLENGE_NOT_FOUND');
+  }
+
+  const deleted = await db
+    .prepare('DELETE FROM auth_challenges WHERE challenge_id = ?')
+    .bind(challengeId)
+    .run();
+
+  if (deleted.meta && typeof deleted.meta.changes === 'number' && deleted.meta.changes === 0) {
+    throw new HttpError(400, 'Auth challenge not found or expired', 'CHALLENGE_NOT_FOUND');
+  }
+
+  if (challenge.purpose !== expectedPurpose) {
+    throw new HttpError(400, 'Auth challenge purpose mismatch', 'INVALID_CHALLENGE_PURPOSE');
+  }
+
+  if (challenge.public_key && challenge.public_key !== publicKey) {
+    throw new HttpError(400, 'Auth challenge public key mismatch', 'CHALLENGE_KEY_MISMATCH');
+  }
+
+  if (Date.parse(challenge.expires_at) <= nowMs) {
+    throw new HttpError(400, 'Auth challenge has expired. Please request a new challenge.', 'CHALLENGE_EXPIRED');
+  }
+
+  return challenge;
+}
+
+async function handleKeyChallenge(request: Request, env: AuthWorkerEnv): Promise<Response> {
+  const body = await parseJsonBody(request);
+  if (body.purpose !== 'register' && body.purpose !== 'login') {
+    throw new HttpError(400, "purpose must be 'register' or 'login'", 'INVALID_PURPOSE');
+  }
+
+  let normalizedPublicKey: string | null = null;
+  if (body.publicKey !== undefined && body.publicKey !== null && body.publicKey !== '') {
+    normalizedPublicKey = normalizePublicKeyHex(body.publicKey);
+    if (!normalizedPublicKey) {
+      throw new HttpError(400, 'Valid 32-byte hex publicKey is required when provided', 'INVALID_PUBLIC_KEY');
+    }
+  }
+
+  const nowMs = Date.now();
+  await checkAndIncrementRateLimit(
+    env.DB,
+    [{ bucket: `key_ip:${getClientIp(request)}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
+    nowMs
+  );
+
+  const challengeId = crypto.randomUUID();
+  const nonce = randomHex(64);
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + KEY_CHALLENGE_TTL_MS).toISOString();
+
+  await env.DB.prepare(
+    'INSERT INTO auth_challenges (challenge_id, nonce, purpose, public_key, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  )
+    .bind(challengeId, nonce, body.purpose, normalizedPublicKey, expiresAt, createdAt)
+    .run();
+
+  return jsonResponse({ challengeId, nonce, expiresAt }, 200);
+}
+
+async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<Response> {
+  const body = await parseJsonBody(request);
+  const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+  if (!challengeId) {
+    throw new HttpError(400, 'challengeId is required', 'MISSING_CHALLENGE');
+  }
+
+  const publicKey = normalizePublicKeyHex(body.publicKey);
+  if (!publicKey) {
+    throw new HttpError(400, 'Valid 32-byte hex publicKey is required', 'INVALID_PUBLIC_KEY');
+  }
+
+  const signature = normalizeSignatureHex(body.signature);
+  if (!signature) {
+    throw new HttpError(400, 'Valid 64-byte hex signature is required', 'INVALID_SIGNATURE');
+  }
+
+  const rawHandle = typeof body.handle === 'string' ? body.handle : '';
+  const check = normalizeHandle(rawHandle);
+  if (!check.valid) {
+    throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
+  }
+
+  let optionalEmail: string | undefined;
+  if (body.email !== undefined && body.email !== null && body.email !== '') {
+    const emailCheck = normalizeAndValidateEmail(body.email);
+    if (!emailCheck.valid) {
+      throw new HttpError(400, 'Valid email address is required when email is provided', 'INVALID_EMAIL');
+    }
+    optionalEmail = emailCheck.email;
+  }
+
+  const nowMs = Date.now();
+  const challenge = await consumeKeyChallenge(env.DB, challengeId, 'register', publicKey, nowMs);
+
+  const message = `opendkg-auth:v1:register:${challengeId}:${challenge.nonce}:${check.normalizedHandle}:${publicKey}`;
+  const validSig = await verifyEd25519Signature(publicKey, signature, message);
+  if (!validSig) {
+    throw new HttpError(401, 'Invalid Ed25519 signature', 'INVALID_SIGNATURE');
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const existing = await env.DB.prepare(
+    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+  )
+    .bind(publicKey)
+    .first<KeyAccountRow>();
+
+  if (existing) {
+    await env.DB.prepare('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')
+      .bind(nowIso, publicKey)
+      .run();
+    return jsonResponse(
+      {
+        registered: false,
+        account: rowToKeyAccount(existing, nowIso),
+      },
+      200
+    );
+  }
+
+  if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
+    throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+  }
+
+  const displayName =
+    typeof body.displayName === 'string' && body.displayName.trim()
+      ? body.displayName.trim().slice(0, 80)
+      : check.normalizedHandle.slice(1);
+  const actorId = `dkgm_u_${(await sha256Hex(publicKey)).slice(0, 16)}`;
+
+  try {
+    await env.DB.prepare(
+      'INSERT INTO key_accounts (public_key, actor_id, handle, display_name, email, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+      .bind(publicKey, actorId, check.normalizedHandle, displayName, optionalEmail ?? null, nowIso, nowIso)
+      .run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
+      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    }
+    throw err;
+  }
+
+  const account: KeyAccountRecord = {
+    actorId,
+    handle: check.normalizedHandle,
+    displayName,
+    publicKey,
+    ...(optionalEmail ? { email: optionalEmail } : {}),
+    verified: true,
+    createdAt: nowIso,
+    lastLoginAt: nowIso,
+  };
+
+  return jsonResponse({ registered: true, account }, 201);
+}
+
+async function handleKeyLogin(request: Request, env: AuthWorkerEnv): Promise<Response> {
+  const body = await parseJsonBody(request);
+  const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+  if (!challengeId) {
+    throw new HttpError(400, 'challengeId is required', 'MISSING_CHALLENGE');
+  }
+
+  const publicKey = normalizePublicKeyHex(body.publicKey);
+  if (!publicKey) {
+    throw new HttpError(400, 'Valid 32-byte hex publicKey is required', 'INVALID_PUBLIC_KEY');
+  }
+
+  const signature = normalizeSignatureHex(body.signature);
+  if (!signature) {
+    throw new HttpError(400, 'Valid 64-byte hex signature is required', 'INVALID_SIGNATURE');
+  }
+
+  const nowMs = Date.now();
+  const challenge = await consumeKeyChallenge(env.DB, challengeId, 'login', publicKey, nowMs);
+
+  const message = `opendkg-auth:v1:login:${challengeId}:${challenge.nonce}:${publicKey}`;
+  const validSig = await verifyEd25519Signature(publicKey, signature, message);
+  if (!validSig) {
+    throw new HttpError(401, 'Invalid Ed25519 signature', 'INVALID_SIGNATURE');
+  }
+
+  const existing = await env.DB.prepare(
+    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+  )
+    .bind(publicKey)
+    .first<KeyAccountRow>();
+
+  if (!existing) {
+    throw new HttpError(404, 'Account not found for public key', 'ACCOUNT_NOT_FOUND');
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  await env.DB.prepare('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')
+    .bind(nowIso, publicKey)
+    .run();
+
+  return jsonResponse(
+    {
+      verified: true,
+      account: rowToKeyAccount(existing, nowIso),
+    },
+    200
+  );
+}
+
 export async function handleRequest(
   request: Request,
   env: AuthWorkerEnv,
@@ -812,6 +1138,7 @@ export async function handleRequest(
           ok: true,
           service: SERVICE_NAME,
           version: SERVICE_VERSION,
+          authMethods: ['ed25519', 'otp'],
           mailProvider: resolveMailProvider(env),
           zeroTelemetry: true,
         },
@@ -824,6 +1151,27 @@ export async function handleRequest(
         return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
       }
       return await handleCheckHandle(url, env);
+    }
+
+    if (path === '/v1/key/challenge') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleKeyChallenge(request, env);
+    }
+
+    if (path === '/v1/key/register') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleKeyRegister(request, env);
+    }
+
+    if (path === '/v1/key/login') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleKeyLogin(request, env);
     }
 
     if (path === '/v1/otp/request') {

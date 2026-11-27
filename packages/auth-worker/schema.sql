@@ -30,3 +30,24 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   count INTEGER NOT NULL,
   window_start_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS key_accounts (
+  public_key TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL UNIQUE,
+  handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name TEXT NOT NULL,
+  email TEXT,
+  created_at TEXT NOT NULL,
+  last_login_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_key_accounts_actor_id ON key_accounts(actor_id);
+
+CREATE TABLE IF NOT EXISTS auth_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  public_key TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
