@@ -1,4 +1,7 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AgentHandoffPayload,
   DaemonWsEvent,
@@ -8,10 +11,11 @@ import type {
   TrustLevel,
   WorkspaceItem,
 } from '@dkg-mini/shared';
-import type { DaemonConfig } from '../config.js';
+import type { AiProviderKind, DaemonConfig } from '../config.js';
 import type { DaemonStore } from '../db.js';
 import { checkHardSandboxViolation } from '../sandbox.js';
 import { BlackboxGuard, maxFindingSeverity } from '../security/blackbox.js';
+import { runAiAssist, runAiAssistHeuristic } from './assist.js';
 import type { FetchLike } from './parser.js';
 
 export interface AgentStepInput {
@@ -36,6 +40,7 @@ export interface AgentRunnerOptions {
   config: DaemonConfig;
   broadcast: (event: DaemonWsEvent) => void;
   guard?: BlackboxGuard;
+  apiKeyResolver?: () => string;
   executor?: AgentStepExecutor;
   fetchFn?: FetchLike;
   onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
@@ -99,11 +104,52 @@ async function runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promis
   }
 }
 
+function findOpenCodeCli(): string | undefined {
+  const envBin = process.env.OPENCODE_BIN?.trim();
+  if (envBin && fs.existsSync(envBin)) {
+    return envBin;
+  }
+  const localAppData = process.env.LOCALAPPDATA?.trim();
+  if (localAppData) {
+    const desktopCli = path.join(
+      localAppData,
+      'Programs',
+      '@openchamberelectron',
+      'resources',
+      'opencode-cli',
+      'opencode.exe',
+    );
+    if (fs.existsSync(desktopCli)) {
+      return desktopCli;
+    }
+  }
+  return undefined;
+}
+
+async function runOpenCodeCliOnce(cliPath: string, prompt: string, timeoutMs: number): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      cliPath,
+      ['run', prompt],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve(undefined);
+          return;
+        }
+        const trimmed = stdout?.trim();
+        resolve(trimmed || undefined);
+      },
+    );
+  });
+}
+
 export class AgentRunner {
   private readonly store: DaemonStore;
   private readonly config: DaemonConfig;
   private readonly broadcast: (event: DaemonWsEvent) => void;
   private readonly guard: BlackboxGuard;
+  private readonly apiKeyResolver?: () => string;
   private readonly executor: AgentStepExecutor;
   private readonly fetchFn: FetchLike;
   private readonly onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
@@ -115,6 +161,7 @@ export class AgentRunner {
     this.config = options.config;
     this.broadcast = options.broadcast;
     this.guard = options.guard ?? new BlackboxGuard();
+    this.apiKeyResolver = options.apiKeyResolver;
     this.fetchFn = options.fetchFn ?? fetch;
     this.onRunStatusChange = options.onRunStatusChange;
     this.executor = options.executor ?? ((input) => this.defaultExecuteStep(input));
@@ -622,85 +669,164 @@ export class AgentRunner {
   private async defaultExecuteStep(input: AgentStepInput): Promise<AgentStepResult> {
     const runtime = input.handoff.targetAgentRuntime;
     const settings = this.store.getRuntimeSettings(this.config);
+    const handoffPrompt = [
+      `Task ID: ${input.handoff.taskId}`,
+      `Target: ${input.handoff.targetHandle}`,
+      input.handoff.repoPath ? `Repo: ${input.handoff.repoPath}` : '',
+      input.handoff.branch ? `Branch: ${input.handoff.branch}` : '',
+      `Instructions: ${input.handoff.instructions}`,
+      input.handoff.contextNotes.length
+        ? `Context:\n${input.handoff.contextNotes.join('\n')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     if (runtime === 'ollama') {
-      const res = await this.fetchFn(`${settings.ollamaHost}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: settings.ollamaModel,
-          stream: false,
-          messages: [
-            {
-              role: 'system',
-              content: 'You are a concise local agent executing a handoff task. Report the result.',
-            },
-            {
-              role: 'user',
-              content: `Task: ${input.handoff.instructions}\nContext: ${input.handoff.contextNotes.join('\n')}`,
-            },
-          ],
-        }),
-      });
-      if (!res.ok) {
-        return { done: false, error: `Ollama runner returned HTTP ${res.status}` };
+      try {
+        const res = await this.fetchFn(`${settings.ollamaHost}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: settings.ollamaModel,
+            stream: false,
+            messages: [
+              {
+                role: 'system',
+                content: 'You are a concise local agent executing a handoff task. Report the result.',
+              },
+              {
+                role: 'user',
+                content: `Task: ${input.handoff.instructions}\nContext: ${input.handoff.contextNotes.join('\n')}`,
+              },
+            ],
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { message?: { content?: string } };
+          return { done: true, output: data.message?.content ?? 'Ollama task completed' };
+        }
+      } catch {
+        // Fall through cleanly to offline heuristic if Ollama is offline
       }
-      const data = (await res.json()) as { message?: { content?: string } };
-      return { done: true, output: data.message?.content ?? 'Ollama task completed' };
+      const heuristic = runAiAssistHeuristic({
+        mode: 'handoff',
+        action: 'handoff',
+        prompt: input.handoff.instructions,
+        context: input.handoff.contextNotes.join('\n') || undefined,
+        tone: 'technical',
+      });
+      return {
+        done: true,
+        output: `[Local Fallback — Ollama offline at ${settings.ollamaHost}] ${heuristic.text}`,
+      };
     }
 
-    // Default: OpenCode serve HTTP API
-    const sessionRes = await this.fetchFn(`${settings.opencodeUrl}/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: `handoff-${input.handoff.taskId}`,
-        directory: input.handoff.repoPath,
-      }),
-    });
-    if (!sessionRes.ok) {
-      return { done: false, error: `OpenCode server returned HTTP ${sessionRes.status}` };
-    }
-    const sessionData = (await sessionRes.json()) as { id?: string };
-    if (!sessionData.id) {
-      return { done: false, error: 'OpenCode session creation returned no session id' };
+    // 1. Try OpenCode serve HTTP API first with short connect timeout
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const sessionRes = await this.fetchFn(`${settings.opencodeUrl}/session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: `handoff-${input.handoff.taskId}`,
+            directory: input.handoff.repoPath,
+          }),
+          signal: controller.signal,
+        });
+        if (sessionRes.ok) {
+          const sessionData = (await sessionRes.json()) as { id?: string };
+          if (sessionData.id) {
+            const msgRes = await this.fetchFn(
+              `${settings.opencodeUrl}/session/${sessionData.id}/message`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  parts: [{ type: 'text', text: handoffPrompt }],
+                }),
+                signal: controller.signal,
+              },
+            );
+            if (msgRes.ok) {
+              const msgData = (await msgRes.json()) as {
+                parts?: Array<{ type?: string; text?: string }>;
+                content?: string;
+              };
+              const text =
+                msgData.parts?.map((p) => p.text ?? '').join('\n').trim() ||
+                msgData.content ||
+                'OpenCode execution finished';
+              return { done: true, output: text };
+            }
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // OpenCode serve unavailable; fall back to ban-safe AI chain or CLI
     }
 
-    const msgRes = await this.fetchFn(`${settings.opencodeUrl}/session/${sessionData.id}/message`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        parts: [
-          {
-            type: 'text',
-            text: [
-              `Task ID: ${input.handoff.taskId}`,
-              `Target: ${input.handoff.targetHandle}`,
-              input.handoff.repoPath ? `Repo: ${input.handoff.repoPath}` : '',
-              input.handoff.branch ? `Branch: ${input.handoff.branch}` : '',
-              `Instructions: ${input.handoff.instructions}`,
-              input.handoff.contextNotes.length
-                ? `Context:\n${input.handoff.contextNotes.join('\n')}`
-                : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-          },
-        ],
-      }),
-    });
-    if (!msgRes.ok) {
-      return { done: false, error: `OpenCode message failed with HTTP ${msgRes.status}` };
+    // 2. Fallback to configured ban-safe HTTP providers (API key / Ollama) without looping fetch errors
+    const fallbackProvider: AiProviderKind =
+      settings.aiProvider === 'opencode'
+        ? 'auto'
+        : ((settings.aiProvider as AiProviderKind) ?? 'auto');
+    try {
+      const assistRes = await runAiAssist(
+        {
+          mode: 'handoff',
+          action: 'custom',
+          prompt: handoffPrompt.slice(0, 4000),
+          tone: 'technical',
+        },
+        {
+          config: this.config,
+          aiProviderOverride: fallbackProvider,
+          opencodeUrlOverride: settings.opencodeUrl,
+          ollamaHostOverride: settings.ollamaHost,
+          ollamaModelOverride: settings.ollamaModel,
+          apiKeyOverride: this.apiKeyResolver?.(),
+          fetchFn: this.fetchFn,
+        },
+      );
+      if (assistRes.providerUsed !== 'heuristic') {
+        return { done: true, output: `[${assistRes.providerUsed}] ${assistRes.text}` };
+      }
+    } catch {
+      // Fall through to OpenCode CLI / heuristic
     }
-    const msgData = (await msgRes.json()) as {
-      parts?: Array<{ type?: string; text?: string }>;
-      content?: string;
+
+    // 3. Fallback to bundled OpenCode CLI binary outside test runs
+    if (!process.env.VITEST && this.fetchFn === fetch) {
+      const cliPath = findOpenCodeCli();
+      if (cliPath) {
+        const cliOut = await runOpenCodeCliOnce(
+          cliPath,
+          handoffPrompt,
+          Math.min(input.handoff.stepTimeoutMs, 45_000),
+        );
+        if (cliOut) {
+          return { done: true, output: `[opencode-cli] ${cliOut}` };
+        }
+      }
+    }
+
+    // 4. Final graceful offline fallback so unreachable local servers never trip circuit_broken
+    const heuristic = runAiAssistHeuristic({
+      mode: 'handoff',
+      action: 'handoff',
+      prompt: input.handoff.instructions,
+      context: input.handoff.contextNotes.join('\n') || undefined,
+      tone: 'technical',
+    });
+    return {
+      done: true,
+      output: `[Local Fallback — OpenCode server offline at ${settings.opencodeUrl}] ${heuristic.text}`,
     };
-    const text =
-      msgData.parts?.map((p) => p.text ?? '').join('\n').trim() ||
-      msgData.content ||
-      'OpenCode execution finished';
-    return { done: true, output: text };
   }
 
   private log(

@@ -245,6 +245,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     config,
     broadcast,
     guard,
+    apiKeyResolver: () => resolveAiApiKey(),
     executor: options.agentExecutor,
     fetchFn: options.fetchFn,
     onRunStatusChange: async (run, item) => {
