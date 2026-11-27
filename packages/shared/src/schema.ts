@@ -120,10 +120,21 @@ export const WorkspaceItemSchema = z.object({
   visibility: VisibilitySchema.default('private'),
   dkgUal: z.string().optional(),
   swmSynced: z.boolean().optional(),
+  sortOrder: z.number().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type WorkspaceItem = z.infer<typeof WorkspaceItemSchema>;
+
+export const TeamGroupSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1).max(80),
+  description: z.string().max(240).optional(),
+  memberActorIds: z.array(z.string()).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type TeamGroup = z.infer<typeof TeamGroupSchema>;
 
 export const ICON_SHAPES = ['squircle', 'orb', 'hex', 'pebble'] as const;
 export const IconShapeSchema = z.enum(ICON_SHAPES);

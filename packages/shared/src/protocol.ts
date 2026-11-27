@@ -11,6 +11,7 @@ import {
   RecipientRefSchema,
   StagedAttachmentSchema,
   StickyMetaSchema,
+  TrustLevelSchema,
   VisibilitySchema,
   WorkspaceItemSchema,
   WorkspaceModeSchema,
@@ -325,6 +326,39 @@ export const AddContactRequestSchema = z.object({
   autoAcceptHandoffs: z.boolean().default(false),
 });
 export type AddContactRequest = z.infer<typeof AddContactRequestSchema>;
+
+export const UpdateContactRequestSchema = z.object({
+  trustLevel: TrustLevelSchema.exclude(['self']).optional(),
+  autoAcceptHandoffs: z.boolean().optional(),
+  blocked: z.boolean().optional(),
+});
+export type UpdateContactRequest = z.infer<typeof UpdateContactRequestSchema>;
+
+export const OffboardContactRequestSchema = z.object({
+  block: z.boolean().optional(),
+  deleteContact: z.boolean().optional(),
+});
+export type OffboardContactRequest = z.infer<typeof OffboardContactRequestSchema>;
+
+export const CreateTeamRequestSchema = z.object({
+  name: z.string().min(1).max(80),
+  description: z.string().max(240).optional(),
+  memberActorIds: z.array(z.string().min(1)).optional(),
+});
+export type CreateTeamRequest = z.infer<typeof CreateTeamRequestSchema>;
+
+export const UpdateTeamRequestSchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  description: z.string().max(240).optional(),
+  memberActorIds: z.array(z.string().min(1)).optional(),
+});
+export type UpdateTeamRequest = z.infer<typeof UpdateTeamRequestSchema>;
+
+export const ReorderItemsRequestSchema = z.object({
+  mode: WorkspaceModeSchema,
+  orderedIds: z.array(z.string().min(1)).min(1),
+});
+export type ReorderItemsRequest = z.infer<typeof ReorderItemsRequestSchema>;
 
 export const EmailProviderPresetSchema = z.enum(['gmail', 'outlook', 'icloud', 'custom']);
 export type EmailProviderPreset = z.infer<typeof EmailProviderPresetSchema>;

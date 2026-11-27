@@ -26,6 +26,7 @@ export const ActorIdentitySchema = z.object({
   capabilities: z.array(z.string()).default([]),
   trustLevel: TrustLevelSchema.default('known'),
   autoAcceptHandoffs: z.boolean().default(false),
+  blocked: z.boolean().optional(),
   createdAt: z.string(),
 });
 export type ActorIdentity = z.infer<typeof ActorIdentitySchema>;
