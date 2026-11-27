@@ -1,0 +1,343 @@
+import type { WorkspaceItem } from '@dkg-mini/shared';
+import type { DaemonStore } from './db.js';
+import { LocalSecretVault } from './mail.js';
+
+export const DEFAULT_DKG_WIKI_URL = 'http://127.0.0.1:3929';
+export const DKG_WIKI_REPO_URL = 'https://github.com/OpenDKG/DKG-Wiki';
+
+const SETTING_WIKI_URL = 'dkgWikiUrl';
+const SETTING_WIKI_TOKEN_ENC = 'dkgWikiTokenEnc';
+
+export interface DkgWikiStatus {
+  url: string;
+  reachable: boolean;
+  repoUrl: string;
+  hasToken: boolean;
+  lastError?: string;
+}
+
+export interface UpdateDkgWikiSettingsInput {
+  url?: string;
+  token?: string;
+  clearToken?: boolean;
+}
+
+export interface PromoteItemToWikiOptions {
+  workspaceId?: string;
+  projectId?: string;
+  moduleId?: string | null;
+  status?: string;
+}
+
+export interface PromoteItemToWikiResult {
+  ok: boolean;
+  wikiUrl: string;
+  needsToken?: boolean;
+  workspaceId?: string;
+  projectId?: string;
+  node?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface DkgWikiBridgeOptions {
+  store: DaemonStore;
+  dataDir: string;
+  defaultUrl?: string;
+  fetchFn?: typeof fetch;
+  vault?: LocalSecretVault;
+}
+
+function validateWikiHttpUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid DKG-Wiki URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`DKG-Wiki URL must use http or https protocol: "${rawUrl}"`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function formatItemBodyForWiki(item: WorkspaceItem): string {
+  const parts: string[] = [];
+  if (item.body.trim()) {
+    parts.push(item.body.trim());
+  }
+  if (item.checklist && item.checklist.length > 0) {
+    const checklistLines = item.checklist.map(
+      (step) => `- [${step.done ? 'x' : ' '}] ${step.text}`,
+    );
+    parts.push(checklistLines.join('\n'));
+  }
+  if (parts.length === 0) {
+    return item.title;
+  }
+  return parts.join('\n\n');
+}
+
+function extractFirstId(payload: unknown, listKey: string): string | undefined {
+  const candidates = Array.isArray(payload)
+    ? payload
+    : typeof payload === 'object' &&
+        payload !== null &&
+        Array.isArray((payload as Record<string, unknown>)[listKey])
+      ? ((payload as Record<string, unknown>)[listKey] as unknown[])
+      : [];
+  const first = candidates[0];
+  if (typeof first === 'object' && first !== null && typeof (first as { id?: unknown }).id === 'string') {
+    return (first as { id: string }).id;
+  }
+  return undefined;
+}
+
+export class DkgWikiBridge {
+  private readonly store: DaemonStore;
+  private readonly defaultUrl: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly vault: LocalSecretVault;
+
+  constructor(options: DkgWikiBridgeOptions) {
+    this.store = options.store;
+    this.defaultUrl = (options.defaultUrl ?? DEFAULT_DKG_WIKI_URL).replace(/\/+$/, '');
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.vault = options.vault ?? new LocalSecretVault(options.dataDir);
+  }
+
+  public getConfiguredUrl(): string {
+    return (this.store.getSetting(SETTING_WIKI_URL) ?? this.defaultUrl).replace(/\/+$/, '');
+  }
+
+  public hasToken(): boolean {
+    return Boolean(this.store.getSetting(SETTING_WIKI_TOKEN_ENC));
+  }
+
+  private resolveToken(): string | undefined {
+    const encrypted = this.store.getSetting(SETTING_WIKI_TOKEN_ENC);
+    if (!encrypted) return undefined;
+    try {
+      const decrypted = this.vault.decrypt(encrypted).trim();
+      return decrypted || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private buildHeaders(includeJson = false): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const token = this.resolveToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  public async getStatus(): Promise<DkgWikiStatus> {
+    const url = this.getConfiguredUrl();
+    const hasToken = this.hasToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 580);
+
+    try {
+      const res = await this.fetchFn(`${url}/healthz`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        return {
+          url,
+          reachable: true,
+          repoUrl: DKG_WIKI_REPO_URL,
+          hasToken,
+        };
+      }
+      return {
+        url,
+        reachable: false,
+        repoUrl: DKG_WIKI_REPO_URL,
+        hasToken,
+        lastError: `DKG-Wiki healthz returned HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        url,
+        reachable: false,
+        repoUrl: DKG_WIKI_REPO_URL,
+        hasToken,
+        lastError: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  public async updateSettings(input: UpdateDkgWikiSettingsInput): Promise<DkgWikiStatus> {
+    if (input.url !== undefined) {
+      const cleanUrl = validateWikiHttpUrl(input.url);
+      this.store.setSetting(SETTING_WIKI_URL, cleanUrl);
+    }
+
+    if (input.clearToken) {
+      this.store.deleteSetting(SETTING_WIKI_TOKEN_ENC);
+    } else if (input.token !== undefined) {
+      const trimmed = input.token.trim();
+      if (trimmed) {
+        this.store.setSetting(SETTING_WIKI_TOKEN_ENC, this.vault.encrypt(trimmed));
+      } else {
+        this.store.deleteSetting(SETTING_WIKI_TOKEN_ENC);
+      }
+    }
+
+    return this.getStatus();
+  }
+
+  public async promoteItemToWiki(
+    item: WorkspaceItem,
+    opts: PromoteItemToWikiOptions = {},
+  ): Promise<PromoteItemToWikiResult> {
+    const wikiUrl = this.getConfiguredUrl();
+    const status = await this.getStatus();
+    if (!status.reachable) {
+      return {
+        ok: false,
+        wikiUrl,
+        error: status.lastError
+          ? `DKG-Wiki is unreachable at ${wikiUrl}: ${status.lastError}`
+          : `DKG-Wiki is unreachable at ${wikiUrl}`,
+      };
+    }
+
+    try {
+      let workspaceId = opts.workspaceId?.trim();
+      let projectId = opts.projectId?.trim();
+
+      if (!workspaceId) {
+        const wsRes = await this.fetchFn(`${wikiUrl}/api/v1/workspaces`, {
+          method: 'GET',
+          headers: this.buildHeaders(false),
+        });
+        if (wsRes.status === 401 || wsRes.status === 403) {
+          return {
+            ok: false,
+            needsToken: true,
+            wikiUrl,
+            error: 'DKG-Wiki rejected workspace lookup (401/403); configure a Wiki bearer token.',
+          };
+        }
+        if (!wsRes.ok) {
+          return {
+            ok: false,
+            wikiUrl,
+            error: `DKG-Wiki workspace discovery failed (${wsRes.status})`,
+          };
+        }
+        const wsPayload = await wsRes.json();
+        workspaceId = extractFirstId(wsPayload, 'workspaces');
+        if (!workspaceId) {
+          return {
+            ok: false,
+            wikiUrl,
+            error: 'No workspace found in DKG-Wiki',
+          };
+        }
+      }
+
+      if (!projectId) {
+        const projRes = await this.fetchFn(
+          `${wikiUrl}/api/v1/workspaces/${encodeURIComponent(workspaceId)}/projects`,
+          {
+            method: 'GET',
+            headers: this.buildHeaders(false),
+          },
+        );
+        if (projRes.status === 401 || projRes.status === 403) {
+          return {
+            ok: false,
+            needsToken: true,
+            wikiUrl,
+            error: 'DKG-Wiki rejected project lookup (401/403); configure a Wiki bearer token.',
+          };
+        }
+        if (!projRes.ok) {
+          return {
+            ok: false,
+            wikiUrl,
+            error: `DKG-Wiki project discovery failed (${projRes.status})`,
+          };
+        }
+        const projPayload = await projRes.json();
+        projectId = extractFirstId(projPayload, 'projects');
+        if (!projectId) {
+          return {
+            ok: false,
+            wikiUrl,
+            error: `No project found in DKG-Wiki workspace ${workspaceId}`,
+          };
+        }
+      }
+
+      const nodePayload = {
+        workspaceId,
+        projectId,
+        moduleId: opts.moduleId ?? null,
+        type: item.mode === 'plan' ? 'task' : 'note',
+        key: `dkg-mini/${item.id}`,
+        title: item.title,
+        body: formatItemBodyForWiki(item),
+        status: opts.status ?? 'local_draft',
+        meta: {
+          sourceType: 'dkg-mini',
+          sourceItemId: item.id,
+        },
+      };
+
+      const createRes = await this.fetchFn(`${wikiUrl}/api/v1/nodes`, {
+        method: 'POST',
+        headers: this.buildHeaders(true),
+        body: JSON.stringify(nodePayload),
+      });
+
+      if (createRes.status === 401 || createRes.status === 403) {
+        return {
+          ok: false,
+          needsToken: true,
+          wikiUrl,
+          error: 'DKG-Wiki rejected node creation (401/403); configure a valid Wiki bearer token.',
+        };
+      }
+
+      if (!createRes.ok) {
+        const detail = await createRes.text().catch(() => '');
+        return {
+          ok: false,
+          wikiUrl,
+          error: `DKG-Wiki node creation failed (${createRes.status})${detail ? `: ${detail}` : ''}`,
+        };
+      }
+
+      const created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+      const node =
+        typeof created.node === 'object' && created.node !== null
+          ? (created.node as Record<string, unknown>)
+          : created;
+
+      return {
+        ok: true,
+        wikiUrl,
+        workspaceId,
+        projectId,
+        node,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        wikiUrl,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+}
