@@ -86,7 +86,7 @@ export function EdgePill({
   useEffect(() => {
     if (isMicro) return;
     if (capturePillMode !== 'idle') {
-      void setTauriPillSize(128, 152);
+      void setTauriPillSize(148, 168);
     } else {
       void setTauriPillSize(76, 128);
     }
@@ -290,12 +290,17 @@ export function EdgePill({
     return (
       <motion.div
         onContextMenu={onContextMenu}
+        onPointerDown={(e) => {
+          if (e.button === 0 && !(e.target as HTMLElement).closest('button') && isTauriRuntime()) {
+            void startTauriWindowDrag();
+          }
+        }}
         initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
         animate={{ opacity: 1, x: 0, scale: 1 }}
         exit={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
         transition={SPRING_COZY}
         className={cn(
-          'select-none-chrome relative flex h-[138px] w-[112px] flex-col items-center justify-between p-2.5 text-slate-100 backdrop-blur-2xl',
+          'select-none-chrome relative flex h-[144px] w-[132px] cursor-grab flex-col items-center justify-between p-2.5 text-slate-100 backdrop-blur-2xl active:cursor-grabbing',
           isRight ? 'rounded-l-[22px] rounded-r-[12px]' : 'rounded-r-[22px] rounded-l-[12px]',
         )}
         style={{

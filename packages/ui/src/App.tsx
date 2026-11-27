@@ -22,11 +22,15 @@ import {
   Minimize2,
   PanelLeft,
   PanelRight,
+  Pause,
   Pin,
   PinOff,
+  Play,
   Search,
   Settings,
+  Square,
   Users,
+  Video,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -78,6 +82,7 @@ import {
   notifyUser,
   openTauriCapturesFolder,
   setTauriDockSide,
+  setTauriPillSize,
   setTauriWindowMode,
   startTauriWindowDrag,
   writeTauriClipboardText,
@@ -111,8 +116,20 @@ import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipi
 import {
   AreaSelectionOverlay,
   CaptureMenuPopover,
+  formatRecTime,
   type CapturePillMode,
 } from './components/capture/CaptureControls';
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -1066,6 +1083,11 @@ export function App() {
     }
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.requestData();
+      } catch {
+        // Ignore requestData errors on browsers that flush on stop
+      }
       recorder.stop();
     }
   }, []);
@@ -1088,22 +1110,50 @@ export function App() {
       showBanner('Screen recording is not supported in this runtime.');
       return;
     }
+    const prevMode: WindowDisplayMode =
+      windowMode === 'capture_overlay' || windowMode === 'capture_picker' ? 'expanded' : windowMode;
+
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: captureIncludeAudio,
-      });
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-          ? 'video/webm;codecs=vp8'
-          : 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      // WebView2 requires a tall/wide window (>= 600px) so its native getDisplayMedia picker isn't clipped.
+      if (isTauriRuntime()) {
+        setWindowMode('capture_picker');
+        await setTauriWindowMode('capture_picker', dockSide);
+        await new Promise((r) => setTimeout(r, 140));
+      }
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 30 } },
+          audio: captureIncludeAudio,
+        });
+      } catch (firstErr) {
+        if (!captureIncludeAudio) throw firstErr;
+        // System/tab audio often throws NotSupportedError/OverconstrainedError when sharing a single window.
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 30 } },
+          audio: false,
+        });
+        showBanner('Recording video (system audio unavailable for selected source).');
+      }
+
+      const preferredTypes = [
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ];
+      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ?? 'video/webm';
+      const recorderOptions: MediaRecorderOptions = MediaRecorder.isTypeSupported(mimeType)
+        ? { mimeType, videoBitsPerSecond: 2_500_000 }
+        : { videoBitsPerSecond: 2_500_000 };
+
+      const recorder = new MediaRecorder(stream, recorderOptions);
       mediaStreamRef.current = stream;
       mediaRecorderRef.current = recorder;
       recChunksRef.current = [];
       setRecordingDurationSec(0);
       setRecordingPaused(false);
+      await setTauriPillSize(148, 168);
       setCapturePillMode('recording');
       setWindowMode('pill');
 
@@ -1131,40 +1181,58 @@ export function App() {
         mediaStreamRef.current = null;
         setCapturePillMode('idle');
         setRecordingPaused(false);
+        void setTauriPillSize(76, 128);
         expandPanel(false);
 
-        if (chunks.length > 0) {
-          const blob = new Blob(chunks, { type: mimeType });
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const result = typeof reader.result === 'string' ? reader.result : '';
-            const b64 = result.split(',')[1];
-            if (b64) {
-              void persistCapturedAsset('recording', mimeType, b64);
-              flashMood('happy', 1600);
-              playChimeIfAllowed(playSuccessChime);
-            }
-          };
-          reader.readAsDataURL(blob);
+        if (chunks.length === 0) {
+          showBanner('Recording was empty — keep recording for at least 1 second.');
+          return;
         }
+
+        void (async () => {
+          try {
+            const blob = new Blob(chunks, { type: mimeType });
+            const b64 = await blobToBase64(blob);
+            if (!b64) {
+              showBanner('Recording produced empty video data.');
+              return;
+            }
+            await persistCapturedAsset('recording', mimeType, b64);
+            flashMood('happy', 1600);
+            playChimeIfAllowed(playSuccessChime);
+          } catch (saveErr) {
+            flashMood('error', 2000);
+            playChimeIfAllowed(playErrorChime);
+            showBanner(
+              saveErr instanceof Error ? `Save recording failed: ${saveErr.message}` : 'Save recording failed',
+            );
+          }
+        })();
       };
 
       stream.getVideoTracks()[0]?.addEventListener('ended', handleStopScreenRecording);
-      recorder.start(500);
+      recorder.start(1000);
     } catch (err) {
       mediaRecorderRef.current = null;
       mediaStreamRef.current = null;
       setCapturePillMode('idle');
+      void setTauriPillSize(76, 128);
+      setWindowMode(prevMode);
+      if (isTauriRuntime()) {
+        void setTauriWindowMode(prevMode, dockSide);
+      }
       showBanner(err instanceof Error ? err.message : 'Screen recording canceled.');
     }
   }, [
     captureIncludeAudio,
+    dockSide,
     expandPanel,
     flashMood,
     handleStopScreenRecording,
     persistCapturedAsset,
     playChimeIfAllowed,
     showBanner,
+    windowMode,
   ]);
 
   useEffect(() => {
@@ -1866,6 +1934,27 @@ export function App() {
                 onCaptureRegion={(region) => void handleCaptureRegion(region)}
                 onCaptureFullScreen={() => void handleCaptureFullScreen()}
               />
+            ) : windowMode === 'capture_picker' ? (
+              <motion.div
+                key="capture-picker-backdrop"
+                initial={{ opacity: 0, scale: 0.96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                transition={SPRING_COZY}
+                className="flex h-[580px] w-[820px] flex-col items-center justify-end rounded-3xl border border-white/10 bg-[#111216]/70 p-6 text-center backdrop-blur-md"
+              >
+                <div className="inline-flex items-center gap-2 rounded-full border border-rose-400/40 bg-[#17181f]/95 px-4 py-2 text-xs font-semibold text-white shadow-xl">
+                  <Video size={14} className="text-rose-400" />
+                  <span>Select a screen or window above to start recording…</span>
+                  <button
+                    type="button"
+                    onClick={() => expandPanel(false)}
+                    className="ml-2 cursor-pointer rounded-full bg-white/10 px-2.5 py-0.5 text-[10px] font-bold text-slate-200 hover:bg-white/20"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </motion.div>
             ) : !expanded && !isFullScreenMobile ? (
               windowMode === 'hidden' && !inTauri ? (
                 <motion.button
@@ -2107,8 +2196,14 @@ export function App() {
                       onStartAreaSelection={handleStartAreaSelection}
                       onStartScreenRecording={() => void handleStartScreenRecording()}
                       onToggleScreenshotPill={() => {
-                        setCapturePillMode((m) => (m === 'screenshot' ? 'idle' : 'screenshot'));
-                        setWindowMode('pill');
+                        const nextMode = capturePillMode === 'screenshot' ? 'idle' : 'screenshot';
+                        void setTauriPillSize(
+                          nextMode === 'screenshot' ? 148 : 76,
+                          nextMode === 'screenshot' ? 168 : 128,
+                        ).then(() => {
+                          setCapturePillMode(nextMode);
+                          setWindowMode('pill');
+                        });
                       }}
                       onOpenCapturesFolder={() => void handleOpenCaptures()}
                     />
@@ -2308,6 +2403,48 @@ export function App() {
                       )}
                   </div>
                 </header>
+
+                {/* Live Screen Recording Control Banner inside Expanded Panel */}
+                <AnimatePresence>
+                  {capturePillMode === 'recording' && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-2xl border border-rose-400/55 bg-rose-500/15 px-3 py-2"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={cn(
+                            'h-2.5 w-2.5 rounded-full bg-rose-500',
+                            !recordingPaused && 'animate-pulse',
+                          )}
+                        />
+                        <span className="font-mono-axiom text-xs font-extrabold text-white">
+                          {recordingPaused ? 'PAUSED' : 'REC'} {formatRecTime(recordingDurationSec)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleTogglePauseRecording}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold text-white hover:bg-white/20"
+                        >
+                          {recordingPaused ? <Play size={11} /> : <Pause size={11} />}
+                          <span>{recordingPaused ? 'Resume' : 'Pause'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleStopScreenRecording}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1 text-[10px] font-bold text-slate-950 hover:bg-rose-400"
+                        >
+                          <Square size={10} className="fill-current" />
+                          <span>Stop & Save</span>
+                        </button>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
                 {/* Global Reminder Alarm Banner (visible on ALL mode tabs) */}
                 <AnimatePresence>
