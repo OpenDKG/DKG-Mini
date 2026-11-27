@@ -16,9 +16,10 @@ const PILL_WIDTH: f64 = 76.0;
 const PILL_HEIGHT: f64 = 128.0;
 const MICRO_WIDTH: f64 = 44.0;
 const MICRO_HEIGHT: f64 = 44.0;
-const EXPANDED_WIDTH: f64 = 468.0;
-const EXPANDED_HEIGHT: f64 = 688.0;
+const EXPANDED_WIDTH: f64 = 496.0;
+const EXPANDED_HEIGHT: f64 = 696.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
+const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 110.0;
 
 #[derive(Debug, Clone, Deserialize)]
 struct CaptureRegion {
@@ -35,9 +36,38 @@ struct CaptureScreenResult {
     base64_png: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedWindowState {
+    dock_side: String,
+    snapped: bool,
+    anchor_y_ratio: f64,
+    custom_pos: Option<(i32, i32)>,
+}
+
+impl Default for PersistedWindowState {
+    fn default() -> Self {
+        Self {
+            dock_side: "right".to_string(),
+            snapped: true,
+            anchor_y_ratio: 0.5,
+            custom_pos: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WindowAnchorState {
+    dock_side: String,
+    snapped: bool,
+    anchor_y_ratio: f64,
+}
+
 struct AppState {
     window_mode: Mutex<String>,
     dock_side: Mutex<String>,
+    snapped: Mutex<bool>,
+    anchor_y_ratio: Mutex<f64>,
     custom_pos: Mutex<Option<(i32, i32)>>,
     pill_size: Mutex<(f64, f64)>,
 }
@@ -47,9 +77,106 @@ impl Default for AppState {
         Self {
             window_mode: Mutex::new("pill".to_string()),
             dock_side: Mutex::new("right".to_string()),
+            snapped: Mutex::new(true),
+            anchor_y_ratio: Mutex::new(0.5),
             custom_pos: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
         }
+    }
+}
+
+fn resolve_data_dir() -> PathBuf {
+    if let Ok(data_dir) = std::env::var("DKG_MINI_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(r"H:\DKG-Mini-Runtime\data")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".dkg-mini");
+            }
+        }
+        std::env::temp_dir().join("dkg-mini")
+    }
+}
+
+fn window_state_path() -> PathBuf {
+    resolve_data_dir().join("window-state.json")
+}
+
+fn sanitize_anchor_y_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn load_persisted_window_state() -> PersistedWindowState {
+    let path = window_state_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return PersistedWindowState::default();
+    };
+    let Ok(mut parsed) = serde_json::from_str::<PersistedWindowState>(&raw) else {
+        return PersistedWindowState::default();
+    };
+    parsed.dock_side =
+        normalize_dock_side(&parsed.dock_side).unwrap_or_else(|_| "right".to_string());
+    parsed.anchor_y_ratio = sanitize_anchor_y_ratio(parsed.anchor_y_ratio);
+    if parsed.snapped {
+        parsed.custom_pos = None;
+    }
+    parsed
+}
+
+fn save_persisted_window_state(persisted: &PersistedWindowState) {
+    let path = window_state_path();
+    if let Some(parent) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("[dkg-mini] failed to create data dir for window state: {err}");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(persisted) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&path, json) {
+                eprintln!("[dkg-mini] failed to persist window state: {err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("[dkg-mini] failed to serialize window state: {err}");
+        }
+    }
+}
+
+fn snapshot_persisted_state(state: &AppState) -> PersistedWindowState {
+    let dock_side = state
+        .dock_side
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "right".to_string());
+    let snapped = state.snapped.lock().map(|g| *g).unwrap_or(true);
+    let anchor_y_ratio = state
+        .anchor_y_ratio
+        .lock()
+        .map(|g| sanitize_anchor_y_ratio(*g))
+        .unwrap_or(0.5);
+    let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+
+    PersistedWindowState {
+        dock_side,
+        snapped,
+        anchor_y_ratio,
+        custom_pos,
     }
 }
 
@@ -121,6 +248,8 @@ fn apply_window_geometry(
     window: &WebviewWindow,
     mode: &str,
     dock_side: &str,
+    snapped: bool,
+    anchor_y_ratio: f64,
     custom_pos: Option<(i32, i32)>,
     pill_size: (f64, f64),
 ) -> Result<(), String> {
@@ -194,23 +323,26 @@ fn apply_window_geometry(
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
 
-        let (x, y) = if let Some((cx, cy)) = custom_pos {
-            clamp_to_work_area(cx, cy, phys_w, phys_h, &monitor)
-        } else {
-            let work_area = monitor.work_area();
-            let wa_x = work_area.position.x;
-            let wa_y = work_area.position.y;
-            let wa_w = work_area.size.width as i32;
-            let wa_h = work_area.size.height as i32;
-            let margin_x = (EDGE_MARGIN_LOGICAL * scale).round() as i32;
+        let (x, y) = match (!snapped, custom_pos) {
+            (true, Some((cx, cy))) => clamp_to_work_area(cx, cy, phys_w, phys_h, &monitor),
+            _ => {
+                let work_area = monitor.work_area();
+                let wa_x = work_area.position.x;
+                let wa_y = work_area.position.y;
+                let wa_w = work_area.size.width as i32;
+                let wa_h = work_area.size.height as i32;
+                let margin_x = (EDGE_MARGIN_LOGICAL * scale).round() as i32;
 
-            let edge_x = if dock_side == "left" {
-                wa_x + margin_x
-            } else {
-                wa_x + wa_w - phys_w - margin_x
-            };
-            let center_y = wa_y + ((wa_h - phys_h).max(0) / 2);
-            (edge_x, center_y)
+                let edge_x = if dock_side == "left" {
+                    wa_x + margin_x
+                } else {
+                    wa_x + wa_w - phys_w - margin_x
+                };
+                let ratio = sanitize_anchor_y_ratio(anchor_y_ratio);
+                let anchored_y =
+                    wa_y + (((wa_h - phys_h).max(0) as f64) * ratio).round() as i32;
+                clamp_to_work_area(edge_x, anchored_y, phys_w, phys_h, &monitor)
+            }
         };
 
         window
@@ -226,8 +358,8 @@ fn apply_window_geometry(
     Ok(())
 }
 
-/// Resizes between the collapsed PocketBot pill and expanded sidecar panel (468x688),
-/// respecting custom dragged coordinates (clamped to monitor work area) when set.
+/// Resizes between the collapsed PocketBot pill and expanded sidecar panel (496x696),
+/// preserving vertical anchor ratio and edge-snap state.
 #[tauri::command]
 fn set_panel_expanded(
     window: WebviewWindow,
@@ -256,22 +388,32 @@ fn set_panel_expanded(
             .map_err(|_| "State lock poisoned".to_string())?;
         *side_guard = side.clone();
     }
-    let custom_pos = {
-        let pos_guard = state
-            .custom_pos
-            .lock()
-            .map_err(|_| "State lock poisoned".to_string())?;
-        *pos_guard
-    };
-    let pill_size = {
-        let pill_guard = state
-            .pill_size
-            .lock()
-            .map_err(|_| "State lock poisoned".to_string())?;
-        *pill_guard
-    };
+    let snapped = *state
+        .snapped
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let anchor_y_ratio = *state
+        .anchor_y_ratio
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let custom_pos = *state
+        .custom_pos
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let pill_size = *state
+        .pill_size
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
 
-    apply_window_geometry(&window, &mode, &side, custom_pos, pill_size)
+    apply_window_geometry(
+        &window,
+        &mode,
+        &side,
+        snapped,
+        anchor_y_ratio,
+        custom_pos,
+        pill_size,
+    )
 }
 
 /// Switches window display mode between "expanded", "pill", "micro", "hidden", and "capture_overlay".
@@ -307,22 +449,32 @@ fn set_window_mode(
         side_guard.clone()
     };
 
-    let custom_pos = {
-        let pos_guard = state
-            .custom_pos
-            .lock()
-            .map_err(|_| "State lock poisoned".to_string())?;
-        *pos_guard
-    };
-    let pill_size = {
-        let pill_guard = state
-            .pill_size
-            .lock()
-            .map_err(|_| "State lock poisoned".to_string())?;
-        *pill_guard
-    };
+    let snapped = *state
+        .snapped
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let anchor_y_ratio = *state
+        .anchor_y_ratio
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let custom_pos = *state
+        .custom_pos
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let pill_size = *state
+        .pill_size
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
 
-    apply_window_geometry(&window, &normalized_mode, &active_side, custom_pos, pill_size)
+    apply_window_geometry(
+        &window,
+        &normalized_mode,
+        &active_side,
+        snapped,
+        anchor_y_ratio,
+        custom_pos,
+        pill_size,
+    )
 }
 
 /// Updates compact Pill dimensions (for capture / screen-recording controls) and applies immediately if in pill mode.
@@ -355,14 +507,24 @@ fn set_pill_compact_size(
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "right".to_string());
+        let snapped = state.snapped.lock().map(|g| *g).unwrap_or(true);
+        let anchor_y_ratio = state.anchor_y_ratio.lock().map(|g| *g).unwrap_or(0.5);
         let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
-        apply_window_geometry(&window, "pill", &side, custom_pos, clamped)?;
+        apply_window_geometry(
+            &window,
+            "pill",
+            &side,
+            snapped,
+            anchor_y_ratio,
+            custom_pos,
+            clamped,
+        )?;
     }
 
     Ok(())
 }
 
-/// Docks the sidecar window to the active monitor's "right" or "left" work-area edge and clears custom drag offset.
+/// Docks the sidecar window to the active monitor's "right" or "left" work-area edge, preserving `anchor_y_ratio`.
 #[tauri::command]
 fn set_dock_side(
     window: WebviewWindow,
@@ -385,25 +547,169 @@ fn set_dock_side(
         *side_guard = normalized.clone();
     }
     {
+        let mut snapped_guard = state
+            .snapped
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *snapped_guard = true;
+    }
+    {
         let mut pos_guard = state
             .custom_pos
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
         *pos_guard = None;
     }
-    let pill_size = {
-        let pill_guard = state
-            .pill_size
-            .lock()
-            .map_err(|_| "State lock poisoned".to_string())?;
-        *pill_guard
-    };
+    let anchor_y_ratio = *state
+        .anchor_y_ratio
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let pill_size = *state
+        .pill_size
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+
+    save_persisted_window_state(&snapshot_persisted_state(&state));
 
     if mode != "hidden" {
-        apply_window_geometry(&window, &mode, &normalized, None, pill_size)?;
+        apply_window_geometry(
+            &window,
+            &mode,
+            &normalized,
+            true,
+            anchor_y_ratio,
+            None,
+            pill_size,
+        )?;
     }
 
     Ok(())
+}
+
+/// Snaps the window to the nearest left/right edge after dragging (always for pill/micro, within threshold for expanded)
+/// and persists the vertical `anchor_y_ratio` and dock state.
+#[tauri::command]
+fn snap_after_drag(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<WindowAnchorState, String> {
+    let pos = window
+        .outer_position()
+        .map_err(|e| format!("Failed to get window position: {e}"))?;
+    let size = window
+        .outer_size()
+        .map_err(|e| format!("Failed to get window size: {e}"))?;
+    let monitor = active_monitor(&window)?
+        .ok_or_else(|| "No active monitor available".to_string())?;
+
+    let scale = monitor.scale_factor();
+    let work_area = monitor.work_area();
+    let wa_x = work_area.position.x;
+    let wa_y = work_area.position.y;
+    let wa_w = work_area.size.width as i32;
+    let wa_h = work_area.size.height as i32;
+    let win_w = size.width as i32;
+    let win_h = size.height as i32;
+
+    let anchor_y_ratio =
+        ((pos.y - wa_y) as f64 / (wa_h - win_h).max(1) as f64).clamp(0.0, 1.0);
+    let center_x = pos.x + (win_w / 2);
+    let wa_mid_x = wa_x + (wa_w / 2);
+
+    let mode = state
+        .window_mode
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    let prev_dock_side = state
+        .dock_side
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    let pill_size = *state
+        .pill_size
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+
+    let (next_dock_side, next_snapped, next_custom_pos) = if mode == "pill" || mode == "micro" {
+        let side = if center_x < wa_mid_x {
+            "left"
+        } else {
+            "right"
+        };
+        (side.to_string(), true, None)
+    } else if mode == "expanded" {
+        let dist_left = (pos.x - wa_x) as f64;
+        let dist_right = ((wa_x + wa_w) - (pos.x + win_w)) as f64;
+        let threshold = EXPANDED_SNAP_THRESHOLD_LOGICAL * scale;
+        if dist_left <= threshold || dist_right <= threshold {
+            let side = if dist_left <= dist_right {
+                "left"
+            } else {
+                "right"
+            };
+            (side.to_string(), true, None)
+        } else {
+            (prev_dock_side.clone(), false, Some((pos.x, pos.y)))
+        }
+    } else {
+        (prev_dock_side.clone(), false, Some((pos.x, pos.y)))
+    };
+
+    {
+        let mut side_guard = state
+            .dock_side
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *side_guard = next_dock_side.clone();
+    }
+    {
+        let mut snapped_guard = state
+            .snapped
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *snapped_guard = next_snapped;
+    }
+    {
+        let mut ratio_guard = state
+            .anchor_y_ratio
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *ratio_guard = anchor_y_ratio;
+    }
+    {
+        let mut pos_guard = state
+            .custom_pos
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pos_guard = next_custom_pos;
+    }
+
+    save_persisted_window_state(&snapshot_persisted_state(&state));
+
+    if next_dock_side != prev_dock_side {
+        let _ = window
+            .app_handle()
+            .emit("dock-side-changed", next_dock_side.clone());
+    }
+
+    if next_snapped {
+        apply_window_geometry(
+            &window,
+            &mode,
+            &next_dock_side,
+            true,
+            anchor_y_ratio,
+            None,
+            pill_size,
+        )?;
+    }
+
+    Ok(WindowAnchorState {
+        dock_side: next_dock_side,
+        snapped: next_snapped,
+        anchor_y_ratio,
+    })
 }
 
 /// Initiates native OS window dragging and persists the resulting custom position if moved synchronously.
@@ -427,7 +733,7 @@ fn start_window_drag(
     Ok(())
 }
 
-/// Moves the window to explicit physical coordinates (clamped to the active monitor work area) and persists `custom_pos`.
+/// Moves the window to explicit physical coordinates (clamped to the active monitor work area) and persists `custom_pos` and `anchor_y_ratio`.
 #[tauri::command]
 fn set_window_position(
     window: WebviewWindow,
@@ -452,13 +758,18 @@ fn set_window_position(
     };
 
     let (target_w, target_h) = mode_logical_size(&mode, pill_size);
-    let (clamped_x, clamped_y) = if let Some(monitor) = active_monitor(&window)? {
+    let ((clamped_x, clamped_y), next_ratio) = if let Some(monitor) = active_monitor(&window)? {
         let scale = monitor.scale_factor();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
-        clamp_to_work_area(x, y, phys_w, phys_h, &monitor)
+        let clamped = clamp_to_work_area(x, y, phys_w, phys_h, &monitor);
+        let work_area = monitor.work_area();
+        let wa_y = work_area.position.y;
+        let wa_h = work_area.size.height as i32;
+        let ratio = ((clamped.1 - wa_y) as f64 / (wa_h - phys_h).max(1) as f64).clamp(0.0, 1.0);
+        (clamped, Some(ratio))
     } else {
-        (x, y)
+        ((x, y), None)
     };
 
     window
@@ -467,13 +778,94 @@ fn set_window_position(
         )))
         .map_err(|e| format!("Failed to set window position: {e}"))?;
 
-    let mut pos_guard = state
-        .custom_pos
-        .lock()
-        .map_err(|_| "State lock poisoned".to_string())?;
-    *pos_guard = Some((clamped_x, clamped_y));
+    {
+        let mut snapped_guard = state
+            .snapped
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *snapped_guard = false;
+    }
+    {
+        let mut pos_guard = state
+            .custom_pos
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *pos_guard = Some((clamped_x, clamped_y));
+    }
+    if let Some(ratio) = next_ratio {
+        let mut ratio_guard = state
+            .anchor_y_ratio
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        *ratio_guard = ratio;
+    }
+
+    save_persisted_window_state(&snapshot_persisted_state(&state));
 
     Ok(())
+}
+
+/// Returns whether the OS cursor is currently inside the window's outer bounds inflated by `padding_logical`.
+#[tauri::command]
+fn is_cursor_inside_window(
+    window: WebviewWindow,
+    padding_logical: Option<f64>,
+) -> Result<bool, String> {
+    let cursor = window
+        .cursor_position()
+        .map_err(|e| format!("Failed to get cursor position: {e}"))?;
+    let pos = window
+        .outer_position()
+        .map_err(|e| format!("Failed to get window position: {e}"))?;
+    let size = window
+        .outer_size()
+        .map_err(|e| format!("Failed to get window size: {e}"))?;
+    let scale = active_monitor(&window)?
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let pad = padding_logical
+        .filter(|p| p.is_finite())
+        .unwrap_or(8.0)
+        .max(0.0)
+        * scale;
+
+    let min_x = (pos.x as f64) - pad;
+    let min_y = (pos.y as f64) - pad;
+    let max_x = (pos.x as f64) + (size.width as f64) + pad;
+    let max_y = (pos.y as f64) + (size.height as f64) + pad;
+
+    Ok(cursor.x >= min_x && cursor.x <= max_x && cursor.y >= min_y && cursor.y <= max_y)
+}
+
+/// Exits the desktop application cleanly.
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    app.exit(0);
+    Ok(())
+}
+
+/// Returns the current dock side, snap state, and vertical anchor ratio.
+#[tauri::command]
+fn get_window_anchor_state(state: tauri::State<'_, AppState>) -> Result<WindowAnchorState, String> {
+    let dock_side = state
+        .dock_side
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .clone();
+    let snapped = *state
+        .snapped
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let anchor_y_ratio = *state
+        .anchor_y_ratio
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+
+    Ok(WindowAnchorState {
+        dock_side,
+        snapped,
+        anchor_y_ratio: sanitize_anchor_y_ratio(anchor_y_ratio),
+    })
 }
 
 /// Returns the current physical outer window coordinates `(x, y)`.
@@ -648,25 +1040,7 @@ fn resolve_captures_dir(path: Option<String>) -> PathBuf {
         }
     }
 
-    if let Ok(data_dir) = std::env::var("DKG_MINI_DATA_DIR") {
-        let trimmed = data_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Captures");
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        PathBuf::from(r"H:\DKG-Mini-Runtime\data\Captures")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".dkg-mini").join("Captures")
-        } else {
-            std::env::temp_dir().join("dkg-mini-captures")
-        }
-    }
+    resolve_data_dir().join("Captures")
 }
 
 /// Ensures the Captures directory exists (or selects an existing capture file), opens it via the OS abstraction module, and returns its path.
@@ -724,6 +1098,8 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "right".to_string());
+        let snapped = state.snapped.lock().map(|g| *g).unwrap_or(true);
+        let anchor_y_ratio = state.anchor_y_ratio.lock().map(|g| *g).unwrap_or(0.5);
         let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
         let pill_size = state
             .pill_size
@@ -732,7 +1108,15 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
 
         if let Some(win) = app.get_webview_window("main") {
-            let _ = apply_window_geometry(&win, &normalized, &side, custom_pos, pill_size);
+            let _ = apply_window_geometry(
+                &win,
+                &normalized,
+                &side,
+                snapped,
+                anchor_y_ratio,
+                custom_pos,
+                pill_size,
+            );
             if normalized != "hidden" {
                 let _ = win.set_focus();
             }
@@ -772,17 +1156,32 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
         if let Ok(mut guard) = state.dock_side.lock() {
             *guard = normalized.clone();
         }
+        if let Ok(mut snapped_guard) = state.snapped.lock() {
+            *snapped_guard = true;
+        }
         if let Ok(mut pos_guard) = state.custom_pos.lock() {
             *pos_guard = None;
         }
+        let anchor_y_ratio = state.anchor_y_ratio.lock().map(|g| *g).unwrap_or(0.5);
         let pill_size = state
             .pill_size
             .lock()
             .map(|g| *g)
             .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
+
+        save_persisted_window_state(&snapshot_persisted_state(&state));
+
         if mode != "hidden" {
             if let Some(win) = app.get_webview_window("main") {
-                let _ = apply_window_geometry(&win, &mode, &normalized, None, pill_size);
+                let _ = apply_window_geometry(
+                    &win,
+                    &mode,
+                    &normalized,
+                    true,
+                    anchor_y_ratio,
+                    None,
+                    pill_size,
+                );
             }
         }
         let _ = app.emit("dock-side-changed", normalized);
@@ -814,9 +1213,13 @@ pub fn run() {
             set_window_mode,
             set_pill_compact_size,
             set_dock_side,
+            snap_after_drag,
             start_window_drag,
             set_window_position,
             get_window_position,
+            is_cursor_inside_window,
+            quit_app,
+            get_window_anchor_state,
             hide_to_tray,
             read_clipboard_text,
             write_clipboard_text,
@@ -825,9 +1228,33 @@ pub fn run() {
             notify_user
         ])
         .setup(move |app| {
-            // Position collapsed PocketBot pill cleanly on the right edge on startup.
+            // Restore persisted dock side, snap state, and Y anchor ratio for the initial pill.
+            let persisted = load_persisted_window_state();
+            {
+                let state = app.state::<AppState>();
+                if let Ok(mut side_guard) = state.dock_side.lock() {
+                    *side_guard = persisted.dock_side.clone();
+                }
+                if let Ok(mut snapped_guard) = state.snapped.lock() {
+                    *snapped_guard = persisted.snapped;
+                }
+                if let Ok(mut ratio_guard) = state.anchor_y_ratio.lock() {
+                    *ratio_guard = persisted.anchor_y_ratio;
+                }
+                if let Ok(mut pos_guard) = state.custom_pos.lock() {
+                    *pos_guard = persisted.custom_pos;
+                };
+            }
             if let Some(main_win) = app.get_webview_window("main") {
-                let _ = apply_window_geometry(&main_win, "pill", "right", None, (PILL_WIDTH, PILL_HEIGHT));
+                let _ = apply_window_geometry(
+                    &main_win,
+                    "pill",
+                    &persisted.dock_side,
+                    persisted.snapped,
+                    persisted.anchor_y_ratio,
+                    persisted.custom_pos,
+                    (PILL_WIDTH, PILL_HEIGHT),
+                );
             }
 
             // Register global shortcut: Alt+Space, falling back to Ctrl+Shift+Space.

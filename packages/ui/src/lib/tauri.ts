@@ -2,6 +2,29 @@ import type { WindowDisplayMode } from '@dkg-mini/shared';
 
 export type DockSide = 'right' | 'left';
 
+export interface WindowAnchorState {
+  dockSide: DockSide;
+  snapped: boolean;
+  anchorYRatio: number;
+}
+
+interface RawWindowAnchorState {
+  dock_side: string;
+  snapped: boolean;
+  anchor_y_ratio: number;
+}
+
+function normalizeAnchorState(raw: RawWindowAnchorState): WindowAnchorState {
+  return {
+    dockSide: raw.dock_side === 'left' ? 'left' : 'right',
+    snapped: Boolean(raw.snapped),
+    anchorYRatio:
+      typeof raw.anchor_y_ratio === 'number' && Number.isFinite(raw.anchor_y_ratio)
+        ? Math.min(1, Math.max(0, raw.anchor_y_ratio))
+        : 0.5,
+  };
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -174,6 +197,53 @@ export async function setTauriDockSide(side: DockSide): Promise<void> {
     await invoke('set_dock_side', { side });
   } catch (err) {
     console.warn('[tauri] set_dock_side failed:', err);
+  }
+}
+
+export async function snapTauriAfterDrag(): Promise<WindowAnchorState | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<RawWindowAnchorState>('snap_after_drag');
+    return normalizeAnchorState(res);
+  } catch (err) {
+    console.warn('[tauri] snap_after_drag failed:', err);
+    return null;
+  }
+}
+
+export async function isCursorInsideTauriWindow(paddingLogical?: number): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('is_cursor_inside_window', {
+      paddingLogical: paddingLogical ?? null,
+    });
+  } catch (err) {
+    console.warn('[tauri] is_cursor_inside_window failed:', err);
+    return false;
+  }
+}
+
+export async function quitTauriApp(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('quit_app');
+  } catch (err) {
+    console.warn('[tauri] quit_app failed:', err);
+  }
+}
+
+export async function getTauriWindowAnchorState(): Promise<WindowAnchorState | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<RawWindowAnchorState>('get_window_anchor_state');
+    return normalizeAnchorState(res);
+  } catch (err) {
+    console.warn('[tauri] get_window_anchor_state failed:', err);
+    return null;
   }
 }
 
