@@ -1,6 +1,7 @@
 mod platform;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -19,7 +20,7 @@ const MICRO_HEIGHT: f64 = 44.0;
 const EXPANDED_WIDTH: f64 = 496.0;
 const EXPANDED_HEIGHT: f64 = 696.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
-const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 110.0;
+const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 160.0;
 
 #[derive(Debug, Clone, Deserialize)]
 struct CaptureRegion {
@@ -63,6 +64,20 @@ struct WindowAnchorState {
     anchor_y_ratio: f64,
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn stamp_programmatic_move(state: Option<&AppState>) {
+    if let Some(st) = state {
+        st.last_programmatic_move_ms
+            .store(now_epoch_ms(), Ordering::SeqCst);
+    }
+}
+
 struct AppState {
     window_mode: Mutex<String>,
     dock_side: Mutex<String>,
@@ -70,6 +85,8 @@ struct AppState {
     anchor_y_ratio: Mutex<f64>,
     custom_pos: Mutex<Option<(i32, i32)>>,
     pill_size: Mutex<(f64, f64)>,
+    move_seq: AtomicU64,
+    last_programmatic_move_ms: AtomicU64,
 }
 
 impl Default for AppState {
@@ -81,6 +98,8 @@ impl Default for AppState {
             anchor_y_ratio: Mutex::new(0.5),
             custom_pos: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
+            move_seq: AtomicU64::new(0),
+            last_programmatic_move_ms: AtomicU64::new(0),
         }
     }
 }
@@ -252,6 +271,7 @@ fn apply_window_geometry(
     anchor_y_ratio: f64,
     custom_pos: Option<(i32, i32)>,
     pill_size: (f64, f64),
+    state: Option<&AppState>,
 ) -> Result<(), String> {
     if mode == "hidden" {
         window
@@ -270,9 +290,11 @@ fn apply_window_geometry(
                     mon_size.height.max(240),
                 )))
                 .map_err(|e| format!("Failed to size capture overlay: {e}"))?;
-            window
-                .set_position(Position::Physical(PhysicalPosition::new(mon_pos.x, mon_pos.y)))
-                .map_err(|e| format!("Failed to position capture overlay: {e}"))?;
+            stamp_programmatic_move(state);
+            let pos_res = window
+                .set_position(Position::Physical(PhysicalPosition::new(mon_pos.x, mon_pos.y)));
+            stamp_programmatic_move(state);
+            pos_res.map_err(|e| format!("Failed to position capture overlay: {e}"))?;
         }
         let _ = window.set_always_on_top(true);
         window
@@ -300,9 +322,11 @@ fn apply_window_geometry(
                     target_phys_h as u32,
                 )))
                 .map_err(|e| format!("Failed to size capture picker window: {e}"))?;
-            window
-                .set_position(Position::Physical(PhysicalPosition::new(center_x, center_y)))
-                .map_err(|e| format!("Failed to position capture picker window: {e}"))?;
+            stamp_programmatic_move(state);
+            let pos_res = window
+                .set_position(Position::Physical(PhysicalPosition::new(center_x, center_y)));
+            stamp_programmatic_move(state);
+            pos_res.map_err(|e| format!("Failed to position capture picker window: {e}"))?;
         }
         let _ = window.set_always_on_top(true);
         window
@@ -345,9 +369,11 @@ fn apply_window_geometry(
             }
         };
 
-        window
-            .set_position(Position::Physical(PhysicalPosition::new(x, y)))
-            .map_err(|e| format!("Failed to position window: {e}"))?;
+        stamp_programmatic_move(state);
+        let pos_res = window
+            .set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        stamp_programmatic_move(state);
+        pos_res.map_err(|e| format!("Failed to position window: {e}"))?;
     }
 
     let _ = window.set_always_on_top(true);
@@ -413,6 +439,7 @@ fn set_panel_expanded(
         anchor_y_ratio,
         custom_pos,
         pill_size,
+        Some(&state),
     )
 }
 
@@ -474,6 +501,7 @@ fn set_window_mode(
         anchor_y_ratio,
         custom_pos,
         pill_size,
+        Some(&state),
     )
 }
 
@@ -518,6 +546,7 @@ fn set_pill_compact_size(
             anchor_y_ratio,
             custom_pos,
             clamped,
+            Some(&state),
         )?;
     }
 
@@ -580,18 +609,16 @@ fn set_dock_side(
             anchor_y_ratio,
             None,
             pill_size,
+            Some(&state),
         )?;
     }
 
     Ok(())
 }
 
-/// Snaps the window to the nearest left/right edge after dragging (always for pill/micro, within threshold for expanded)
-/// and persists the vertical `anchor_y_ratio` and dock state.
-#[tauri::command]
-fn snap_after_drag(
-    window: WebviewWindow,
-    state: tauri::State<'_, AppState>,
+fn perform_snap_after_drag(
+    window: &WebviewWindow,
+    state: &AppState,
 ) -> Result<WindowAnchorState, String> {
     let pos = window
         .outer_position()
@@ -599,7 +626,7 @@ fn snap_after_drag(
     let size = window
         .outer_size()
         .map_err(|e| format!("Failed to get window size: {e}"))?;
-    let monitor = active_monitor(&window)?
+    let monitor = active_monitor(window)?
         .ok_or_else(|| "No active monitor available".to_string())?;
 
     let scale = monitor.scale_factor();
@@ -642,13 +669,22 @@ fn snap_after_drag(
         let dist_left = (pos.x - wa_x) as f64;
         let dist_right = ((wa_x + wa_w) - (pos.x + win_w)) as f64;
         let threshold = EXPANDED_SNAP_THRESHOLD_LOGICAL * scale;
-        if dist_left <= threshold || dist_right <= threshold {
+        let snap_left =
+            dist_left <= threshold || (prev_dock_side == "right" && center_x < wa_mid_x);
+        let snap_right =
+            dist_right <= threshold || (prev_dock_side == "left" && center_x >= wa_mid_x);
+
+        if snap_left && snap_right {
             let side = if dist_left <= dist_right {
                 "left"
             } else {
                 "right"
             };
             (side.to_string(), true, None)
+        } else if snap_left {
+            ("left".to_string(), true, None)
+        } else if snap_right {
+            ("right".to_string(), true, None)
         } else {
             (prev_dock_side.clone(), false, Some((pos.x, pos.y)))
         }
@@ -685,7 +721,7 @@ fn snap_after_drag(
         *pos_guard = next_custom_pos;
     }
 
-    save_persisted_window_state(&snapshot_persisted_state(&state));
+    save_persisted_window_state(&snapshot_persisted_state(state));
 
     if next_dock_side != prev_dock_side {
         let _ = window
@@ -694,14 +730,16 @@ fn snap_after_drag(
     }
 
     if next_snapped {
+        stamp_programmatic_move(Some(state));
         apply_window_geometry(
-            &window,
+            window,
             &mode,
             &next_dock_side,
             true,
             anchor_y_ratio,
             None,
             pill_size,
+            Some(state),
         )?;
     }
 
@@ -710,6 +748,16 @@ fn snap_after_drag(
         snapped: next_snapped,
         anchor_y_ratio,
     })
+}
+
+/// Snaps the window to the nearest left/right edge after dragging (always for pill/micro, within threshold for expanded)
+/// and persists the vertical `anchor_y_ratio` and dock state.
+#[tauri::command]
+fn snap_after_drag(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<WindowAnchorState, String> {
+    perform_snap_after_drag(&window, &state)
 }
 
 /// Initiates native OS window dragging and persists the resulting custom position if moved synchronously.
@@ -772,11 +820,13 @@ fn set_window_position(
         ((x, y), None)
     };
 
-    window
+    stamp_programmatic_move(Some(&state));
+    let pos_res = window
         .set_position(Position::Physical(PhysicalPosition::new(
             clamped_x, clamped_y,
-        )))
-        .map_err(|e| format!("Failed to set window position: {e}"))?;
+        )));
+    stamp_programmatic_move(Some(&state));
+    pos_res.map_err(|e| format!("Failed to set window position: {e}"))?;
 
     {
         let mut snapped_guard = state
@@ -1116,6 +1166,7 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
                 anchor_y_ratio,
                 custom_pos,
                 pill_size,
+                Some(&state),
             );
             if normalized != "hidden" {
                 let _ = win.set_focus();
@@ -1181,6 +1232,7 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
                     anchor_y_ratio,
                     None,
                     pill_size,
+                    Some(&state),
                 );
             }
         }
@@ -1246,6 +1298,7 @@ pub fn run() {
                 };
             }
             if let Some(main_win) = app.get_webview_window("main") {
+                let state = app.state::<AppState>();
                 let _ = apply_window_geometry(
                     &main_win,
                     "pill",
@@ -1254,6 +1307,7 @@ pub fn run() {
                     persisted.anchor_y_ratio,
                     persisted.custom_pos,
                     (PILL_WIDTH, PILL_HEIGHT),
+                    Some(&state),
                 );
             }
 
@@ -1354,6 +1408,65 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Moved(_) = event {
+                if window.label() != "main" {
+                    return;
+                }
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if now_epoch_ms().saturating_sub(
+                    state.last_programmatic_move_ms.load(Ordering::SeqCst),
+                ) < 200
+                {
+                    return;
+                }
+                let mode = state
+                    .window_mode
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if matches!(
+                    mode.as_str(),
+                    "hidden" | "capture_overlay" | "capture_picker"
+                ) {
+                    return;
+                }
+
+                let seq = state.move_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                    if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn GetAsyncKeyState(vKey: i32) -> i16;
+                        }
+                        for _ in 0..300 {
+                            if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq
+                            {
+                                return;
+                            }
+                            if unsafe { GetAsyncKeyState(0x01) } >= 0 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let state = app_handle.state::<AppState>();
+                    if state.move_seq.load(Ordering::SeqCst) == seq {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = perform_snap_after_drag(&win, &state);
+                        }
+                    }
+                });
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running DKG Mini Tauri application");
