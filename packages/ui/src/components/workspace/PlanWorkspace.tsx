@@ -1,15 +1,27 @@
-import { useEffect, useState, type DragEvent } from 'react';
-import { motion } from 'motion/react';
 import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  AlertTriangle,
+  Bot,
+  Check,
   GripVertical,
   Loader2,
   Maximize2,
   Minimize2,
   Pencil,
   Plus,
+  Send,
   ShieldCheck,
   Sparkles,
   Trash2,
+  User,
   Users,
 } from 'lucide-react';
 import {
@@ -26,7 +38,20 @@ import { SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
-import { TeamRecipientPicker, type TeamRecipientPickerValue } from './TeamRecipientPicker';
+import {
+  formatRecipientSummary,
+  TeamRecipientPicker,
+  type TeamRecipientPickerValue,
+} from './TeamRecipientPicker';
+
+function actorToRecipientRef(actor: ActorIdentity): RecipientRef {
+  return {
+    kind: actor.kind === 'agent' ? 'agent' : 'human',
+    actorId: actor.actorId,
+    handle: actor.handle,
+    displayName: actor.displayName,
+  };
+}
 
 interface PlanWorkspaceProps {
   items: WorkspaceItem[];
@@ -89,11 +114,68 @@ export function PlanWorkspace({
     ],
   });
 
+  // Mini DKG share popup state
+  const [shareMenuItemId, setShareMenuItemId] = useState<string | null>(null);
+  const [sharingId, setSharingId] = useState<string | null>(null);
+  const [sharedFeedbackId, setSharedFeedbackId] = useState<string | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const shareMenuRef = useRef<HTMLDivElement | null>(null);
+  const shareAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const prevShareOpenRef = useRef(false);
+  const [shareMenuPos, setShareMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  }>({ top: 120, left: 24, width: 256 });
+
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
   const theme = MODE_THEMES.plan;
+
+  useEffect(() => {
+    const isOpen = shareMenuItemId !== null;
+    if (prevShareOpenRef.current !== isOpen) {
+      prevShareOpenRef.current = isOpen;
+      onPopoverOpenChange?.(isOpen);
+    }
+  }, [shareMenuItemId, onPopoverOpenChange]);
+
+  useLayoutEffect(() => {
+    if (!shareMenuItemId || !shareAnchorRef.current || typeof window === 'undefined') return;
+    const rect = shareAnchorRef.current.getBoundingClientRect();
+    const width = 256;
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    if (spaceBelow >= 210 || spaceBelow >= spaceAbove) {
+      setShareMenuPos({ top: rect.bottom + 6, left, width });
+    } else {
+      setShareMenuPos({ bottom: window.innerHeight - rect.top + 6, left, width });
+    }
+  }, [shareMenuItemId]);
+
+  useEffect(() => {
+    if (!shareMenuItemId) return;
+    const onPointerDown = (e: globalThis.PointerEvent) => {
+      const target = e.target as Node;
+      if (shareMenuRef.current?.contains(target) || shareAnchorRef.current?.contains(target)) {
+        return;
+      }
+      setShareMenuItemId(null);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setShareMenuItemId(null);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [shareMenuItemId]);
 
   useEffect(() => {
     const resetDragLock = () => setDragDisabled(false);
@@ -266,6 +348,36 @@ export function PlanWorkspace({
 
   const activeContacts = contacts.filter((c) => !c.blocked);
   const activeAgents = localAgents.filter((a) => !a.blocked);
+  const actorDirectory = new Map<string, ActorIdentity>();
+  for (const actor of [...activeContacts, ...activeAgents]) {
+    actorDirectory.set(actor.actorId, actor);
+  }
+
+  const handleSharePlan = async (itemId: string, nextTarget: TeamRecipientPickerValue) => {
+    if (!onUpdatePlan || sharingId) return;
+    setShareError(null);
+    setSharingId(itemId);
+    try {
+      await onUpdatePlan(itemId, {
+        visibility: nextTarget.visibility,
+        recipient: nextTarget.recipients[0],
+        recipients: nextTarget.recipients,
+      });
+      setShareMenuItemId(null);
+      setSharedFeedbackId(itemId);
+      setTimeout(() => {
+        setSharedFeedbackId((cur) => (cur === itemId ? null : cur));
+      }, 2000);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Unable to share plan right now.');
+    } finally {
+      setSharingId(null);
+    }
+  };
+
+  const activeShareItem = shareMenuItemId
+    ? orderedItems.find((p) => p.id === shareMenuItemId) ?? null
+    : null;
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
@@ -313,6 +425,22 @@ export function PlanWorkspace({
         </p>
       )}
 
+      {shareError && (
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2.5 py-2 text-[11px] text-amber-200">
+          <div className="flex min-w-0 items-start gap-1.5">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-400" />
+            <span className="break-words">{shareError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShareError(null)}
+            className="shrink-0 cursor-pointer text-[10px] font-semibold text-amber-300 hover:text-white"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {orderedItems.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
           <p className="text-xs font-semibold text-[var(--text-primary)]">No active plans yet</p>
@@ -328,6 +456,8 @@ export function PlanWorkspace({
             const pct = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0;
             const isExpanded = isPlanExpanded(item);
             const isEditOpen = Boolean(editDetailsOpenIds[item.id]);
+            const isShareMenuOpen = shareMenuItemId === item.id;
+            const justShared = sharedFeedbackId === item.id;
             const itemRecipients =
               item.recipients && item.recipients.length > 0
                 ? item.recipients
@@ -389,16 +519,20 @@ export function PlanWorkspace({
                           >
                             {completedCount}/{steps.length} · {pct}%
                           </span>
-                          {item.visibility !== 'private' && (
-                            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-sky-300">
-                              <Users size={9} />
-                              <span>
-                                {itemRecipients.length > 0
-                                  ? itemRecipients.map((r) => r.handle).slice(0, 2).join(', ') +
-                                    (itemRecipients.length > 2 ? ` +${itemRecipients.length - 2}` : '')
-                                  : 'Team SWM'}
-                              </span>
+                          {justShared ? (
+                            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                              <Check size={9} />
+                              <span>Shared on DKG!</span>
                             </span>
+                          ) : (
+                            item.visibility !== 'private' && (
+                              <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-sky-300">
+                                <Users size={9} />
+                                <span>
+                                  {formatRecipientSummary(item.visibility, itemRecipients)}
+                                </span>
+                              </span>
+                            )
                           )}
                           {item.dkgUal && (
                             <span className="font-mono-axiom text-[9px] text-emerald-400">
@@ -413,6 +547,30 @@ export function PlanWorkspace({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
+                      {onUpdatePlan && (
+                        <button
+                          type="button"
+                          ref={isShareMenuOpen ? shareAnchorRef : undefined}
+                          onPointerDown={() => setDragDisabled(true)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShareError(null);
+                            shareAnchorRef.current = e.currentTarget;
+                            setShareMenuItemId((cur) => (cur === item.id ? null : item.id));
+                          }}
+                          aria-label="Share plan via DKG"
+                          title="Share plan with teammate or team over DKG node"
+                          className={cn(
+                            'cursor-pointer rounded-lg p-1 transition hover:bg-white/[0.12]',
+                            isShareMenuOpen
+                              ? 'bg-white/[0.14] text-sky-300 opacity-100'
+                              : 'text-[var(--text-muted)] opacity-75 hover:text-sky-300 group-hover:opacity-100',
+                          )}
+                          style={justShared ? { color: '#34d399' } : undefined}
+                        >
+                          {justShared ? <Check size={12} /> : <Send size={12} />}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onPointerDown={() => setDragDisabled(true)}
@@ -615,11 +773,7 @@ export function PlanWorkspace({
                                   recipients: itemRecipients,
                                 }}
                                 onChange={(nextTarget) => {
-                                  void onUpdatePlan(item.id, {
-                                    visibility: nextTarget.visibility,
-                                    recipient: nextTarget.recipients[0],
-                                    recipients: nextTarget.recipients,
-                                  });
+                                  void handleSharePlan(item.id, nextTarget);
                                 }}
                                 onPopoverOpenChange={onPopoverOpenChange}
                               />
@@ -677,6 +831,148 @@ export function PlanWorkspace({
           })}
         </div>
       )}
+
+      {/* Portaled Share Plan via DKG Node Popup */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {activeShareItem && (
+              <motion.div
+                ref={shareMenuRef}
+                initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.96 }}
+                transition={SPRING_COZY}
+                onClick={(e) => e.stopPropagation()}
+                className="cozy-scroll fixed z-[9999] max-h-[290px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
+                style={{
+                  ...(shareMenuPos.top !== undefined ? { top: shareMenuPos.top } : {}),
+                  ...(shareMenuPos.bottom !== undefined ? { bottom: shareMenuPos.bottom } : {}),
+                  left: shareMenuPos.left,
+                  width: shareMenuPos.width,
+                  background: '#111216',
+                  border: `1px solid ${theme.accentHex}55`,
+                  boxShadow: `0 20px 48px -10px rgba(0,0,0,0.9), 0 0 22px -6px ${theme.glowRgba}`,
+                }}
+              >
+                <div className="px-2 py-1">
+                  <div className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.15em] text-slate-300">
+                    Share Plan via DKG Node
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Selected teammates can cross off steps live
+                  </div>
+                </div>
+
+                {shareError && (
+                  <div className="mx-1 mb-1.5 flex items-start gap-1.5 rounded-xl border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[10px] text-amber-200">
+                    <AlertTriangle size={12} className="mt-0.5 shrink-0 text-amber-400" />
+                    <span className="break-words">{shareError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={sharingId === activeShareItem.id}
+                  onClick={() =>
+                    void handleSharePlan(activeShareItem.id, {
+                      visibility: 'team_swm',
+                      recipients: [{ kind: 'team', handle: '@team', displayName: 'Team SWM' }],
+                    })
+                  }
+                  className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <Users size={12} style={{ color: theme.accentHex }} />
+                    <span className="font-semibold">All Team (@team)</span>
+                  </span>
+                  <Send size={10} className="text-slate-400" />
+                </button>
+
+                {teams.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-white/[0.08]" />
+                    <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                      Teams
+                    </div>
+                    {teams.map((team) => {
+                      const memberRefs: RecipientRef[] = [];
+                      const seen = new Set<string>();
+                      for (const id of team.memberActorIds) {
+                        const actor = actorDirectory.get(id);
+                        if (actor && !seen.has(actor.actorId)) {
+                          seen.add(actor.actorId);
+                          memberRefs.push(actorToRecipientRef(actor));
+                        }
+                      }
+                      return (
+                        <button
+                          key={team.id}
+                          type="button"
+                          disabled={memberRefs.length === 0 || sharingId === activeShareItem.id}
+                          onClick={() =>
+                            void handleSharePlan(activeShareItem.id, {
+                              visibility: 'team_swm',
+                              recipients: memberRefs,
+                            })
+                          }
+                          className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Users size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                            <span className="truncate font-medium">{team.name}</span>
+                          </span>
+                          <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                            {memberRefs.length}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                <div className="my-1 border-t border-white/[0.08]" />
+                <div className="font-mono-axiom px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  Teammates & Agents
+                </div>
+
+                {activeContacts.length === 0 && activeAgents.length === 0 ? (
+                  <p className="px-2.5 py-2 text-[11px] text-slate-400">
+                    No active teammates or agents yet.
+                  </p>
+                ) : (
+                  [...activeContacts, ...activeAgents].map((actor) => (
+                    <button
+                      key={actor.actorId}
+                      type="button"
+                      disabled={sharingId === activeShareItem.id}
+                      onClick={() =>
+                        void handleSharePlan(activeShareItem.id, {
+                          visibility: 'team_swm',
+                          recipients: [actorToRecipientRef(actor)],
+                        })
+                      }
+                      className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-200 transition hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {actor.kind === 'agent' ? (
+                          <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        ) : (
+                          <User size={11} style={{ color: theme.accentHex }} className="shrink-0" />
+                        )}
+                        <span className="truncate">{actor.displayName || actor.handle}</span>
+                      </span>
+                      <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                        {actor.kind === 'agent' ? actor.agentRuntime ?? 'agent' : 'member'}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </div>
   );
 }

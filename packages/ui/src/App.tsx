@@ -1905,6 +1905,40 @@ export function App() {
     playChimeIfAllowed(playSuccessChime);
   };
 
+  const handleUpdatePlan = async (
+    itemId: string,
+    patch: {
+      title?: string;
+      body?: string;
+      checklist?: ChecklistStep[];
+      recipient?: RecipientRef;
+      recipients?: RecipientRef[];
+      visibility?: Visibility;
+    },
+  ) => {
+    try {
+      await handleUpdateItemText(itemId, patch);
+      if (patch.visibility === 'team_swm') {
+        const recipients = patch.recipients ?? (patch.recipient ? [patch.recipient] : []);
+        const label =
+          recipients.length === 0
+            ? 'Team SWM'
+            : recipients.some((r) => r.kind === 'team' || r.handle.toLowerCase() === '@team')
+              ? 'All Team (@team)'
+              : recipients.length === 1
+                ? recipients[0].displayName || recipients[0].handle
+                : `${recipients[0].displayName || recipients[0].handle} +${recipients.length - 1}`;
+        showBanner(`Plan shared with ${label}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update plan';
+      showBanner(msg, 'warning');
+      flashMood('error', 2000);
+      playChimeIfAllowed(playErrorChime);
+      throw err;
+    }
+  };
+
   const handleUpdateChecklist = async (itemId: string, checklist: ChecklistStep[]) => {
     setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, checklist } : i)));
     if (daemonOnline && !itemId.startsWith('local_')) {
@@ -2961,7 +2995,7 @@ export function App() {
                           teams={teams}
                           daemonOnline={daemonOnline}
                           onCreatePlan={handleCreateAiPlan}
-                          onUpdatePlan={handleUpdateItemText}
+                          onUpdatePlan={handleUpdatePlan}
                           onUpdateChecklist={handleUpdateChecklist}
                           onReorderItems={handleReorderItems}
                           onAnchorVm={handleAnchorVm}

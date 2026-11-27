@@ -113,6 +113,7 @@ export function MessageWorkspace({
 
   // SWM Mail state
   const [filter, setFilter] = useState<MailFilter>('all');
+  const [expandedSwmIds, setExpandedSwmIds] = useState<Record<string, boolean>>({});
 
   // Real Email state
   const [account, setAccount] = useState<EmailAccountStatus>({ connected: false });
@@ -1012,7 +1013,7 @@ export function MessageWorkspace({
               </p>
             </div>
           ) : (
-            <div className="flex min-w-0 flex-col gap-2">
+            <div className="flex min-w-0 flex-col gap-1.5">
               {filteredSwm.map((item) => {
                 const isSentByMe =
                   item.senderId === selfIdentity.actorId ||
@@ -1027,6 +1028,12 @@ export function MessageWorkspace({
                     };
                 const hasDistinctBody =
                   item.body.trim().length > 0 && item.body.trim() !== item.title.trim();
+                const isExpanded = Boolean(expandedSwmIds[item.id]);
+                const toggleSwmExpand = () =>
+                  setExpandedSwmIds((prev) => ({ ...prev, [item.id]: !isExpanded }));
+                const previewLine = hasDistinctBody
+                  ? `${item.title} — ${item.body}`
+                  : item.title || item.body;
 
                 return (
                   <motion.div
@@ -1035,98 +1042,160 @@ export function MessageWorkspace({
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={SPRING_COZY}
-                    className="group min-w-0 rounded-2xl p-3"
+                    className="group min-w-0 rounded-2xl px-3 py-2.5"
                     style={{
                       background: '#17181f',
-                      border: `1px solid ${!isSentByMe && item.status === 'active' ? `${theme.accentHex}55` : 'rgba(255, 255, 255, 0.08)'}`,
+                      border: `1px solid ${
+                        !isSentByMe && item.status === 'active'
+                          ? `${theme.accentHex}55`
+                          : isExpanded
+                            ? `${theme.accentHex}40`
+                            : 'rgba(255, 255, 255, 0.08)'
+                      }`,
                     }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <span
-                          className="font-mono-axiom inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                          style={{ background: theme.softTintRgba, color: theme.accentHex }}
-                        >
-                          {item.senderKind === 'agent' ? <Bot size={10} /> : <User size={10} />}
-                          <span>{item.senderHandle}</span>
-                        </span>
-                        <span className="text-[10px] text-slate-500">→</span>
-                        <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-300">
-                          {item.recipient?.kind === 'agent' ? <Bot size={10} /> : <User size={10} />}
-                          <span>{recipientLabel}</span>
-                        </span>
-                      </div>
-
-                      <span className="font-mono-axiom shrink-0 text-[9px] text-slate-400">
-                        {new Date(item.createdAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
-                    </div>
-
-                    <h4 className="mt-1.5 break-words [overflow-wrap:anywhere] text-xs font-bold text-white">
-                      {item.title}
-                    </h4>
-                    {hasDistinctBody && (
-                      <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] leading-relaxed text-slate-300">
-                        {item.body}
-                      </p>
-                    )}
-
-                    <div className="mt-2 flex items-center justify-between border-t border-white/[0.08] pt-2">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onReplyTo(replyTarget)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
-                        >
-                          <Reply size={11} />
-                          <span>Reply</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={swmAiReplyingId === item.id}
-                          onClick={() => void handleAiReplySwm(item, replyTarget)}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
-                          style={{
-                            background: theme.softTintRgba,
-                            color: theme.accentHex,
-                            border: `1px solid ${theme.accentHex}45`,
-                          }}
-                        >
-                          {swmAiReplyingId === item.id ? (
-                            <Loader2 size={10} className="animate-spin" />
-                          ) : (
-                            <Sparkles size={10} />
-                          )}
-                          <span>AI Reply</span>
-                        </button>
-
-                        {item.status !== 'done' && (
-                          <button
-                            type="button"
-                            onClick={() => void onAckItem(item.id)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold"
-                            style={{ background: theme.softTintRgba, color: theme.accentHex }}
-                          >
-                            <CheckCheck size={11} />
-                            <span>Ack</span>
-                          </button>
-                        )}
-                      </div>
-
+                    {/* Compact Header Row */}
+                    <div className="flex min-w-0 items-center justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => void onDelete(item.id)}
-                        aria-label="Delete message"
-                        title="Delete message"
-                        className="cursor-pointer rounded-lg p-1 text-slate-400 opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+                        onClick={toggleSwmExpand}
+                        className="flex min-w-0 flex-1 cursor-pointer flex-col text-left focus:outline-none"
                       >
-                        <Trash2 size={12} />
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {!isSentByMe && item.status === 'active' && (
+                            <span
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: theme.accentHex }}
+                            />
+                          )}
+                          <span
+                            className="font-mono-axiom inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ background: theme.softTintRgba, color: theme.accentHex }}
+                          >
+                            {item.senderKind === 'agent' ? <Bot size={10} /> : <User size={10} />}
+                            <span className="max-w-[110px] truncate">{item.senderHandle}</span>
+                          </span>
+                          <span className="shrink-0 text-[10px] text-slate-500">→</span>
+                          <span className="font-mono-axiom inline-flex min-w-0 items-center gap-1 rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-300">
+                            {item.recipient?.kind === 'agent' ? (
+                              <Bot size={10} className="shrink-0" />
+                            ) : (
+                              <User size={10} className="shrink-0" />
+                            )}
+                            <span className="truncate">{recipientLabel}</span>
+                          </span>
+                          {item.status === 'done' && (
+                            <span className="font-mono-axiom shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                              Ack
+                            </span>
+                          )}
+                        </div>
+
+                        {!isExpanded && (
+                          <p className="mt-1 truncate text-xs font-semibold text-white">
+                            {previewLine}
+                          </p>
+                        )}
                       </button>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="font-mono-axiom text-[9px] text-slate-400">
+                          {new Date(item.createdAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSwmExpand();
+                          }}
+                          aria-label="Toggle message"
+                          title={isExpanded ? 'Collapse message' : 'Expand message'}
+                          className="cursor-pointer rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+                        >
+                          {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onDelete(item.id);
+                          }}
+                          aria-label="Delete message"
+                          title="Delete message"
+                          className="cursor-pointer rounded-lg p-1 text-slate-400 opacity-65 transition hover:bg-rose-500/15 hover:text-rose-400 group-hover:opacity-100"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     </div>
+
+                    {/* Expanded Full Body + Reply / AI Reply / Ack */}
+                    <AnimatePresence initial={false}>
+                      {isExpanded && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          exit={{ opacity: 0, height: 0 }}
+                          className="overflow-hidden"
+                        >
+                          <div className="mt-2 border-t border-white/[0.08] pt-2">
+                            <h4 className="break-words [overflow-wrap:anywhere] text-xs font-bold text-white">
+                              {item.title}
+                            </h4>
+                            {hasDistinctBody && (
+                              <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] leading-relaxed text-slate-300">
+                                {item.body}
+                              </p>
+                            )}
+
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2">
+                              <button
+                                type="button"
+                                onClick={() => onReplyTo(replyTarget)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
+                              >
+                                <Reply size={11} />
+                                <span>Reply</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={swmAiReplyingId === item.id}
+                                onClick={() => void handleAiReplySwm(item, replyTarget)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+                                style={{
+                                  background: theme.softTintRgba,
+                                  color: theme.accentHex,
+                                  border: `1px solid ${theme.accentHex}45`,
+                                }}
+                              >
+                                {swmAiReplyingId === item.id ? (
+                                  <Loader2 size={10} className="animate-spin" />
+                                ) : (
+                                  <Sparkles size={10} />
+                                )}
+                                <span>AI Reply</span>
+                              </button>
+
+                              {item.status !== 'done' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onAckItem(item.id)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-semibold"
+                                  style={{ background: theme.softTintRgba, color: theme.accentHex }}
+                                >
+                                  <CheckCheck size={11} />
+                                  <span>Ack</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
                   </motion.div>
                 );
               })}
