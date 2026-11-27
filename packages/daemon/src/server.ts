@@ -46,9 +46,7 @@ import { LocalSecretVault } from './vault.js';
 import {
   OtpError,
   OtpService,
-  RequestLoginOtpSchema,
   RequestOtpSchema,
-  VerifyLoginOtpSchema,
   VerifyOtpSchema,
 } from './otp.js';
 import {
@@ -430,6 +428,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   const otpService = new OtpService({
     store,
+    authServiceUrl: config.authServiceUrl,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
     broadcast,
   });
 
@@ -571,22 +571,51 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/auth/login/request-otp') {
+      if (
+        method === 'POST' &&
+        (pathname === '/api/auth/otp/request' ||
+          pathname === '/api/auth/login/request-otp' ||
+          pathname === '/api/identity/otp/request')
+      ) {
         const rawBody = await readJsonBody(req);
-        const input = RequestLoginOtpSchema.parse(rawBody);
-        const result = await otpService.requestLoginOtp(input);
+        const bodyObj =
+          rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+            ? (rawBody as Record<string, unknown>)
+            : {};
+        const normalizedBody =
+          bodyObj.desiredHandle === undefined && bodyObj.preferredHandle !== undefined
+            ? { ...bodyObj, desiredHandle: bodyObj.preferredHandle }
+            : rawBody;
+        const input = RequestOtpSchema.parse(normalizedBody);
+        const result = await otpService.requestOtp(input);
         sendJson(res, 200, result);
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/auth/login/verify-otp') {
+      if (
+        method === 'POST' &&
+        (pathname === '/api/auth/otp/verify' ||
+          pathname === '/api/auth/login/verify-otp' ||
+          pathname === '/api/identity/otp/verify')
+      ) {
         const rawBody = await readJsonBody(req);
-        const input = VerifyLoginOtpSchema.parse(rawBody);
-        const result = otpService.verifyLoginOtp(input);
-        sendJson(res, 200, {
-          ...result,
-          inviteCard: encodeInviteCard(result.self),
-        });
+        const bodyObj =
+          rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+            ? (rawBody as Record<string, unknown>)
+            : {};
+        const normalizedBody =
+          bodyObj.desiredHandle === undefined && bodyObj.preferredHandle !== undefined
+            ? { ...bodyObj, desiredHandle: bodyObj.preferredHandle }
+            : rawBody;
+        const input = VerifyOtpSchema.parse(normalizedBody);
+        const result = await otpService.verifyOtp(input);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/check-handle') {
+        const result = await otpService.checkHandle(url.searchParams.get('handle') ?? '');
+        sendJson(res, 200, result);
         return;
       }
 
@@ -1045,25 +1074,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         if (!deleted) throw new HttpError(404, `Local agent ${actorId} not found`);
         broadcast({ type: 'identity_updated', self: store.getSelfIdentity() });
         sendJson(res, 200, { deleted: true, actorId });
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/identity/otp/request') {
-        const rawBody = await readJsonBody(req);
-        const input = RequestOtpSchema.parse(rawBody);
-        const result = await otpService.requestOtp(input);
-        sendJson(res, 200, result);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/identity/otp/verify') {
-        const rawBody = await readJsonBody(req);
-        const input = VerifyOtpSchema.parse(rawBody);
-        const result = otpService.verifyOtp(input);
-        sendJson(res, 200, {
-          ...result,
-          inviteCard: encodeInviteCard(result.self),
-        });
         return;
       }
 
@@ -1612,7 +1622,14 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
-      if (err instanceof HttpError || err instanceof OtpError) {
+      if (err instanceof OtpError) {
+        sendJson(res, err.status, {
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+        });
+        return;
+      }
+      if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
         return;
       }

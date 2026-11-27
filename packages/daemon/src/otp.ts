@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import {
   OtpRequestResponseSchema,
+  encodeInviteCard,
+  generateActorId,
   normalizeHandle,
   validateHandle,
   type ActorIdentity,
@@ -13,49 +15,73 @@ import { deriveHandleFromEmail, type DaemonStore } from './db.js';
 
 export const RequestOtpSchema = z.object({
   email: z.string().trim().email(),
-  desiredHandle: z.string().trim().min(2).max(64),
+  desiredHandle: z.string().trim().min(2).max(64).optional(),
   displayName: z.string().trim().min(1).max(64).optional(),
 });
 export type RequestOtpInput = z.infer<typeof RequestOtpSchema>;
 
 export const VerifyOtpSchema = z.object({
   challengeId: z.string().trim().min(1),
+  email: z.string().trim().email().optional(),
   code: z.string().trim().min(4).max(16),
+  desiredHandle: z.string().trim().min(2).max(64).optional(),
+  displayName: z.string().trim().min(1).max(64).optional(),
 });
 export type VerifyOtpInput = z.infer<typeof VerifyOtpSchema>;
 
-export const RequestLoginOtpSchema = z.object({
-  email: z.string().trim().email(),
-  preferredHandle: z.string().trim().min(2).max(64).optional(),
-  displayName: z.string().trim().min(1).max(64).optional(),
-});
-export type RequestLoginOtpInput = z.infer<typeof RequestLoginOtpSchema>;
+export interface HandleCheckResult {
+  valid: boolean;
+  available: boolean;
+  normalizedHandle: string;
+  reason?: string;
+}
 
-export const VerifyLoginOtpSchema = z
-  .object({
-    challengeId: z.string().trim().min(1).optional(),
-    email: z.string().trim().email().optional(),
-    code: z.string().trim().min(4).max(16),
-    preferredHandle: z.string().trim().min(2).max(64).optional(),
-    displayName: z.string().trim().min(1).max(64).optional(),
-  })
-  .refine((value) => Boolean(value.challengeId || value.email), {
-    message: 'Either challengeId or email is required',
-  });
-export type VerifyLoginOtpInput = z.infer<typeof VerifyLoginOtpSchema>;
+export interface VerifyOtpResult {
+  verified: true;
+  isNewAccount: boolean;
+  session: AuthSessionState;
+  self: ActorIdentity;
+  inviteCard: string;
+}
 
 export class OtpError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
+    this.name = 'OtpError';
     this.status = status;
+    this.code = code;
   }
 }
 
 interface RawRow {
   [key: string]: unknown;
 }
+
+const RemoteAccountSchema = z.object({
+  actorId: z.string().min(1),
+  handle: z.string().min(3),
+  displayName: z.string().min(1),
+  email: z.string().email(),
+  emailVerified: z.boolean().optional(),
+  createdAt: z.string().optional(),
+  lastLoginAt: z.string().optional(),
+});
+
+const RemoteVerifyResponseSchema = z.object({
+  verified: z.literal(true),
+  isNewAccount: z.boolean().default(false),
+  account: RemoteAccountSchema,
+});
+
+const RemoteHandleCheckSchema = z.object({
+  valid: z.boolean(),
+  available: z.boolean(),
+  normalizedHandle: z.string().min(1),
+  reason: z.string().optional(),
+});
 
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
@@ -64,27 +90,84 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+async function readErrorPayload(
+  res: Response,
+): Promise<{ message: string; code?: string }> {
+  const rawText = await res.text().catch(() => '');
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as { error?: unknown; message?: unknown; code?: unknown };
+      const msg =
+        typeof parsed.error === 'string' && parsed.error.trim()
+          ? parsed.error.trim()
+          : typeof parsed.message === 'string' && parsed.message.trim()
+            ? parsed.message.trim()
+            : rawText.trim();
+      const code = typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : undefined;
+      return { message: msg, ...(code ? { code } : {}) };
+    } catch {
+      return { message: rawText.trim() };
+    }
+  }
+  return { message: `OpenDKG Auth service returned HTTP ${res.status}` };
+}
+
 export interface OtpServiceOptions {
   store: DaemonStore;
+  authServiceUrl: string;
+  fetchFn?: typeof fetch;
   broadcast?: (event: DaemonWsEvent) => void;
 }
 
 export class OtpService {
   private readonly store: DaemonStore;
+  private readonly authServiceUrl: string;
+  private readonly fetchFn: typeof fetch;
   private readonly broadcast?: (event: DaemonWsEvent) => void;
 
   constructor(options: OtpServiceOptions) {
     this.store = options.store;
+    this.authServiceUrl = options.authServiceUrl.trim().replace(/\/+$/, '');
+    this.fetchFn = options.fetchFn ?? fetch;
     this.broadcast = options.broadcast;
   }
 
-  private async createAndSendChallenge(opts: {
+  private normalizeOptionalHandle(rawHandle?: string): string | undefined {
+    const trimmed = rawHandle?.trim();
+    if (!trimmed) return undefined;
+    const normalized = normalizeHandle(trimmed, 'human');
+    const check = validateHandle(normalized, 'human');
+    if (!check.valid) {
+      throw new OtpError(400, check.reason ?? 'Invalid human handle', 'INVALID_HANDLE');
+    }
+    return normalized;
+  }
+
+  private emitSessionEvents(session: AuthSessionState, self: ActorIdentity): void {
+    this.broadcast?.({ type: 'identity_updated', self });
+    this.broadcast?.({
+      type: 'auth_session_changed',
+      authenticated: session.authenticated,
+      ...(session.activeUser
+        ? { userId: session.activeUser.userId, handle: session.activeUser.handle }
+        : {}),
+    });
+  }
+
+  private requestLocalDevOtp(opts: {
     email: string;
-    desiredHandle: string;
+    desiredHandle?: string;
     displayName?: string;
-    subjectPrefix: string;
-    bodyPurpose: string;
-  }): Promise<OtpRequestResponse> {
+  }): OtpRequestResponse {
+    const existing = this.store.findRegisteredUserByEmail(opts.email);
+    const mode: 'login' | 'register' = existing ? 'login' : 'register';
+    const existingHandle = existing?.handle;
+
+    if (!existing && opts.desiredHandle && this.store.findRegisteredUserByHandle(opts.desiredHandle)) {
+      throw new OtpError(409, `Handle ${opts.desiredHandle} is already registered`, 'HANDLE_TAKEN');
+    }
+
+    const resolvedHandle = existingHandle ?? opts.desiredHandle;
     const code = crypto.randomInt(100000, 1000000).toString();
     const codeHash = sha256Hex(code);
     const challengeId = `otp_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -101,7 +184,7 @@ export class OtpService {
       .run(
         challengeId,
         opts.email,
-        opts.desiredHandle,
+        resolvedHandle ?? null,
         opts.displayName?.trim() || null,
         codeHash,
         expiresAt,
@@ -111,32 +194,27 @@ export class OtpService {
     return OtpRequestResponseSchema.parse({
       challengeId,
       email: opts.email,
-      desiredHandle: opts.desiredHandle,
-      mode: 'register',
+      ...(resolvedHandle ? { desiredHandle: resolvedHandle } : {}),
+      mode,
+      ...(existingHandle ? { existingHandle } : {}),
       expiresAt,
       delivery: 'local_dev',
-      message: `6-digit verification code generated for ${opts.email}.`,
+      message: `Local dev 6-digit verification code ready for ${opts.email}.`,
       devCode: code,
     });
   }
 
-  private verifyAndConsumeChallenge(opts: {
-    challengeId?: string;
+  private verifyLocalDevOtp(opts: {
+    challengeId: string;
     email?: string;
     code: string;
-  }): { email: string; desiredHandle: string; displayName?: string } {
+    desiredHandle?: string;
+    displayName?: string;
+  }): VerifyOtpResult {
     const normalizedEmail = opts.email?.trim().toLowerCase();
-    const row = opts.challengeId
-      ? (this.store.db
-          .prepare(`SELECT * FROM otp_challenges WHERE challenge_id = ?`)
-          .get(opts.challengeId) as RawRow | undefined)
-      : normalizedEmail
-        ? (this.store.db
-            .prepare(
-              `SELECT * FROM otp_challenges WHERE LOWER(email) = LOWER(?) ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-            )
-            .get(normalizedEmail) as RawRow | undefined)
-        : undefined;
+    const row = this.store.db
+      .prepare(`SELECT * FROM otp_challenges WHERE challenge_id = ?`)
+      .get(opts.challengeId) as RawRow | undefined;
 
     if (!row) {
       throw new OtpError(404, 'Verification challenge not found or already used');
@@ -145,12 +223,11 @@ export class OtpService {
       throw new OtpError(404, 'Verification challenge not found for this email');
     }
 
-    const challengeId = String(row.challenge_id);
     const expiresAtMs = Date.parse(String(row.expires_at));
     if (!Number.isFinite(expiresAtMs) || Date.now() > expiresAtMs) {
       this.store.db
         .prepare(`DELETE FROM otp_challenges WHERE challenge_id = ?`)
-        .run(challengeId);
+        .run(opts.challengeId);
       throw new OtpError(400, 'Verification code has expired. Please request a new code.');
     }
 
@@ -164,126 +241,234 @@ export class OtpService {
 
     this.store.db
       .prepare(`UPDATE otp_challenges SET attempts = attempts + 1 WHERE challenge_id = ?`)
-      .run(challengeId);
+      .run(opts.challengeId);
 
     const candidateBuf = Buffer.from(sha256Hex(opts.code.trim()), 'hex');
     const expectedBuf = Buffer.from(String(row.code_hash), 'hex');
     const matched =
       candidateBuf.length === expectedBuf.length &&
       crypto.timingSafeEqual(candidateBuf, expectedBuf);
-
     if (!matched) {
       throw new OtpError(400, 'Invalid 6-digit verification code');
     }
 
     this.store.db
       .prepare(`DELETE FROM otp_challenges WHERE challenge_id = ?`)
-      .run(challengeId);
+      .run(opts.challengeId);
+
+    const email = String(row.email).toLowerCase();
+    const existing = this.store.findRegisteredUserByEmail(email);
+    const isNewAccount = !existing;
+    const rawChallengeHandle =
+      typeof row.desired_handle === 'string' && row.desired_handle.trim()
+        ? row.desired_handle.trim()
+        : undefined;
+    const rawChallengeName =
+      typeof row.display_name === 'string' && row.display_name.trim()
+        ? row.display_name.trim()
+        : undefined;
+
+    let resolvedHandle = existing?.handle ?? opts.desiredHandle ?? rawChallengeHandle;
+    if (!resolvedHandle) {
+      const base = deriveHandleFromEmail(email);
+      resolvedHandle = base;
+      const stem = base.slice(1, 24);
+      let idx = 2;
+      while (this.store.findRegisteredUserByHandle(resolvedHandle) && idx <= 50) {
+        resolvedHandle = `@${stem}-${idx}`;
+        idx += 1;
+      }
+    } else if (!existing && this.store.findRegisteredUserByHandle(resolvedHandle)) {
+      throw new OtpError(409, `Handle ${resolvedHandle} is already registered`, 'HANDLE_TAKEN');
+    }
+
+    const displayName =
+      opts.displayName?.trim() ||
+      existing?.displayName ||
+      rawChallengeName ||
+      email.split('@')[0] ||
+      'User';
+    const actorId = existing?.actorId ?? generateActorId('human');
+    const now = new Date().toISOString();
+    const session = this.store.syncVerifiedRemoteAccount({
+      actorId,
+      handle: resolvedHandle,
+      displayName,
+      email,
+      createdAt: existing?.createdAt ?? now,
+      lastLoginAt: now,
+    });
+    const self = this.store.getSelfIdentity();
+    this.emitSessionEvents(session, self);
 
     return {
-      email: String(row.email).toLowerCase(),
-      desiredHandle: String(row.desired_handle),
-      ...(typeof row.display_name === 'string' && row.display_name.trim()
-        ? { displayName: row.display_name.trim() }
-        : {}),
+      verified: true,
+      isNewAccount,
+      session,
+      self,
+      inviteCard: encodeInviteCard(self),
     };
   }
 
   public async requestOtp(rawInput: RequestOtpInput): Promise<OtpRequestResponse> {
     const input = RequestOtpSchema.parse(rawInput);
     const email = input.email.toLowerCase();
-    const normalizedHandle = normalizeHandle(input.desiredHandle, 'human');
-    const handleCheck = validateHandle(normalizedHandle, 'human');
-    if (!handleCheck.valid) {
-      throw new OtpError(400, handleCheck.reason ?? 'Invalid desired human handle');
+    const desiredHandle = this.normalizeOptionalHandle(input.desiredHandle);
+
+    if (!this.authServiceUrl) {
+      return this.requestLocalDevOtp({
+        email,
+        desiredHandle,
+        displayName: input.displayName,
+      });
     }
 
-    return this.createAndSendChallenge({
-      email,
-      desiredHandle: normalizedHandle,
-      displayName: input.displayName,
-      subjectPrefix: 'DKG Mini verification code',
-      bodyPurpose: 'Your DKG Mini 6-digit verification code is',
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.authServiceUrl}/v1/otp/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          ...(desiredHandle ? { desiredHandle } : {}),
+          ...(input.displayName ? { displayName: input.displayName } : {}),
+        }),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new OtpError(
+        502,
+        `Failed to reach OpenDKG Auth service (${this.authServiceUrl}): ${detail}`,
+        'AUTH_SERVICE_UNREACHABLE',
+      );
+    }
+
+    if (!res.ok) {
+      const errInfo = await readErrorPayload(res);
+      throw new OtpError(res.status, errInfo.message, errInfo.code);
+    }
+
+    const rawJson = (await res.json()) as Record<string, unknown>;
+    return OtpRequestResponseSchema.parse({
+      ...rawJson,
+      authServiceUrl:
+        typeof rawJson.authServiceUrl === 'string' && rawJson.authServiceUrl
+          ? rawJson.authServiceUrl
+          : this.authServiceUrl,
     });
   }
 
-  public verifyOtp(rawInput: VerifyOtpInput): { verified: true; self: ActorIdentity } {
+  public async verifyOtp(rawInput: VerifyOtpInput): Promise<VerifyOtpResult> {
     const input = VerifyOtpSchema.parse(rawInput);
-    const verified = this.verifyAndConsumeChallenge({
-      challengeId: input.challengeId,
-      code: input.code,
-    });
+    const desiredHandle = this.normalizeOptionalHandle(input.desiredHandle);
+    const email = input.email?.toLowerCase();
 
-    const self = this.store.updateSelfIdentity({
-      handle: verified.desiredHandle,
-      ...(verified.displayName ? { displayName: verified.displayName } : {}),
-      email: verified.email,
-      emailVerified: true,
-    });
-
-    this.broadcast?.({ type: 'identity_updated', self });
-    const session = this.store.getSessionState();
-    this.broadcast?.({
-      type: 'auth_session_changed',
-      authenticated: session.authenticated,
-      ...(session.activeUser ? { userId: session.activeUser.userId, handle: session.activeUser.handle } : {}),
-    });
-    return { verified: true, self };
-  }
-
-  public async requestLoginOtp(rawInput: RequestLoginOtpInput): Promise<OtpRequestResponse> {
-    const input = RequestLoginOtpSchema.parse(rawInput);
-    const email = input.email.toLowerCase();
-    const existing = this.store.findRegisteredUserByEmail(email);
-
-    let desiredHandle: string;
-    if (existing) {
-      desiredHandle = existing.handle;
-    } else if (input.preferredHandle) {
-      const normalized = normalizeHandle(input.preferredHandle, 'human');
-      const check = validateHandle(normalized, 'human');
-      if (!check.valid) {
-        throw new OtpError(400, check.reason ?? 'Invalid preferred human handle');
-      }
-      if (this.store.findRegisteredUserByHandle(normalized)) {
-        throw new OtpError(409, `Handle ${normalized} is already taken`);
-      }
-      desiredHandle = normalized;
-    } else {
-      desiredHandle = deriveHandleFromEmail(email);
+    if (!this.authServiceUrl) {
+      return this.verifyLocalDevOtp({
+        challengeId: input.challengeId,
+        email,
+        code: input.code,
+        desiredHandle,
+        displayName: input.displayName,
+      });
     }
 
-    return this.createAndSendChallenge({
-      email,
-      desiredHandle,
-      displayName: input.displayName ?? existing?.displayName,
-      subjectPrefix: 'DKG Mini login code',
-      bodyPurpose: 'Your DKG Mini 6-digit login code is',
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.authServiceUrl}/v1/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: input.challengeId,
+          ...(email ? { email } : {}),
+          code: input.code,
+          ...(desiredHandle ? { desiredHandle } : {}),
+          ...(input.displayName ? { displayName: input.displayName } : {}),
+        }),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new OtpError(
+        502,
+        `Failed to reach OpenDKG Auth service (${this.authServiceUrl}): ${detail}`,
+        'AUTH_SERVICE_UNREACHABLE',
+      );
+    }
+
+    if (!res.ok) {
+      const errInfo = await readErrorPayload(res);
+      throw new OtpError(res.status, errInfo.message, errInfo.code);
+    }
+
+    const payload = await res.json().catch(() => null);
+    const parsed = RemoteVerifyResponseSchema.safeParse(payload);
+    if (!parsed.success) {
+      throw new OtpError(
+        502,
+        'OpenDKG Auth service returned an invalid verification payload',
+        'INVALID_AUTH_RESPONSE',
+      );
+    }
+
+    const session = this.store.syncVerifiedRemoteAccount(parsed.data.account);
+    const self = this.store.getSelfIdentity();
+    this.emitSessionEvents(session, self);
+
+    return {
+      verified: true,
+      isNewAccount: parsed.data.isNewAccount,
+      session,
+      self,
+      inviteCard: encodeInviteCard(self),
+    };
   }
 
-  public verifyLoginOtp(
-    rawInput: VerifyLoginOtpInput,
-  ): { verified: true; session: AuthSessionState; self: ActorIdentity } {
-    const input = VerifyLoginOtpSchema.parse(rawInput);
-    const verified = this.verifyAndConsumeChallenge({
-      challengeId: input.challengeId,
-      email: input.email,
-      code: input.code,
-    });
+  public async checkHandle(rawHandle: string): Promise<HandleCheckResult> {
+    const trimmed = rawHandle.trim();
+    if (!trimmed) {
+      return {
+        valid: false,
+        available: false,
+        normalizedHandle: '@',
+        reason: 'Handle is required',
+      };
+    }
 
-    const session = this.store.loginUserByVerifiedEmail(
-      verified.email,
-      input.preferredHandle ?? verified.desiredHandle,
-      input.displayName ?? verified.displayName,
-    );
-    const self = this.store.getSelfIdentity();
-    this.broadcast?.({ type: 'identity_updated', self });
-    this.broadcast?.({
-      type: 'auth_session_changed',
-      authenticated: session.authenticated,
-      ...(session.activeUser ? { userId: session.activeUser.userId, handle: session.activeUser.handle } : {}),
-    });
-    return { verified: true, session, self };
+    const normalizedHandle = normalizeHandle(trimmed, 'human');
+    const validation = validateHandle(normalizedHandle, 'human');
+    if (!validation.valid) {
+      return {
+        valid: false,
+        available: false,
+        normalizedHandle,
+        reason: validation.reason ?? 'Invalid human handle',
+      };
+    }
+
+    if (this.authServiceUrl) {
+      try {
+        const res = await this.fetchFn(
+          `${this.authServiceUrl}/v1/handles/check?handle=${encodeURIComponent(normalizedHandle)}`,
+          { method: 'GET' },
+        );
+        if (res.ok) {
+          const payload = await res.json().catch(() => null);
+          const parsed = RemoteHandleCheckSchema.safeParse(payload);
+          if (parsed.success) {
+            return parsed.data;
+          }
+        }
+      } catch {
+        // Fall back to local DB check when auth service is unreachable
+      }
+    }
+
+    const taken = Boolean(this.store.findRegisteredUserByHandle(normalizedHandle));
+    return {
+      valid: true,
+      available: !taken,
+      normalizedHandle,
+      ...(taken ? { reason: `Handle ${normalizedHandle} is already registered` } : {}),
+    };
   }
 }

@@ -9,7 +9,6 @@ import {
   type DaemonWsEvent,
 } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
-import type { ImapFactory, SmtpFactory } from '../mail.js';
 import { createDaemonApp, type DaemonApp } from '../server.js';
 
 const tempDirs: string[] = [];
@@ -250,37 +249,67 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
 
   it('serves /api/auth/* session, register (409 on conflict), OTP login, switch, logout, and WS events', async () => {
     const dir = createTempDir();
-    const sentMails: Array<{ to: string; subject: string; text: string }> = [];
-    const imapFactory: ImapFactory = () => ({
-      mailbox: { exists: 0 },
-      on: () => {},
-      connect: async () => {},
-      getMailboxLock: async () => ({ release: () => {} }),
-      fetch: async function* () {},
-      logout: async () => {},
-    });
-    const smtpFactory: SmtpFactory = () => ({
-      verify: async () => true,
-      sendMail: async (mail) => {
-        sentMails.push(mail);
-        return { messageId: `<v10-http-${sentMails.length}@mock.local>` };
-      },
-      close: () => {},
-    });
+    const sentCodes: string[] = [];
 
     const config = loadConfig({
       DAEMON_HOST: '127.0.0.1',
       DAEMON_PORT: '0',
       DKG_MINI_DATA_DIR: dir,
       AI_PROVIDER: 'heuristic',
+      DKG_AUTH_SERVICE_URL: 'https://auth.opendkg.org',
     });
 
     const app = createDaemonApp({
       config,
       dataDir: dir,
       startSchedulers: false,
-      imapFactory,
-      smtpFactory,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/v1/otp/request')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            email: string;
+            desiredHandle?: string;
+          };
+          const code = '482913';
+          sentCodes.push(code);
+          return new Response(
+            JSON.stringify({
+              challengeId: 'ch_v10_http_1',
+              email: body.email,
+              desiredHandle: body.desiredHandle ?? '@bob',
+              mode: 'register',
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+              delivery: 'opendkg_auth',
+              message: `6-digit verification code sent to ${body.email}.`,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/v1/otp/verify')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            challengeId: string;
+            code: string;
+          };
+          if (body.code !== '482913') {
+            return new Response(JSON.stringify({ error: 'Invalid code' }), { status: 400 });
+          }
+          return new Response(
+            JSON.stringify({
+              verified: true,
+              isNewAccount: true,
+              account: {
+                actorId: 'dkgm_u_bobv10http0001',
+                handle: '@bob',
+                displayName: 'Bob Builder',
+                email: 'bob@example.com',
+                emailVerified: true,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      },
     });
     activeApps.push(app);
 
@@ -389,17 +418,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(switchJson.session.activeUser?.handle).toBe('@alice');
       expect(switchJson.self.handle).toBe('@alice');
 
-      // Connect mail and test email OTP login flow over HTTP
-      await app.emailService.connectAndVerify({
-        email: 'mailer@example.com',
-        password: 'mock-password',
-        provider: 'custom',
-        imapHost: 'imap.example.com',
-        imapPort: 993,
-        smtpHost: 'smtp.example.com',
-        smtpPort: 587,
-      });
-
+      // Test email OTP login flow over HTTP via OpenDKG Auth service
       const reqOtpRes = await fetch(`${baseUrl}/api/auth/login/request-otp`, {
         method: 'POST',
         headers,
@@ -411,8 +430,8 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       });
       expect(reqOtpRes.status).toBe(200);
       const reqOtpJson = (await reqOtpRes.json()) as { challengeId: string; delivery: string };
-      expect(reqOtpJson.delivery).toBe('smtp');
-      const otpCode = sentMails[0].text.match(/\b(\d{6})\b/)![1];
+      expect(reqOtpJson.delivery).toBe('opendkg_auth');
+      const otpCode = sentCodes[0];
 
       const verifyOtpRes = await fetch(`${baseUrl}/api/auth/login/verify-otp`, {
         method: 'POST',
