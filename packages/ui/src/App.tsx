@@ -116,7 +116,6 @@ import { MagicInput } from './components/workspace/MagicInput';
 import { ClipboardChip } from './components/workspace/ClipboardChip';
 import { ContextMenu, type ContextMenuState } from './components/workspace/ContextMenu';
 import { NoteWorkspace } from './components/workspace/NoteWorkspace';
-import type { MessageWorkspaceTab } from './components/workspace/MessageWorkspace';
 import type { HandoffLogLine } from './components/workspace/HandoffWorkspace';
 import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipientPicker';
 import {
@@ -275,8 +274,6 @@ export function App() {
   });
   const [lastNonExpandedMode, setLastNonExpandedMode] = useState<'pill' | 'micro'>('pill');
   const [isCollapsing, setIsCollapsing] = useState(false);
-  const [messageTab, setMessageTab] = useState<MessageWorkspaceTab>('swm');
-  const [mailSyncNonce, setMailSyncNonce] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const moodTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -729,9 +726,6 @@ export function App() {
             }
             break;
           }
-          case 'mail_synced':
-            setMailSyncNonce((n) => n + 1);
-            break;
           case 'security_event':
             if (event.event.action === 'block') {
               flashMood('error', 3000);
@@ -742,20 +736,6 @@ export function App() {
             }
             showBanner(`Blackbox Guard ${event.event.action}: ${event.event.summary}`);
             break;
-          case 'oauth_completed': {
-            const label = event.provider === 'microsoft' ? 'Microsoft' : 'Google';
-            setMailSyncNonce((n) => n + 1);
-            flashMood('happy', 2200);
-            showBanner(`Signed in with ${label}: ${event.email}`);
-            void Promise.all([
-              daemonApi.getAuthSession().catch(() => null),
-              daemonApi.getSelfIdentity().catch(() => null),
-            ]).then(([session, selfRes]) => {
-              if (session) setAuthSession(session);
-              if (selfRes?.self) setSelfIdentity(selfRes.self);
-            });
-            break;
-          }
           case 'auth_session_changed':
             void daemonApi
               .getAuthSession()
@@ -2635,7 +2615,7 @@ export function App() {
                             title={
                               selfIdentity.emailVerified
                                 ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
-                                : 'Configure identity & Email OTP verification'
+                                : 'Identity, 6-Digit Email OTP & Friends'
                             }
                             className="font-mono-axiom inline-flex min-w-0 max-w-[126px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
                           >
@@ -3154,9 +3134,6 @@ export function App() {
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           daemonOnline={daemonOnline}
-                          activeTab={messageTab}
-                          mailSyncNonce={mailSyncNonce}
-                          onTabChange={setMessageTab}
                           onAckItem={handleAckInbox}
                           onReplyTo={(recipient) => {
                             setSelectedRecipient(recipient);
@@ -3338,11 +3315,6 @@ export function App() {
                         setSelfIdentity(self);
                         flashMood('happy', 2200);
                         showBanner(`Verified ${self.handle} (${self.email})`);
-                      }}
-                      onOpenRealEmailTab={() => {
-                        setIdentityOpen(false);
-                        setActiveMode('message');
-                        setMessageTab('email');
                       }}
                       onRegisterAgent={async (payload: RegisterAgentRequest) => {
                         if (daemonOnline) {

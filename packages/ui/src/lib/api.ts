@@ -11,18 +11,12 @@ import type {
   DaemonWsEvent,
   DkgStatus,
   DkgWikiStatus,
-  EmailAccountStatus,
-  EmailMessage,
-  EmailProviderPreset,
   GuardMode,
   GuardScanResult,
   GuardSource,
   HandoffRun,
   InboxAckRequest,
   OffboardContactRequest,
-  OAuthCapabilities,
-  OAuthEmailProvider,
-  OAuthIntent,
   OtpRequestResponse,
   ParseIntentRequest,
   ParseIntentResult,
@@ -43,23 +37,6 @@ import { isTauriRuntime } from './tauri';
 
 const DAEMON_URL_KEY = 'dkg-mini-daemon-url';
 const BEARER_TOKEN_KEY = 'dkg-mini-bearer-token';
-
-export interface ConnectMailAccountRequest {
-  email: string;
-  password: string;
-  provider: EmailProviderPreset;
-  imapHost?: string;
-  imapPort?: number;
-  smtpHost?: string;
-  smtpPort?: number;
-}
-
-export interface SendMailRequest {
-  to: string;
-  subject: string;
-  text: string;
-  html?: string;
-}
 
 export interface DaemonSettings {
   aiProvider?: string;
@@ -160,6 +137,19 @@ export interface AuthSessionResult {
   session: AuthSessionState;
   self: ActorIdentity;
   inviteCard?: string;
+}
+
+export interface VerifyOtpResult extends AuthSessionResult {
+  verified: true;
+  isNewAccount?: boolean;
+  inviteCard: string;
+}
+
+export interface HandleCheckResult {
+  valid: boolean;
+  available: boolean;
+  normalizedHandle: string;
+  reason?: string;
 }
 
 export class ApiError extends Error {
@@ -334,16 +324,22 @@ export const daemonApi = {
 
   requestIdentityOtp: (payload: {
     email: string;
-    desiredHandle: string;
+    desiredHandle?: string;
     displayName?: string;
   }) =>
-    apiFetch<OtpRequestResponse>('/api/identity/otp/request', {
+    apiFetch<OtpRequestResponse>('/api/auth/otp/request', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  verifyIdentityOtp: (payload: { challengeId: string; code: string }) =>
-    apiFetch<{ verified: boolean; self: ActorIdentity }>('/api/identity/otp/verify', {
+  verifyIdentityOtp: (payload: {
+    challengeId: string;
+    email?: string;
+    code: string;
+    desiredHandle?: string;
+    displayName?: string;
+  }) =>
+    apiFetch<VerifyOtpResult>('/api/auth/otp/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -397,22 +393,6 @@ export const daemonApi = {
         ...(options.displayName ? { displayName: options.displayName } : {}),
       }),
     }),
-
-  getMailOAuthStatus: () =>
-    apiFetch<{ providers: OAuthCapabilities }>('/api/mail/oauth/status'),
-
-  startMailOAuth: (payload: {
-    provider: OAuthEmailProvider;
-    intent?: OAuthIntent;
-    preferredHandle?: string;
-    clientId?: string;
-    clientSecret?: string;
-    openBrowser?: boolean;
-  }) =>
-    apiFetch<{ state: string; authUrl: string; redirectUri: string; provider: OAuthEmailProvider }>(
-      '/api/mail/oauth/start',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
 
   deleteContact: (actorId: string) =>
     apiFetch<void>(`/api/contacts/${encodeURIComponent(actorId)}`, {
@@ -614,45 +594,6 @@ export const daemonApi = {
       body: JSON.stringify(payload),
     }),
 
-  // v0.3 Real Email (IMAP / SMTP)
-  getMailAccount: () =>
-    apiFetch<{ account?: EmailAccountStatus } & Partial<EmailAccountStatus>>('/api/mail/account').then(
-      (r) => (r.account ?? r) as EmailAccountStatus,
-    ),
-
-  connectMailAccount: (payload: ConnectMailAccountRequest) =>
-    apiFetch<{ account?: EmailAccountStatus } & Partial<EmailAccountStatus>>('/api/mail/account', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }).then((r) => (r.account ?? r) as EmailAccountStatus),
-
-  disconnectMailAccount: () =>
-    apiFetch<{ disconnected?: boolean; deleted?: boolean }>('/api/mail/account', {
-      method: 'DELETE',
-    }),
-
-  getMailMessages: (folder?: 'inbox' | 'sent'): Promise<EmailMessage[]> => {
-    const suffix = folder ? `?folder=${encodeURIComponent(folder)}` : '';
-    return apiFetch<{ messages?: EmailMessage[] } | EmailMessage[]>(
-      `/api/mail/messages${suffix}`,
-    ).then((r) => (Array.isArray(r) ? r : r.messages ?? []));
-  },
-
-  syncMail: (): Promise<{ messages: EmailMessage[]; count?: number }> =>
-    apiFetch<{ messages?: EmailMessage[]; count?: number } | EmailMessage[]>('/api/mail/sync', {
-      method: 'POST',
-    }).then((r) =>
-      Array.isArray(r)
-        ? { messages: r, count: r.length }
-        : { messages: r.messages ?? [], count: r.count },
-    ),
-
-  sendMail: (payload: SendMailRequest): Promise<EmailMessage> =>
-    apiFetch<{ message?: EmailMessage } & Partial<EmailMessage>>('/api/mail/send', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }).then((r) => (r.message ?? r) as EmailMessage),
-
   // v0.5 Umanitek Blackbox Guard
   getSecurityStatus: (): Promise<BlackboxStatus> =>
     apiFetch<{ status: BlackboxStatus } | BlackboxStatus>('/api/security/status').then((r) =>
@@ -689,8 +630,35 @@ export const daemonApi = {
 
   getAuthSession: () => apiFetch<AuthSessionState>('/api/auth/session'),
 
+  checkHandleAvailability: (handle: string) =>
+    apiFetch<HandleCheckResult>(
+      `/api/auth/check-handle?handle=${encodeURIComponent(handle)}`,
+    ),
+
   registerAccount: (payload: { handle: string; displayName: string; email?: string }) =>
     apiFetch<AuthSessionResult>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  requestAuthOtp: (payload: {
+    email: string;
+    desiredHandle?: string;
+    displayName?: string;
+  }) =>
+    apiFetch<OtpRequestResponse>('/api/auth/otp/request', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  verifyAuthOtp: (payload: {
+    challengeId: string;
+    email?: string;
+    code: string;
+    desiredHandle?: string;
+    displayName?: string;
+  }) =>
+    apiFetch<VerifyOtpResult>('/api/auth/otp/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -698,24 +666,40 @@ export const daemonApi = {
   requestLoginOtp: (payload: {
     email: string;
     preferredHandle?: string;
+    desiredHandle?: string;
     displayName?: string;
-  }) =>
-    apiFetch<OtpRequestResponse>('/api/auth/login/request-otp', {
+  }) => {
+    const desiredHandle = payload.desiredHandle ?? payload.preferredHandle;
+    return apiFetch<OtpRequestResponse>('/api/auth/otp/request', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      body: JSON.stringify({
+        email: payload.email,
+        ...(desiredHandle ? { desiredHandle } : {}),
+        ...(payload.displayName ? { displayName: payload.displayName } : {}),
+      }),
+    });
+  },
 
   verifyLoginOtp: (payload: {
     challengeId?: string;
     email?: string;
     code: string;
     preferredHandle?: string;
+    desiredHandle?: string;
     displayName?: string;
-  }) =>
-    apiFetch<AuthSessionResult & { verified: true }>('/api/auth/login/verify-otp', {
+  }) => {
+    const desiredHandle = payload.desiredHandle ?? payload.preferredHandle;
+    return apiFetch<VerifyOtpResult>('/api/auth/otp/verify', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      body: JSON.stringify({
+        challengeId: payload.challengeId ?? '',
+        ...(payload.email ? { email: payload.email } : {}),
+        code: payload.code,
+        ...(desiredHandle ? { desiredHandle } : {}),
+        ...(payload.displayName ? { displayName: payload.displayName } : {}),
+      }),
+    });
+  },
 
   switchUserAccount: (userIdOrHandle: string) =>
     apiFetch<AuthSessionResult>('/api/auth/switch', {
