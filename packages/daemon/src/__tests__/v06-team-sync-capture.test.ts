@@ -243,5 +243,24 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     const stagingRes = await fetch(`${baseUrl}/api/staging`);
     const stagingJson = (await stagingRes.json()) as { attachments: Array<{ id: string }> };
     expect(stagingJson.attachments).toHaveLength(1);
+
+    // WebM recording save verification
+    const tinyWebmBase64 = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]).toString('base64');
+    const recRes = await fetch(`${baseUrl}/api/tools/save-capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'screen-rec-test',
+        kind: 'recording',
+        mimeType: 'video/webm',
+        base64Data: tinyWebmBase64,
+        stageToDropShelf: true,
+      }),
+    });
+    expect(recRes.status).toBe(201);
+    const recJson = (await recRes.json()) as { path: string; fileName: string; sizeBytes: number };
+    expect(recJson.fileName).toBe('screen-rec-test.webm');
+    expect(recJson.sizeBytes).toBe(8);
+    expect(fs.existsSync(recJson.path)).toBe(true);
   });
 });

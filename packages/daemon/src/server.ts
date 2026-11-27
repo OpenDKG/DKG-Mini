@@ -1030,7 +1030,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/tools/save-capture') {
-        const rawBody = await readJsonBody(req, 50 * 1024 * 1024);
+        const rawBody = await readJsonBody(req, 120 * 1024 * 1024);
         const input = SaveCaptureRequestSchema.parse(rawBody);
         const rawBase = path
           .basename(input.name)
@@ -1054,14 +1054,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
         let attachment;
         if (input.stageToDropShelf) {
-          const staged = stageUploadedFile(dataDir, {
-            name: safeName,
-            mimeType: input.mimeType,
-            base64Data: input.base64Data,
-            exifStripped: false,
-          });
-          attachment = store.addStagedAttachment(staged);
-          broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
+          try {
+            const staged = stageUploadedFile(dataDir, {
+              name: safeName,
+              mimeType: input.mimeType,
+              base64Data: input.base64Data,
+              exifStripped: false,
+            });
+            attachment = store.addStagedAttachment(staged);
+            broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
+          } catch {
+            // Skip DropShelf staging when capture exceeds 25 MB staging limit; Captures file is saved safely
+          }
         }
 
         sendJson(res, 201, {
