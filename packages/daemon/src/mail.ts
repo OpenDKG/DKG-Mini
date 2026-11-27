@@ -5,16 +5,18 @@ import {
   EmailAccountStatusSchema,
   EmailMessageSchema,
   EmailProviderPresetSchema,
+  type AuthSessionState,
   type DaemonWsEvent,
   type EmailAccountStatus,
   type EmailMessage,
   type EmailProviderPreset,
   type OAuthCapabilities,
+  type OAuthIntent,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
 import { spawn } from 'node:child_process';
 import type { DaemonConfig } from './config.js';
-import type { DaemonStore } from './db.js';
+import { AccountConflictError, type DaemonStore } from './db.js';
 
 export const EMAIL_PROVIDER_PRESETS: Record<
   Exclude<EmailProviderPreset, 'custom'>,
@@ -132,10 +134,12 @@ export type SmtpFactory = (
 
 export class MailError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -390,13 +394,21 @@ type OAuthProviderKey = 'google' | 'microsoft';
 
 const OAUTH_ENDPOINTS: Record<
   OAuthProviderKey,
-  { authorize: string; token: string; userinfo: string; scope: string; label: string }
+  {
+    authorize: string;
+    token: string;
+    userinfo: string;
+    scope: string;
+    authScope: string;
+    label: string;
+  }
 > = {
   google: {
     authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
     token: 'https://oauth2.googleapis.com/token',
     userinfo: 'https://www.googleapis.com/oauth2/v3/userinfo',
-    scope: 'openid email https://mail.google.com/',
+    scope: 'openid email profile https://mail.google.com/',
+    authScope: 'openid email profile',
     label: 'Google',
   },
   microsoft: {
@@ -404,13 +416,16 @@ const OAUTH_ENDPOINTS: Record<
     token: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
     userinfo: 'https://graph.microsoft.com/oidc/userinfo',
     scope:
-      'openid email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
+      'openid email profile offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
+    authScope: 'openid email profile offline_access',
     label: 'Microsoft',
   },
 };
 
 interface PendingOAuthSession {
   provider: OAuthProviderKey;
+  intent: OAuthIntent;
+  preferredHandle?: string;
   codeVerifier: string;
   redirectUri: string;
   clientId: string;
@@ -450,8 +465,14 @@ function escapeHtml(s: string): string {
 }
 
 export function renderOAuthResultPage(ok: boolean, message: string): string {
-  const title = ok ? 'Email connected' : 'Email connection failed';
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:420px"><h2>${title}</h2><p>${escapeHtml(message)}</p></div></body></html>`;
+  const title = ok ? 'DKG Mini Connected' : 'Connection Failed';
+  const badge = ok ? 'MAIL + ACCOUNT READY' : 'AUTH ERROR';
+  const accent = ok ? '#34d399' : '#f87171';
+  const accentBg = ok ? 'rgba(52, 211, 153, 0.14)' : 'rgba(248, 113, 113, 0.14)';
+  const subtitle = ok
+    ? 'Mail (IMAP/SMTP) & DKG Mini account access are active. You may return to the app.'
+    : 'No changes were saved. Please return to DKG Mini and try again.';
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body style="font-family:Inter,system-ui,-apple-system,sans-serif;background:#090b10;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px"><div style="background:#12161f;border:1px solid #252c3b;border-radius:16px;padding:32px 28px;max-width:440px;width:100%;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.55)"><div style="display:inline-block;padding:5px 12px;border-radius:999px;background:${accentBg};color:${accent};font-size:11px;font-weight:700;letter-spacing:0.08em;margin-bottom:16px">${badge}</div><h2 style="margin:0 0 10px;font-size:22px;font-weight:700;color:#f8fafc">${title}</h2><p style="margin:0 0 10px;font-size:15px;line-height:1.5;color:#cbd5e1">${escapeHtml(message)}</p><p style="margin:0;font-size:13px;line-height:1.45;color:#64748b">${subtitle}</p></div></body></html>`;
 }
 
 export class EmailService {
@@ -480,10 +501,17 @@ export class EmailService {
     const key = provider === 'google' ? 'googleOAuthClientId' : 'microsoftOAuthClientId';
     const fromStore = this.store.getSetting(key)?.trim();
     if (fromStore) return fromStore;
-    return (
+    const fromConfig =
       (provider === 'google' ? this.config?.googleOAuthClientId : this.config?.microsoftOAuthClientId)?.trim() ??
-      ''
-    );
+      '';
+    if (fromConfig) return fromConfig;
+    const fromEnv =
+      provider === 'google'
+        ? process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() || process.env.DKG_MINI_GOOGLE_OAUTH_CLIENT_ID?.trim() || ''
+        : process.env.MICROSOFT_OAUTH_CLIENT_ID?.trim() ||
+          process.env.DKG_MINI_MICROSOFT_OAUTH_CLIENT_ID?.trim() ||
+          '';
+    return fromEnv;
   }
 
   private resolveOAuthClientSecret(provider: OAuthProviderKey): string {
@@ -496,12 +524,19 @@ export class EmailService {
         // fall through to config
       }
     }
-    return (
+    const fromConfig =
       (provider === 'google'
         ? this.config?.googleOAuthClientSecret
         : this.config?.microsoftOAuthClientSecret
-      )?.trim() ?? ''
-    );
+      )?.trim() ?? '';
+    if (fromConfig) return fromConfig;
+    return provider === 'google'
+      ? process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
+          process.env.DKG_MINI_GOOGLE_OAUTH_CLIENT_SECRET?.trim() ||
+          ''
+      : process.env.MICROSOFT_OAUTH_CLIENT_SECRET?.trim() ||
+          process.env.DKG_MINI_MICROSOFT_OAUTH_CLIENT_SECRET?.trim() ||
+          '';
   }
 
   public getOAuthCapabilities(baseUrl: string): OAuthCapabilities {
@@ -524,14 +559,24 @@ export class EmailService {
   public async startOAuthFlow(input: {
     provider: OAuthProviderKey;
     baseUrl: string;
+    intent?: OAuthIntent;
+    preferredHandle?: string;
     clientId?: string;
     clientSecret?: string;
     openBrowser?: boolean;
-  }): Promise<{ state: string; authUrl: string; redirectUri: string; provider: OAuthProviderKey }> {
+  }): Promise<{
+    state: string;
+    authUrl: string;
+    redirectUri: string;
+    provider: OAuthProviderKey;
+    intent: OAuthIntent;
+  }> {
     const provider = input.provider;
     if (provider !== 'google' && provider !== 'microsoft') {
       throw new MailError(400, 'Unsupported OAuth provider');
     }
+    const intent: OAuthIntent = input.intent ?? 'auth_and_mail';
+    const preferredHandle = input.preferredHandle?.trim() || undefined;
     const idKey = provider === 'google' ? 'googleOAuthClientId' : 'microsoftOAuthClientId';
     const secretKey = provider === 'google' ? 'googleOAuthClientSecretEnc' : 'microsoftOAuthClientSecretEnc';
     if (input.clientId?.trim()) {
@@ -560,6 +605,8 @@ export class EmailService {
     const state = crypto.randomBytes(24).toString('hex');
     this.pendingOAuthSessions.set(state, {
       provider,
+      intent,
+      ...(preferredHandle ? { preferredHandle } : {}),
       codeVerifier,
       redirectUri,
       clientId,
@@ -567,11 +614,12 @@ export class EmailService {
     });
 
     const endpoints = OAUTH_ENDPOINTS[provider];
+    const scope = intent === 'auth' ? endpoints.authScope : endpoints.scope;
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: endpoints.scope,
+      scope,
     });
     if (provider === 'google') {
       params.set('access_type', 'offline');
@@ -589,7 +637,7 @@ export class EmailService {
         // Non-fatal: the UI can still open authUrl itself.
       }
     }
-    return { state, authUrl, redirectUri, provider };
+    return { state, authUrl, redirectUri, provider, intent };
   }
 
   private async postTokenRequest(
@@ -623,7 +671,13 @@ export class EmailService {
     state?: string;
     error?: string;
     errorDescription?: string;
-  }): Promise<{ account: EmailAccountStatus; email: string }> {
+  }): Promise<{
+    account: EmailAccountStatus;
+    email: string;
+    intent: OAuthIntent;
+    session?: AuthSessionState;
+    displayName?: string;
+  }> {
     const session = params.state ? this.pendingOAuthSessions.get(params.state) : undefined;
     if (params.state) this.pendingOAuthSessions.delete(params.state);
     if (!session || session.expiresAt <= Date.now()) {
@@ -652,27 +706,40 @@ export class EmailService {
     const accessToken = tokens.access_token as string;
 
     let email = '';
+    let displayName = '';
     if (tokens.id_token) {
       const payload = decodeJwtPayload(tokens.id_token);
       const candidate = [payload?.email, payload?.preferred_username, payload?.upn].find(
         (v): v is string => typeof v === 'string' && v.includes('@'),
       );
       if (candidate) email = candidate;
+      const nameCandidate = [payload?.name, payload?.given_name].find(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      );
+      if (nameCandidate) displayName = nameCandidate.trim();
     }
-    if (!email) {
+    if (!email || !displayName) {
       try {
         const res = await this.fetchFn(OAUTH_ENDPOINTS[provider].userinfo, {
           headers: { authorization: `Bearer ${accessToken}` },
         });
         if (res.ok) {
           const info = (await res.json()) as Record<string, unknown>;
-          const candidate = [info.email, info.preferred_username].find(
-            (v): v is string => typeof v === 'string' && v.includes('@'),
-          );
-          if (candidate) email = candidate;
+          if (!email) {
+            const candidate = [info.email, info.preferred_username].find(
+              (v): v is string => typeof v === 'string' && v.includes('@'),
+            );
+            if (candidate) email = candidate;
+          }
+          if (!displayName) {
+            const nameCandidate = [info.name, info.given_name].find(
+              (v): v is string => typeof v === 'string' && v.trim().length > 0,
+            );
+            if (nameCandidate) displayName = nameCandidate.trim();
+          }
         }
       } catch {
-        // handled below
+        // handled below if email is still empty
       }
     }
     if (!email) {
@@ -680,57 +747,106 @@ export class EmailService {
     }
     email = email.trim().toLowerCase();
 
-    const preset = EMAIL_PROVIDER_PRESETS[provider === 'google' ? 'gmail' : 'outlook'];
-    const now = nowIso();
-    const expiresAt = new Date(Date.now() + (Number(tokens.expires_in) || 3600) * 1000).toISOString();
-    const encAccess = this.vault.encrypt(accessToken);
-    const encRefresh = tokens.refresh_token ? this.vault.encrypt(tokens.refresh_token) : null;
+    if (session.intent !== 'auth') {
+      const preset = EMAIL_PROVIDER_PRESETS[provider === 'google' ? 'gmail' : 'outlook'];
+      const now = nowIso();
+      const expiresAt = new Date(Date.now() + (Number(tokens.expires_in) || 3600) * 1000).toISOString();
+      const encAccess = this.vault.encrypt(accessToken);
+      const encRefresh = tokens.refresh_token ? this.vault.encrypt(tokens.refresh_token) : null;
 
-    this.store.db
-      .prepare(
-        `INSERT INTO email_accounts (
-          id, email, provider, imap_host, imap_port, smtp_host, smtp_port,
-          encrypted_secret, last_sync_at, last_error, created_at, updated_at,
-          auth_method, oauth_provider, encrypted_access_token, encrypted_refresh_token, token_expires_at
-        ) VALUES ('default', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'oauth2', ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          email = excluded.email,
-          provider = excluded.provider,
-          imap_host = excluded.imap_host,
-          imap_port = excluded.imap_port,
-          smtp_host = excluded.smtp_host,
-          smtp_port = excluded.smtp_port,
-          encrypted_secret = NULL,
-          last_sync_at = NULL,
-          last_error = NULL,
-          updated_at = excluded.updated_at,
-          auth_method = 'oauth2',
-          oauth_provider = excluded.oauth_provider,
-          encrypted_access_token = excluded.encrypted_access_token,
-          encrypted_refresh_token = COALESCE(excluded.encrypted_refresh_token, email_accounts.encrypted_refresh_token),
-          token_expires_at = excluded.token_expires_at`,
-      )
-      .run(
-        email,
-        provider === 'google' ? 'gmail' : 'outlook',
-        preset.imapHost,
-        preset.imapPort,
-        preset.smtpHost,
-        preset.smtpPort,
-        now,
-        now,
-        provider,
-        encAccess,
-        encRefresh,
-        expiresAt,
-      );
+      this.store.db
+        .prepare(
+          `INSERT INTO email_accounts (
+            id, email, provider, imap_host, imap_port, smtp_host, smtp_port,
+            encrypted_secret, last_sync_at, last_error, created_at, updated_at,
+            auth_method, oauth_provider, encrypted_access_token, encrypted_refresh_token, token_expires_at
+          ) VALUES ('default', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'oauth2', ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            email = excluded.email,
+            provider = excluded.provider,
+            imap_host = excluded.imap_host,
+            imap_port = excluded.imap_port,
+            smtp_host = excluded.smtp_host,
+            smtp_port = excluded.smtp_port,
+            encrypted_secret = NULL,
+            last_sync_at = NULL,
+            last_error = NULL,
+            updated_at = excluded.updated_at,
+            auth_method = 'oauth2',
+            oauth_provider = excluded.oauth_provider,
+            encrypted_access_token = excluded.encrypted_access_token,
+            encrypted_refresh_token = COALESCE(excluded.encrypted_refresh_token, email_accounts.encrypted_refresh_token),
+            token_expires_at = excluded.token_expires_at`,
+        )
+        .run(
+          email,
+          provider === 'google' ? 'gmail' : 'outlook',
+          preset.imapHost,
+          preset.imapPort,
+          preset.smtpHost,
+          preset.smtpPort,
+          now,
+          now,
+          provider,
+          encAccess,
+          encRefresh,
+          expiresAt,
+        );
 
-    try {
-      await this.syncInbox();
-    } catch {
-      // Non-fatal: syncInbox records last_error; the account stays connected.
+      try {
+        await this.syncInbox();
+      } catch {
+        // Non-fatal: syncInbox records last_error; the account stays connected.
+      }
     }
-    return { account: this.getAccountStatus(), email };
+
+    let authSession: AuthSessionState | undefined;
+    if (session.intent !== 'mail') {
+      try {
+        authSession = this.store.loginOrBindOAuthUser({
+          email,
+          ...(displayName ? { displayName } : {}),
+          provider,
+          ...(session.preferredHandle ? { preferredHandle: session.preferredHandle } : {}),
+        });
+      } catch (err) {
+        if (err instanceof AccountConflictError) {
+          throw new MailError(err.status, err.message, err.code);
+        }
+        throw err;
+      }
+    }
+
+    const activeUser = authSession?.activeUser;
+    this.broadcast?.({
+      type: 'oauth_completed',
+      provider,
+      email,
+      intent: session.intent,
+      ...(activeUser
+        ? { userId: activeUser.userId, handle: activeUser.handle, displayName: activeUser.displayName }
+        : displayName
+          ? { displayName }
+          : {}),
+    });
+
+    if (activeUser) {
+      this.broadcast?.({ type: 'identity_updated', self: this.store.getSelfIdentity() });
+      this.broadcast?.({
+        type: 'auth_session_changed',
+        authenticated: authSession!.authenticated,
+        userId: activeUser.userId,
+        handle: activeUser.handle,
+      });
+    }
+
+    return {
+      account: this.getAccountStatus(),
+      email,
+      intent: session.intent,
+      ...(authSession ? { session: authSession } : {}),
+      ...(displayName ? { displayName } : {}),
+    };
   }
 
   public async refreshOAuthAccessToken(row: {
