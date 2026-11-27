@@ -887,6 +887,56 @@ fn is_cursor_inside_window(
     Ok(cursor.x >= min_x && cursor.x <= max_x && cursor.y >= min_y && cursor.y <= max_y)
 }
 
+fn is_allowed_external_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 4096
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "\"`^<>|{}\\".contains(c))
+    {
+        return false;
+    }
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+}
+
+/// Opens an http(s) URL in the user's default system browser (validated; no shell involved).
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let url = url.trim().to_string();
+    if !is_allowed_external_url(&url) {
+        return Err(
+            "URL not allowed: only https:// or local http://127.0.0.1 / http://localhost".to_string(),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url.as_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Exits the desktop application cleanly.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
@@ -1261,6 +1311,7 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            open_external_url,
             set_panel_expanded,
             set_window_mode,
             set_pill_compact_size,

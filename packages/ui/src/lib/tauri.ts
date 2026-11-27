@@ -336,3 +336,21 @@ export async function listenTauriOpenCaptures(
     return () => {};
   }
 }
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_external_url', { url });
+      return true;
+    } catch (err) {
+      console.warn('[tauri] open_external_url failed:', err);
+      return false;
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  return false;
+}
