@@ -452,7 +452,7 @@ export function IdentityDrawer({
     }
     const clientId = customClientId.trim();
     if (!oauthProviders?.[target]?.configured && !clientId) {
-      setSetupProvider(target);
+      setSetupProvider((prev) => (prev === target ? null : target));
       return;
     }
     setErrorMsg(null);
@@ -929,22 +929,33 @@ export function IdentityDrawer({
                 <p className="text-[11px] font-bold text-white">
                   1-Time OAuth Setup · {setupProvider === 'google' ? 'Google' : 'Microsoft'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openExternalUrl(
-                      setupProvider === 'google'
-                        ? 'https://console.cloud.google.com/apis/credentials'
-                        : 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
-                    )
-                  }
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:text-white"
-                >
-                  <ExternalLink size={10} />
-                  <span>
-                    {setupProvider === 'google' ? 'Google Cloud Console' : 'Microsoft Entra'}
-                  </span>
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openExternalUrl(
+                        setupProvider === 'google'
+                          ? 'https://console.cloud.google.com/apis/credentials'
+                          : 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:text-white"
+                  >
+                    <ExternalLink size={10} />
+                    <span>
+                      {setupProvider === 'google' ? 'Google Cloud Console' : 'Microsoft Entra'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Close OAuth setup"
+                    title="Close"
+                    onClick={() => setSetupProvider(null)}
+                    className="cursor-pointer rounded-lg p-1 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
               </div>
               <p className="text-[10px] leading-relaxed text-slate-400">
                 Create a Desktop / public-client OAuth app and add this redirect URI, then paste its
