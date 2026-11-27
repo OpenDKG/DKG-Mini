@@ -44,6 +44,12 @@ import { detectHarnesses } from './harnesses.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
 import { LocalSecretVault } from './vault.js';
 import {
+  KeyAuthError,
+  KeyAuthService,
+  KeyLoginSchema,
+  KeyRegisterSchema,
+} from './key-auth.js';
+import {
   OtpError,
   OtpService,
   RequestOtpSchema,
@@ -199,6 +205,7 @@ export interface DaemonApp {
   dkg: DkgBridge;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
+  keyAuthService: KeyAuthService;
   otpService: OtpService;
   mcpServer: DkgMiniMcpServer;
   updateChecker: UpdateChecker;
@@ -426,6 +433,14 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     };
   };
 
+  const keyAuthService = new KeyAuthService({
+    store,
+    vault: secretVault,
+    authServiceUrl: config.authServiceUrl,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
+    broadcast,
+  });
+
   const otpService = new OtpService({
     store,
     authServiceUrl: config.authServiceUrl,
@@ -615,6 +630,28 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'GET' && pathname === '/api/auth/check-handle') {
         const result = await otpService.checkHandle(url.searchParams.get('handle') ?? '');
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/key/register') {
+        const rawBody = await readJsonBody(req);
+        const input = KeyRegisterSchema.parse(rawBody);
+        const result = await keyAuthService.registerAccount(input);
+        sendJson(res, result.registered ? 201 : 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/key/login') {
+        const rawBody = await readJsonBody(req);
+        const input = KeyLoginSchema.parse(rawBody);
+        const result = await keyAuthService.loginWithRecoveryPhrase(input);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/key/recovery-phrase') {
+        const result = keyAuthService.getActiveRecoveryPhrase();
         sendJson(res, 200, result);
         return;
       }
@@ -1622,6 +1659,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof KeyAuthError) {
+        sendJson(res, err.status, {
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+        });
+        return;
+      }
       if (err instanceof OtpError) {
         sendJson(res, err.status, {
           error: err.message,
@@ -1711,6 +1755,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     dkg,
     runner: runnerRef,
     scheduler,
+    keyAuthService,
     otpService,
     mcpServer,
     updateChecker,

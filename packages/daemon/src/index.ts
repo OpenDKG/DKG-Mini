@@ -10,6 +10,7 @@ export * from './ai/parser.js';
 export * from './ai/runner.js';
 export * from './dkg/client.js';
 export * from './vault.js';
+export * from './key-auth.js';
 export * from './otp.js';
 export * from './sandbox.js';
 export * from './security/blackbox.js';

@@ -209,13 +209,23 @@ function mapRowToActor(row: RawRow): ActorIdentity {
 }
 
 function mapRowToRegisteredUser(row: RawRow): RegisteredUserAccount {
+  const email = typeof row.email === 'string' && row.email ? row.email : undefined;
+  const emailVerified = Boolean(email && Number(row.email_verified ?? 0) === 1);
+  const publicKey =
+    typeof row.public_key === 'string' && row.public_key ? row.public_key : undefined;
+  const authMethod =
+    row.auth_method === 'ed25519' || row.auth_method === 'otp' || row.auth_method === 'local'
+      ? row.auth_method
+      : undefined;
   return RegisteredUserAccountSchema.parse({
     userId: String(row.user_id),
     actorId: String(row.actor_id),
     handle: String(row.handle),
     displayName: String(row.display_name),
-    email: typeof row.email === 'string' && row.email ? row.email : undefined,
-    emailVerified: Number(row.email_verified ?? 0) === 1,
+    email,
+    emailVerified,
+    ...(publicKey ? { publicKey } : {}),
+    ...(authMethod ? { authMethod } : {}),
     createdAt: String(row.created_at),
     lastLoginAt: String(row.last_login_at),
   });
@@ -525,6 +535,8 @@ export class DaemonStore {
         display_name TEXT NOT NULL,
         email TEXT UNIQUE COLLATE NOCASE,
         email_verified INTEGER NOT NULL DEFAULT 0,
+        public_key TEXT,
+        auth_method TEXT,
         oauth_provider TEXT,
         created_at TEXT NOT NULL,
         last_login_at TEXT NOT NULL
@@ -533,6 +545,17 @@ export class DaemonStore {
       CREATE INDEX IF NOT EXISTS idx_registered_users_handle ON registered_users(handle);
       CREATE INDEX IF NOT EXISTS idx_registered_users_email ON registered_users(email);
     `);
+
+    const registeredUserCols = this.db.prepare(`PRAGMA table_info(registered_users)`).all() as RawRow[];
+    if (!registeredUserCols.some((c) => String(c.name) === 'public_key')) {
+      this.db.exec(`ALTER TABLE registered_users ADD COLUMN public_key TEXT;`);
+    }
+    if (!registeredUserCols.some((c) => String(c.name) === 'auth_method')) {
+      this.db.exec(`ALTER TABLE registered_users ADD COLUMN auth_method TEXT;`);
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_registered_users_public_key ON registered_users(public_key);`,
+    );
 
     const itemCols = this.db.prepare(`PRAGMA table_info(items)`).all() as RawRow[];
     if (!itemCols.some((c) => String(c.name) === 'attachments_json')) {
@@ -994,7 +1017,10 @@ export class DaemonStore {
     actorId: string;
     handle: string;
     displayName: string;
-    email: string;
+    email?: string;
+    publicKey?: string;
+    authMethod?: 'ed25519' | 'otp' | 'local';
+    verified?: boolean;
     createdAt?: string;
     lastLoginAt?: string;
   }): AuthSessionState {
@@ -1007,10 +1033,15 @@ export class DaemonStore {
     if (!handleCheck.valid) {
       throw new Error(handleCheck.reason ?? 'Invalid human handle');
     }
-    const normalizedEmail = input.email.trim().toLowerCase();
-    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+    const rawEmail = input.email?.trim().toLowerCase();
+    if (rawEmail && !rawEmail.includes('@')) {
       throw new Error('Invalid email address for verified remote account');
     }
+    const normalizedEmail = rawEmail || null;
+    const normalizedPublicKey = input.publicKey?.trim().toLowerCase() || null;
+    const authMethod: 'ed25519' | 'otp' | 'local' =
+      input.authMethod ?? (normalizedPublicKey ? 'ed25519' : normalizedEmail ? 'otp' : 'local');
+    const emailVerifiedInt = normalizedEmail && input.verified !== false ? 1 : 0;
 
     const now = nowIso();
     const displayName = input.displayName.trim() || normalizedHandle.replace(/^@/, '') || 'User';
@@ -1024,9 +1055,16 @@ export class DaemonStore {
       const existingByActor = this.db
         .prepare(`SELECT * FROM registered_users WHERE actor_id = ? LIMIT 1`)
         .get(actorId) as RawRow | undefined;
-      const existingByEmail = this.db
-        .prepare(`SELECT * FROM registered_users WHERE LOWER(email) = LOWER(?) LIMIT 1`)
-        .get(normalizedEmail) as RawRow | undefined;
+      const existingByPublicKey = normalizedPublicKey
+        ? (this.db
+            .prepare(`SELECT * FROM registered_users WHERE LOWER(public_key) = LOWER(?) LIMIT 1`)
+            .get(normalizedPublicKey) as RawRow | undefined)
+        : undefined;
+      const existingByEmail = normalizedEmail
+        ? (this.db
+            .prepare(`SELECT * FROM registered_users WHERE LOWER(email) = LOWER(?) LIMIT 1`)
+            .get(normalizedEmail) as RawRow | undefined)
+        : undefined;
       const existingByHandle = this.db
         .prepare(`SELECT * FROM registered_users WHERE LOWER(handle) = LOWER(?) AND actor_id != ? LIMIT 1`)
         .get(normalizedHandle, actorId) as RawRow | undefined;
@@ -1034,9 +1072,11 @@ export class DaemonStore {
       let replacedOldActorId: string | undefined;
       let targetUserId: string | undefined = existingByActor
         ? String(existingByActor.user_id)
-        : existingByEmail
-          ? String(existingByEmail.user_id)
-          : undefined;
+        : existingByPublicKey
+          ? String(existingByPublicKey.user_id)
+          : existingByEmail
+            ? String(existingByEmail.user_id)
+            : undefined;
 
       if (existingByHandle) {
         const handleOwnerId = String(existingByHandle.actor_id);
@@ -1044,8 +1084,13 @@ export class DaemonStore {
           typeof existingByHandle.email === 'string' && existingByHandle.email
             ? existingByHandle.email.toLowerCase()
             : undefined;
-        const handleOwnerVerified = Number(existingByHandle.email_verified ?? 0) === 1;
-        if (!handleOwnerVerified && (!handleOwnerEmail || handleOwnerEmail === normalizedEmail)) {
+        const handleOwnerVerified =
+          Number(existingByHandle.email_verified ?? 0) === 1 ||
+          existingByHandle.auth_method === 'ed25519';
+        if (
+          !handleOwnerVerified &&
+          (!handleOwnerEmail || (normalizedEmail && handleOwnerEmail === normalizedEmail))
+        ) {
           if (!targetUserId) {
             targetUserId = String(existingByHandle.user_id);
           } else if (String(existingByHandle.user_id) !== targetUserId) {
@@ -1062,10 +1107,22 @@ export class DaemonStore {
         }
       }
 
-      if (existingByEmail && existingByActor && String(existingByEmail.user_id) !== String(existingByActor.user_id)) {
-        this.db.prepare(`DELETE FROM registered_users WHERE user_id = ?`).run(String(existingByEmail.user_id));
-      } else if (existingByEmail && !existingByActor) {
-        replacedOldActorId = String(existingByEmail.actor_id);
+      if (
+        existingByPublicKey &&
+        targetUserId &&
+        String(existingByPublicKey.user_id) !== targetUserId
+      ) {
+        this.db
+          .prepare(`DELETE FROM registered_users WHERE user_id = ?`)
+          .run(String(existingByPublicKey.user_id));
+      }
+      if (existingByEmail && targetUserId && String(existingByEmail.user_id) !== targetUserId) {
+        this.db
+          .prepare(`DELETE FROM registered_users WHERE user_id = ?`)
+          .run(String(existingByEmail.user_id));
+      }
+      if (!existingByActor && (existingByPublicKey || existingByEmail)) {
+        replacedOldActorId = String((existingByPublicKey ?? existingByEmail)!.actor_id);
       }
 
       const conflictingActor = this.db
@@ -1099,13 +1156,13 @@ export class DaemonStore {
             actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
             dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self, blocked,
             created_at, updated_at
-          ) VALUES (?, 'human', ?, ?, ?, 1, NULL, NULL, NULL, ?, 'self', 0, 1, 0, ?, ?)
+          ) VALUES (?, 'human', ?, ?, ?, ?, NULL, NULL, NULL, ?, 'self', 0, 1, 0, ?, ?)
           ON CONFLICT(actor_id) DO UPDATE SET
             kind = 'human',
             handle = excluded.handle,
             display_name = excluded.display_name,
             email = excluded.email,
-            email_verified = 1,
+            email_verified = excluded.email_verified,
             trust_level = 'self',
             is_self = 1,
             blocked = 0,
@@ -1116,6 +1173,7 @@ export class DaemonStore {
           normalizedHandle,
           displayName,
           normalizedEmail,
+          emailVerifiedInt,
           JSON.stringify(['workspace', 'approve']),
           existingActorRow?.created_at ? String(existingActorRow.created_at) : createdAt,
           now,
@@ -1126,18 +1184,41 @@ export class DaemonStore {
         this.db
           .prepare(
             `UPDATE registered_users
-             SET actor_id = ?, handle = ?, display_name = ?, email = ?, email_verified = 1, oauth_provider = NULL, last_login_at = ?
+             SET actor_id = ?, handle = ?, display_name = ?, email = ?, email_verified = ?,
+                 public_key = COALESCE(?, public_key), auth_method = COALESCE(?, auth_method),
+                 oauth_provider = NULL, last_login_at = ?
              WHERE user_id = ?`,
           )
-          .run(actorId, normalizedHandle, displayName, normalizedEmail, lastLoginAt, userId);
+          .run(
+            actorId,
+            normalizedHandle,
+            displayName,
+            normalizedEmail,
+            emailVerifiedInt,
+            normalizedPublicKey,
+            authMethod,
+            lastLoginAt,
+            userId,
+          );
       } else {
         this.db
           .prepare(
             `INSERT INTO registered_users (
-              user_id, actor_id, handle, display_name, email, email_verified, oauth_provider, created_at, last_login_at
-            ) VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+              user_id, actor_id, handle, display_name, email, email_verified, public_key, auth_method, oauth_provider, created_at, last_login_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
           )
-          .run(userId, actorId, normalizedHandle, displayName, normalizedEmail, createdAt, lastLoginAt);
+          .run(
+            userId,
+            actorId,
+            normalizedHandle,
+            displayName,
+            normalizedEmail,
+            emailVerifiedInt,
+            normalizedPublicKey,
+            authMethod,
+            createdAt,
+            lastLoginAt,
+          );
       }
 
       this.deleteSetting('session_logged_out');
