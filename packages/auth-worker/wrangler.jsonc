@@ -3,13 +3,17 @@
   "name": "dkg-mini-auth",
   "main": "dist/index.js",
   "compatibility_date": "2026-10-15",
-  // Bind custom domain route when deploying to production:
-  // "routes": [{ "pattern": "auth.opendkg.org", "custom_domain": true }],
+  "routes": [
+    {
+      "pattern": "auth.opendkg.org",
+      "custom_domain": true
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "opendkg-auth",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+      "database_id": "4c0c48d6-7734-4bdb-9839-925cd51492a5"
     }
   ],
   "send_email": [
