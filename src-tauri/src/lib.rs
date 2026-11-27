@@ -70,8 +70,9 @@ fn normalize_window_mode(mode: &str) -> Result<String, String> {
         "micro" => Ok("micro".to_string()),
         "hidden" => Ok("hidden".to_string()),
         "capture_overlay" => Ok("capture_overlay".to_string()),
+        "capture_picker" => Ok("capture_picker".to_string()),
         other => Err(format!(
-            "Invalid window_mode '{other}': expected 'expanded', 'pill', 'micro', 'hidden', or 'capture_overlay'"
+            "Invalid window_mode '{other}': expected 'expanded', 'pill', 'micro', 'hidden', 'capture_overlay', or 'capture_picker'"
         )),
     }
 }
@@ -79,6 +80,7 @@ fn normalize_window_mode(mode: &str) -> Result<String, String> {
 fn mode_logical_size(mode: &str, pill_size: (f64, f64)) -> (f64, f64) {
     match mode {
         "expanded" => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
+        "capture_picker" => (860.0, 640.0),
         "micro" => (MICRO_WIDTH, MICRO_HEIGHT),
         _ => pill_size,
     }
@@ -147,6 +149,36 @@ fn apply_window_geometry(
         window
             .show()
             .map_err(|e| format!("Failed to show capture overlay: {e}"))?;
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
+    if mode == "capture_picker" {
+        if let Some(monitor) = active_monitor(window)? {
+            let scale = monitor.scale_factor();
+            let work_area = monitor.work_area();
+            let wa_x = work_area.position.x;
+            let wa_y = work_area.position.y;
+            let wa_w = work_area.size.width as i32;
+            let wa_h = work_area.size.height as i32;
+            let target_phys_w = ((860.0 * scale).round() as i32).min(wa_w.max(640));
+            let target_phys_h = ((640.0 * scale).round() as i32).min(wa_h.max(600));
+            let center_x = wa_x + ((wa_w - target_phys_w).max(0) / 2);
+            let center_y = wa_y + ((wa_h - target_phys_h).max(0) / 2);
+            window
+                .set_size(Size::Physical(PhysicalSize::new(
+                    target_phys_w as u32,
+                    target_phys_h as u32,
+                )))
+                .map_err(|e| format!("Failed to size capture picker window: {e}"))?;
+            window
+                .set_position(Position::Physical(PhysicalPosition::new(center_x, center_y)))
+                .map_err(|e| format!("Failed to position capture picker window: {e}"))?;
+        }
+        let _ = window.set_always_on_top(true);
+        window
+            .show()
+            .map_err(|e| format!("Failed to show capture picker window: {e}"))?;
         let _ = window.set_focus();
         return Ok(());
     }
