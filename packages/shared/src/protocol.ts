@@ -366,6 +366,85 @@ export type EmailProviderPreset = z.infer<typeof EmailProviderPresetSchema>;
 export const OAuthEmailProviderSchema = z.enum(['google', 'microsoft']);
 export type OAuthEmailProvider = z.infer<typeof OAuthEmailProviderSchema>;
 
+export const OAuthIntentSchema = z.enum(['mail', 'auth', 'auth_and_mail']);
+export type OAuthIntent = z.infer<typeof OAuthIntentSchema>;
+
+export const RegisteredUserAccountSchema = z.object({
+  userId: z.string().min(1),
+  actorId: z.string().min(1),
+  handle: z.string().min(3),
+  displayName: z.string().min(1),
+  email: z.string().email().optional(),
+  emailVerified: z.boolean().default(false),
+  oauthProvider: OAuthEmailProviderSchema.optional(),
+  createdAt: z.string(),
+  lastLoginAt: z.string(),
+});
+export type RegisteredUserAccount = z.infer<typeof RegisteredUserAccountSchema>;
+
+export const AuthSessionStateSchema = z.object({
+  authenticated: z.boolean(),
+  activeUser: RegisteredUserAccountSchema.optional(),
+  savedAccounts: z.array(RegisteredUserAccountSchema),
+  sessionPersistent: z.literal(true),
+});
+export type AuthSessionState = z.infer<typeof AuthSessionStateSchema>;
+
+export const HarnessStatusSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  category: z.string().min(1),
+  detected: z.boolean(),
+  running: z.boolean(),
+  configPathHint: z.string(),
+  supportsHttpMcp: z.boolean(),
+  supportsStdioMcp: z.boolean(),
+  mcpSnippet: z.string(),
+  instructions: z.string(),
+});
+export type HarnessStatus = z.infer<typeof HarnessStatusSchema>;
+
+export const ApiKeyProviderInfoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  envKey: z.string().min(1),
+  setupHint: z.string(),
+});
+export type ApiKeyProviderInfo = z.infer<typeof ApiKeyProviderInfoSchema>;
+
+export const HarnessesReportSchema = z.object({
+  checkedAt: z.string(),
+  mcpHttpUrl: z.string(),
+  mcpStdioCommand: z.string(),
+  harnesses: z.array(HarnessStatusSchema),
+  apiKeyProviders: z.array(ApiKeyProviderInfoSchema),
+});
+export type HarnessesReport = z.infer<typeof HarnessesReportSchema>;
+
+export const UpdateStatusSchema = z.object({
+  currentVersion: z.string(),
+  latestVersion: z.string().optional(),
+  updateAvailable: z.boolean(),
+  publishedAt: z.string().optional(),
+  summaryText: z.string().optional(),
+  releaseNotesText: z.string().optional(),
+  releaseUrl: z.string().optional(),
+  dismissedVersion: z.string().optional(),
+  checkForUpdates: z.boolean(),
+  lastCheckedAt: z.string().optional(),
+  lastCheckSucceeded: z.boolean(),
+});
+export type UpdateStatus = z.infer<typeof UpdateStatusSchema>;
+
+export const DkgWikiStatusSchema = z.object({
+  url: z.string(),
+  reachable: z.boolean(),
+  repoUrl: z.string(),
+  hasToken: z.boolean(),
+  lastError: z.string().optional(),
+});
+export type DkgWikiStatus = z.infer<typeof DkgWikiStatusSchema>;
+
 export const EmailAccountStatusSchema = z.object({
   connected: z.boolean(),
   email: z.string().email().optional(),
@@ -383,6 +462,8 @@ export type EmailAccountStatus = z.infer<typeof EmailAccountStatusSchema>;
 
 export const OAuthStartRequestSchema = z.object({
   provider: OAuthEmailProviderSchema,
+  intent: OAuthIntentSchema.optional(),
+  preferredHandle: z.string().trim().min(2).max(64).optional(),
   clientId: z.string().trim().min(4).max(256).optional(),
   clientSecret: z.string().trim().max(256).optional(),
   openBrowser: z.boolean().optional(),
@@ -493,6 +574,21 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('security_event'),
     event: SecurityEventSchema,
+  }),
+  z.object({
+    type: z.literal('oauth_completed'),
+    provider: OAuthEmailProviderSchema,
+    email: z.string().email(),
+    intent: OAuthIntentSchema,
+    userId: z.string().optional(),
+    handle: z.string().optional(),
+    displayName: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('auth_session_changed'),
+    authenticated: z.boolean(),
+    userId: z.string().optional(),
+    handle: z.string().optional(),
   }),
 ]);
 export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;
