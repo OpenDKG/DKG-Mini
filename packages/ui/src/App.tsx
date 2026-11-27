@@ -3278,10 +3278,13 @@ export function App() {
                           ]);
                         }
                       }}
-                      onImportInviteCard={async (uri) => {
+                      onImportInviteCard={async (uri, options) => {
                         if (daemonOnline) {
-                          const res = await daemonApi.importInviteCard(uri);
-                          setContacts((prev) => [...prev, res.contact]);
+                          const res = await daemonApi.importContactCard(uri, options);
+                          setContacts((prev) => [
+                            ...prev.filter((c) => c.actorId !== res.contact.actorId),
+                            res.contact,
+                          ]);
                         } else {
                           const payload = decodeInviteCard(uri);
                           setContacts((prev) => [
