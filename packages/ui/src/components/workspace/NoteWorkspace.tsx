@@ -76,6 +76,7 @@ export function NoteWorkspace({
   selfIdentity,
   contacts,
   localAgents,
+  teams = [],
   daemonOnline = true,
   onCreateNote,
   onUpdateNote,
@@ -238,6 +239,7 @@ export function NoteWorkspace({
           selfIdentity={selfIdentity}
           contacts={activeContacts}
           localAgents={activeAgents}
+          teams={teams}
           value={createTarget}
           onChange={setCreateTarget}
           onPopoverOpenChange={onPopoverOpenChange}

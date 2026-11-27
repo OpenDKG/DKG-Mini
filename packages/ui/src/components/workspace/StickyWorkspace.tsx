@@ -296,6 +296,7 @@ export function StickyWorkspace({
             selfIdentity={selfIdentity}
             contacts={activeContacts}
             localAgents={activeAgents}
+            teams={teams}
             value={stickyTarget}
             onChange={setStickyTarget}
             onPopoverOpenChange={onPopoverOpenChange}

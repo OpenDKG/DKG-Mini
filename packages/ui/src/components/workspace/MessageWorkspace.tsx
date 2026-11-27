@@ -54,8 +54,6 @@ interface MessageWorkspaceProps {
 
 type MailFilter = 'all' | 'inbox' | 'sent';
 
-let initialMailTabResolved = false;
-
 const PROVIDER_DEFAULTS: Record<
   EmailProviderPreset,
   { label: string; imapHost: string; imapPort: string; smtpHost: string; smtpPort: string; hint: string }
@@ -107,8 +105,11 @@ export function MessageWorkspace({
   onDelete,
   onMailAccountChange,
 }: MessageWorkspaceProps) {
-  const [internalTab, setInternalTab] = useState<MessageWorkspaceTab>('swm');
+  const [uncontrolledTab, setUncontrolledTab] = useState<MessageWorkspaceTab>('swm');
   const userPickedTabRef = useRef(false);
+  const initialMountResolvedRef = useRef(false);
+  const controlledTabRef = useRef(controlledTab);
+  controlledTabRef.current = controlledTab;
 
   // SWM Mail state
   const [filter, setFilter] = useState<MailFilter>('all');
@@ -154,26 +155,17 @@ export function MessageWorkspace({
     (next: MessageWorkspaceTab, userInitiated = false) => {
       if (userInitiated) {
         userPickedTabRef.current = true;
-        initialMailTabResolved = true;
       }
-      setInternalTab(next);
+      setUncontrolledTab(next);
       onTabChange?.(next);
     },
     [onTabChange],
   );
 
-  // Default to DKG SWM Mail when Real Email IMAP/SMTP is not connected
-  const activeTab: MessageWorkspaceTab =
-    !initialMailTabResolved && !userPickedTabRef.current && !account.connected
-      ? 'swm'
-      : (controlledTab ?? internalTab);
+  const activeTab: MessageWorkspaceTab = controlledTab ?? uncontrolledTab;
 
   const loadMailState = useCallback(async () => {
     if (!daemonOnline) {
-      if (!initialMailTabResolved && !userPickedTabRef.current) {
-        initialMailTabResolved = true;
-        setActiveTab('swm');
-      }
       return;
     }
     setLoadingMail(true);
@@ -181,9 +173,11 @@ export function MessageWorkspace({
       const acc = await daemonApi.getMailAccount();
       setAccount(acc);
       onMailAccountChange?.(acc);
-      if (!initialMailTabResolved && !userPickedTabRef.current) {
-        initialMailTabResolved = true;
-        setActiveTab(acc.connected ? 'email' : 'swm');
+      if (!initialMountResolvedRef.current) {
+        initialMountResolvedRef.current = true;
+        if (!controlledTabRef.current && !userPickedTabRef.current && acc.connected) {
+          setActiveTab('email');
+        }
       }
       if (acc.connected) {
         const msgs = await daemonApi.getMailMessages();
@@ -192,10 +186,7 @@ export function MessageWorkspace({
         setEmails([]);
       }
     } catch {
-      if (!initialMailTabResolved && !userPickedTabRef.current) {
-        initialMailTabResolved = true;
-        setActiveTab('swm');
-      }
+      // Leave active tab unchanged on transient fetch errors
     } finally {
       setLoadingMail(false);
     }

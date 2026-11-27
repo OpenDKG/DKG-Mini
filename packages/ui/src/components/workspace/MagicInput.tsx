@@ -434,24 +434,28 @@ export function MagicInput({
       },
       badge: 'SWM Graph',
     },
-    ...localAgents.map((a) => ({
-      ref: {
-        kind: 'agent' as const,
-        actorId: a.actorId,
-        handle: a.handle,
-        displayName: a.displayName,
-      },
-      badge: a.agentRuntime ?? 'agent',
-    })),
-    ...contacts.map((c) => ({
-      ref: {
-        kind: c.kind,
-        actorId: c.actorId,
-        handle: c.handle,
-        displayName: c.displayName,
-      },
-      badge: c.kind === 'agent' ? (c.agentRuntime ?? 'remote agent') : 'human',
-    })),
+    ...localAgents
+      .filter((a) => !a.blocked)
+      .map((a) => ({
+        ref: {
+          kind: 'agent' as const,
+          actorId: a.actorId,
+          handle: a.handle,
+          displayName: a.displayName,
+        },
+        badge: a.agentRuntime ?? 'agent',
+      })),
+    ...contacts
+      .filter((c) => !c.blocked)
+      .map((c) => ({
+        ref: {
+          kind: c.kind,
+          actorId: c.actorId,
+          handle: c.handle,
+          displayName: c.displayName,
+        },
+        badge: c.kind === 'agent' ? (c.agentRuntime ?? 'remote agent') : 'human',
+      })),
   ];
 
   const canSend = text.trim().length > 0 && !submitting;

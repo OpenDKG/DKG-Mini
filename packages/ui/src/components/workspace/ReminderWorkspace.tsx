@@ -81,6 +81,7 @@ export function ReminderWorkspace({
   selfIdentity,
   contacts,
   localAgents,
+  teams = [],
   daemonOnline = true,
   onCreateReminder,
   onDismissAlert,
@@ -369,6 +370,7 @@ export function ReminderWorkspace({
                     selfIdentity={selfIdentity}
                     contacts={activeContacts}
                     localAgents={activeAgents}
+                    teams={teams}
                     value={target}
                     onChange={setTarget}
                     onPopoverOpenChange={onPopoverOpenChange}

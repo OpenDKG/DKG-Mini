@@ -7,10 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
-  type ComponentType,
   type DragEvent,
-  type LazyExoticComponent,
   type MouseEvent,
   type PointerEvent,
 } from 'react';
@@ -126,58 +123,24 @@ import {
   type CapturePillMode,
 } from './components/capture/CaptureControls';
 
-// Extended workspace props implemented by v07-coder-4
-interface SharedWorkspaceTeamProps {
-  teams?: TeamGroup[];
-  onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
-}
-
-interface StickyWorkspaceTeamProps extends SharedWorkspaceTeamProps {
-  onSendSticky?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
-}
-
-const NoteWorkspacePanel = NoteWorkspace as unknown as ComponentType<
-  ComponentProps<typeof NoteWorkspace> & SharedWorkspaceTeamProps
->;
-
 const DropShelf = lazy(() =>
   import('./components/workspace/DropShelf').then((m) => ({ default: m.DropShelf })),
 );
 const StickyWorkspace = lazy(() =>
   import('./components/workspace/StickyWorkspace').then((m) => ({ default: m.StickyWorkspace })),
-) as unknown as LazyExoticComponent<
-  ComponentType<
-    ComponentProps<typeof import('./components/workspace/StickyWorkspace').StickyWorkspace> &
-      StickyWorkspaceTeamProps
-  >
->;
+);
 const ReminderWorkspace = lazy(() =>
   import('./components/workspace/ReminderWorkspace').then((m) => ({ default: m.ReminderWorkspace })),
-) as unknown as LazyExoticComponent<
-  ComponentType<
-    ComponentProps<typeof import('./components/workspace/ReminderWorkspace').ReminderWorkspace> &
-      SharedWorkspaceTeamProps
-  >
->;
+);
 const PlanWorkspace = lazy(() =>
   import('./components/workspace/PlanWorkspace').then((m) => ({ default: m.PlanWorkspace })),
-) as unknown as LazyExoticComponent<
-  ComponentType<
-    ComponentProps<typeof import('./components/workspace/PlanWorkspace').PlanWorkspace> &
-      SharedWorkspaceTeamProps
-  >
->;
+);
 const MessageWorkspace = lazy(() =>
   import('./components/workspace/MessageWorkspace').then((m) => ({ default: m.MessageWorkspace })),
 );
 const HandoffWorkspace = lazy(() =>
   import('./components/workspace/HandoffWorkspace').then((m) => ({ default: m.HandoffWorkspace })),
-) as unknown as LazyExoticComponent<
-  ComponentType<
-    ComponentProps<typeof import('./components/workspace/HandoffWorkspace').HandoffWorkspace> &
-      SharedWorkspaceTeamProps
-  >
->;
+);
 const IdentityDrawer = lazy(() =>
   import('./components/workspace/IdentityDrawer').then((m) => ({ default: m.IdentityDrawer })),
 );
@@ -299,7 +262,7 @@ export function App() {
   });
   const [lastNonExpandedMode, setLastNonExpandedMode] = useState<'pill' | 'micro'>('pill');
   const [isCollapsing, setIsCollapsing] = useState(false);
-  const [messageTab, setMessageTab] = useState<MessageWorkspaceTab>('email');
+  const [messageTab, setMessageTab] = useState<MessageWorkspaceTab>('swm');
   const [mailSyncNonce, setMailSyncNonce] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
@@ -896,7 +859,7 @@ export function App() {
           .then((inside) => {
             if (cancelled) return;
             if (inside) {
-              outsideSinceRef.current = null;
+              clearLeaveCollapseTimer();
             } else {
               const now = Date.now();
               if (outsideSinceRef.current === null) {
@@ -919,7 +882,7 @@ export function App() {
           pt.y >= rect.top - 8 &&
           pt.y <= rect.bottom + 8;
         if (inside) {
-          outsideSinceRef.current = null;
+          clearLeaveCollapseTimer();
         } else {
           const now = Date.now();
           if (outsideSinceRef.current === null) {
@@ -2890,7 +2853,7 @@ export function App() {
                         transition={SPRING_COZY}
                       >
                         {activeMode === 'note' && (
-                        <NoteWorkspacePanel
+                        <NoteWorkspace
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}

@@ -64,6 +64,7 @@ export function PlanWorkspace({
   selfIdentity,
   contacts,
   localAgents,
+  teams = [],
   daemonOnline = true,
   onCreatePlan,
   onUpdatePlan,
@@ -278,6 +279,7 @@ export function PlanWorkspace({
           selfIdentity={selfIdentity}
           contacts={activeContacts}
           localAgents={activeAgents}
+          teams={teams}
           value={planTarget}
           onChange={setPlanTarget}
           onPopoverOpenChange={onPopoverOpenChange}
@@ -607,6 +609,7 @@ export function PlanWorkspace({
                                 selfIdentity={selfIdentity}
                                 contacts={activeContacts}
                                 localAgents={activeAgents}
+                                teams={teams}
                                 value={{
                                   visibility: item.visibility,
                                   recipients: itemRecipients,
