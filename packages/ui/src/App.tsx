@@ -22,6 +22,7 @@ import {
   EyeOff,
   GripHorizontal,
   Headphones,
+  HelpCircle,
   Minimize2,
   PanelLeft,
   PanelRight,
@@ -151,6 +152,9 @@ const CommandPalette = lazy(() =>
 const SettingsModal = lazy(() =>
   import('./components/workspace/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
+const AboutModal = lazy(() =>
+  import('./components/workspace/AboutModal').then((m) => ({ default: m.AboutModal })),
+);
 
 async function blobToBase64(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
@@ -256,6 +260,7 @@ export function App() {
   const [identityOpen, setIdentityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
   const [captureMenuOpen, setCaptureMenuOpen] = useState(false);
   const [capturePillMode, setCapturePillMode] = useState<CapturePillMode>('idle');
@@ -805,6 +810,7 @@ export function App() {
     !identityOpen &&
     !paletteOpen &&
     !settingsOpen &&
+    !aboutOpen &&
     !contextMenu.open &&
     !isFullScreenMobile;
 
@@ -2505,6 +2511,7 @@ export function App() {
                   }}
                   onOpenCapturesFolder={() => void handleOpenCaptures()}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenAbout={() => setAboutOpen(true)}
                   onPopoverOpenChange={setAnyPopoverOpen}
                   onPromoteToWiki={async (): Promise<WikiPromoteResponse | null> => {
                     const candidate =
@@ -2656,6 +2663,26 @@ export function App() {
                       className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
                       <Settings size={12} />
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label="About DKG-Mini and updates"
+                      title={
+                        updateStatus?.updateAvailable && !updateStatus?.isDismissed
+                          ? 'About DKG-Mini (Update available)'
+                          : 'About DKG-Mini & Updates'
+                      }
+                      onClick={() => setAboutOpen(true)}
+                      className="relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <HelpCircle size={12} />
+                      {updateStatus?.updateAvailable && !updateStatus?.isDismissed && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-0.5 right-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                        />
+                      )}
                     </button>
 
                     <button
@@ -3417,6 +3444,20 @@ export function App() {
                         setInstallPrompt(null);
                       }}
                       onGuardModeChanged={setGuardMode}
+                    />
+                  )}
+                </AnimatePresence>
+
+                <AnimatePresence>
+                  {aboutOpen && (
+                    <AboutModal
+                      open={aboutOpen}
+                      activeMode={activeMode}
+                      daemonOnline={daemonOnline}
+                      customization={customization}
+                      updateStatus={updateStatus}
+                      onUpdateStatusChange={setUpdateStatus}
+                      onClose={() => setAboutOpen(false)}
                     />
                   )}
                 </AnimatePresence>
