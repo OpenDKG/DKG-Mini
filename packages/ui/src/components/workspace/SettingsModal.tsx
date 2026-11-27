@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Check,
@@ -109,14 +109,31 @@ export function SettingsModal({
   const [clearTarget, setClearTarget] = useState<string>('all');
   const [clearConfirming, setClearConfirming] = useState(false);
   const [clearResultMsg, setClearResultMsg] = useState<string | null>(null);
+  const [clearErrorMsg, setClearErrorMsg] = useState<string | null>(null);
   const [sandboxPolicy, setSandboxPolicy] = useState<SandboxPolicy | null>(null);
   const [copiedEth, setCopiedEth] = useState(false);
+  const backdropMouseDownRef = useRef(false);
+  const timersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+
+  const scheduleTimeout = (fn: () => void, ms: number) => {
+    const id = setTimeout(fn, ms);
+    timersRef.current.push(id);
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const id of timersRef.current) clearTimeout(id);
+      timersRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || !daemonOnline) return;
+    let cancelled = false;
     void daemonApi
       .getSettings()
       .then((s) => {
+        if (cancelled) return;
         if (s.aiProvider) setAiProvider(s.aiProvider);
         if (typeof s.opencodeUrl === 'string') setOpencodeUrl(s.opencodeUrl);
         if (typeof s.ollamaModel === 'string') setOllamaModel(s.ollamaModel);
@@ -125,8 +142,13 @@ export function SettingsModal({
       .catch(() => {});
     void daemonApi
       .getSandboxPolicy()
-      .then((p) => setSandboxPolicy(p))
+      .then((p) => {
+        if (!cancelled) setSandboxPolicy(p);
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open, daemonOnline]);
 
   const handleSaveAiSettings = async (clearKey = false) => {
@@ -150,7 +172,7 @@ export function SettingsModal({
       setHasAiApiKey(Boolean(updated.hasAiApiKey));
       setAiProviderApiKey('');
       setSavedAi(true);
-      setTimeout(() => setSavedAi(false), 1800);
+      scheduleTimeout(() => setSavedAi(false), 1800);
     } catch (err) {
       setAiSaveError(err instanceof Error ? err.message : 'Failed to save AI settings');
     } finally {
@@ -158,15 +180,13 @@ export function SettingsModal({
     }
   };
 
-  if (!open) return null;
-
   const modeTheme = resolveModeTheme(activeMode, customization);
 
   const handleSave = () => {
     setConfiguredDaemonConfig(daemonUrl, bearerToken);
     setSaved(true);
     onReconnectDaemon();
-    setTimeout(() => setSaved(false), 1600);
+    scheduleTimeout(() => setSaved(false), 1600);
   };
 
   const currentAccent =
@@ -202,30 +222,49 @@ export function SettingsModal({
   };
 
   const handleConfirmClear = async () => {
-    const count = await onClearHistory(clearTarget);
-    setClearConfirming(false);
-    setClearResultMsg(`Cleared ${count} item(s) for ${clearTarget === 'all' ? 'All Chats' : clearTarget}.`);
-    setTimeout(() => setClearResultMsg(null), 3000);
+    setClearErrorMsg(null);
+    try {
+      const count = await onClearHistory(clearTarget);
+      setClearResultMsg(
+        `Cleared ${count} item(s) for ${clearTarget === 'all' ? 'All Chats' : clearTarget}.`,
+      );
+      scheduleTimeout(() => setClearResultMsg(null), 3000);
+    } catch (err) {
+      setClearErrorMsg(err instanceof Error ? err.message : 'Failed to clear history');
+    } finally {
+      setClearConfirming(false);
+    }
   };
 
   const handleCopyEth = async () => {
     await navigator.clipboard?.writeText(OPENDKG_LINKS.ethAddress).catch(() => {});
     setCopiedEth(true);
-    setTimeout(() => setCopiedEth(false), 1800);
+    scheduleTimeout(() => setCopiedEth(false), 1800);
   };
 
-  const historyTargets: Array<{ value: string; label: string }> = [
-    { value: 'all', label: 'All Chats & Handoffs' },
-    ...localAgents.map((a) => ({ value: a.handle, label: `${a.displayName} (${a.handle})` })),
-    ...contacts.map((c) => ({ value: c.handle, label: `${c.displayName} (${c.handle})` })),
-  ];
+  const historyTargets = useMemo<Array<{ value: string; label: string }>>(
+    () => [
+      { value: 'all', label: 'All Chats & Handoffs' },
+      ...localAgents.map((a) => ({ value: a.handle, label: `${a.displayName} (${a.handle})` })),
+      ...contacts.map((c) => ({ value: c.handle, label: `${c.displayName} (${c.handle})` })),
+    ],
+    [localAgents, contacts],
+  );
 
   return (
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm"
     >
       <motion.div
@@ -467,6 +506,11 @@ export function SettingsModal({
                 {clearResultMsg}
               </p>
             )}
+            {clearErrorMsg && (
+              <p className="font-mono-axiom mt-1.5 text-[10px] text-rose-400">
+                {clearErrorMsg}
+              </p>
+            )}
           </div>
 
           {/* Umanitek Blackbox Guard + Sandbox Policy Summary */}
@@ -636,9 +680,22 @@ export function SettingsModal({
                   <select
                     value={aiProvider}
                     onChange={(e) => {
+                      const prev = aiProvider;
                       const next = e.target.value;
                       setAiProvider(next);
-                      void daemonApi.updateSettings({ aiProvider: next }).catch(() => {});
+                      setAiSaveError(null);
+                      void daemonApi
+                        .updateSettings({ aiProvider: next })
+                        .then(() => {
+                          setSavedAi(true);
+                          scheduleTimeout(() => setSavedAi(false), 1400);
+                        })
+                        .catch((err) => {
+                          setAiProvider(prev);
+                          setAiSaveError(
+                            err instanceof Error ? err.message : 'Failed to switch AI provider',
+                          );
+                        });
                     }}
                     className="font-mono-axiom mt-1 w-full cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
                     style={{ border: '1px solid var(--border-subtle)' }}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   BadgeCheck,
@@ -59,7 +59,6 @@ interface IdentityDrawerProps {
 type AddFriendMode = 'email' | 'handle' | 'card';
 
 export function IdentityDrawer({
-  open,
   activeMode,
   daemonOnline,
   customization,
@@ -87,7 +86,8 @@ export function IdentityDrawer({
   const [otpDisplayName, setOtpDisplayName] = useState(selfIdentity.displayName);
   const [otpChallenge, setOtpChallenge] = useState<OtpRequestResponse | null>(null);
   const [otpCode, setOtpCode] = useState('');
-  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpRequestBusy, setOtpRequestBusy] = useState(false);
+  const [otpVerifyBusy, setOtpVerifyBusy] = useState(false);
   const [otpSuccessMsg, setOtpSuccessMsg] = useState<string | null>(null);
 
   // Local Agent states
@@ -95,7 +95,6 @@ export function IdentityDrawer({
     const owner = selfIdentity.handle.replace(/^@/, '');
     return `@${owner}/opencode`;
   });
-  const [agentName, setAgentName] = useState('OpenCode Local');
   const [agentRuntime, setAgentRuntime] = useState<AgentRuntime>('opencode');
   const [autoAccept, setAutoAccept] = useState(true);
 
@@ -111,6 +110,13 @@ export function IdentityDrawer({
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setSelfHandle(selfIdentity.handle);
@@ -118,7 +124,7 @@ export function IdentityDrawer({
     if (selfIdentity.email) setOtpEmail(selfIdentity.email);
     setOtpHandle(selfIdentity.handle);
     setOtpDisplayName(selfIdentity.displayName);
-  }, [selfIdentity]);
+  }, [selfIdentity.handle, selfIdentity.displayName, selfIdentity.email]);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
@@ -139,13 +145,12 @@ export function IdentityDrawer({
     }
   }, [inviteUri]);
 
-  if (!open) return null;
-
   const handleCopyInvite = async () => {
     if (!myInviteCard) return;
     await navigator.clipboard?.writeText(myInviteCard).catch(() => {});
     setCopiedCard(true);
-    setTimeout(() => setCopiedCard(false), 1800);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedCard(false), 1800);
   };
 
   const handleRequestOtp = async () => {
@@ -166,7 +171,7 @@ export function IdentityDrawer({
       setErrorMsg(check.reason ?? 'Invalid desired handle');
       return;
     }
-    setOtpBusy(true);
+    setOtpRequestBusy(true);
     try {
       const res = await daemonApi.requestIdentityOtp({
         email: emailTrimmed,
@@ -178,7 +183,7 @@ export function IdentityDrawer({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to request Email OTP');
     } finally {
-      setOtpBusy(false);
+      setOtpRequestBusy(false);
     }
   };
 
@@ -190,7 +195,7 @@ export function IdentityDrawer({
       setErrorMsg('Enter the 6-digit verification code sent to your email.');
       return;
     }
-    setOtpBusy(true);
+    setOtpVerifyBusy(true);
     try {
       const res = await daemonApi.verifyIdentityOtp({
         challengeId: otpChallenge.challengeId,
@@ -201,11 +206,13 @@ export function IdentityDrawer({
         setOtpChallenge(null);
         setOtpCode('');
         setOtpSuccessMsg(`Verified ${res.self.handle} (${res.self.email}) · ${res.self.actorId}`);
+      } else {
+        setErrorMsg('Verification failed — invalid or expired 6-digit code.');
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'OTP verification failed');
     } finally {
-      setOtpBusy(false);
+      setOtpVerifyBusy(false);
     }
   };
 
@@ -239,12 +246,11 @@ export function IdentityDrawer({
     try {
       await onRegisterAgent({
         handle: normalized,
-        displayName: agentName.trim() || normalized,
+        displayName: normalized,
         agentRuntime,
         capabilities: ['code', 'test', 'handoff'],
         autoAcceptHandoffs: autoAccept,
       });
-      setAgentName('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to register agent');
     } finally {
@@ -444,12 +450,12 @@ export function IdentityDrawer({
 
             <button
               type="button"
-              disabled={otpBusy || !otpEmail.trim()}
+              disabled={otpRequestBusy || otpVerifyBusy || !otpEmail.trim()}
               onClick={() => void handleRequestOtp()}
               className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Mail size={12} />
-              <span>{otpBusy ? 'Sending…' : 'Send Code to Email'}</span>
+              <span>{otpRequestBusy ? 'Sending…' : 'Send Code to Email'}</span>
             </button>
           </div>
 
@@ -495,12 +501,12 @@ export function IdentityDrawer({
                 />
                 <button
                   type="button"
-                  disabled={otpBusy || otpCode.length !== 6}
+                  disabled={otpVerifyBusy || otpCode.length !== 6}
                   onClick={() => void handleVerifyOtp()}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 transition hover:bg-emerald-300 disabled:opacity-45"
                 >
                   <KeyRound size={12} />
-                  <span>Confirm Code</span>
+                  <span>{otpVerifyBusy ? 'Verifying…' : 'Confirm Code'}</span>
                 </button>
               </div>
             </div>
