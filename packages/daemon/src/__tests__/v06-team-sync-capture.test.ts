@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -36,32 +37,15 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     const dirA = createTempDir();
     const dirB = createTempDir();
     const sharedPassphrase = 'team-swm-v06-sync-passphrase';
-    const dkgPackets: SwmWirePacket[] = [];
-
-    const mockFetch: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/api/health')) {
-        return new Response(JSON.stringify({ ok: true, peerId: 'peer_v06' }), { status: 200 });
-      }
-      if (url.endsWith('/api/knowledge-assets') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { visibility?: string; content?: SwmWirePacket };
-        if (body.visibility === 'swm' && body.content) {
-          dkgPackets.push(body.content);
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/query') && init?.method === 'POST') {
-        return new Response(JSON.stringify({ results: dkgPackets }), { status: 200 });
-      }
-      return new Response('not found', { status: 404 });
-    };
+    const hub = createFakeDkgHub();
+    const mockFetch = hub.fetch;
 
     const configA = loadConfig({
       DKG_MINI_DATA_DIR: dirA,
       DAEMON_HOST: '127.0.0.1',
       DAEMON_PORT: '0',
       TEAM_SWM_PASSPHRASE: sharedPassphrase,
-      DKG_API_URL: 'http://127.0.0.1:9200',
+      ...hub.env,
     });
     const appA = createDaemonApp({ config: configA, dataDir: dirA, fetchFn: mockFetch, startSchedulers: false });
     appsToClose.push(appA);
@@ -74,7 +58,7 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     const configB = loadConfig({
       DKG_MINI_DATA_DIR: dirB,
       TEAM_SWM_PASSPHRASE: sharedPassphrase,
-      DKG_API_URL: 'http://127.0.0.1:9200',
+      ...hub.env,
     });
     const dkgB = new DkgBridge({ store: storeB, config: configB, broadcast: () => {}, fetchFn: mockFetch });
 
@@ -146,22 +130,8 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     const dirSelected = createTempDir();
     const dirUnselected = createTempDir();
     const sharedPassphrase = 'team-swm-multiselect-pass';
-    const dkgPackets: SwmWirePacket[] = [];
-
-    const mockFetch: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/api/knowledge-assets') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { visibility?: string; content?: SwmWirePacket };
-        if (body.visibility === 'swm' && body.content) {
-          dkgPackets.push(body.content);
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/query') && init?.method === 'POST') {
-        return new Response(JSON.stringify({ results: dkgPackets }), { status: 200 });
-      }
-      return new Response('not found', { status: 404 });
-    };
+    const hub = createFakeDkgHub();
+    const mockFetch = hub.fetch;
 
     const storeSender = new DaemonStore(dirSender);
     const storeBob = new DaemonStore(dirSelected);
@@ -172,9 +142,9 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     storeBob.updateSelfIdentity({ handle: '@bob', displayName: 'Bob' });
     storeCharlie.updateSelfIdentity({ handle: '@charlie', displayName: 'Charlie' });
 
-    const cfgSender = loadConfig({ DKG_MINI_DATA_DIR: dirSender, TEAM_SWM_PASSPHRASE: sharedPassphrase, DKG_API_URL: 'http://127.0.0.1:9200' });
-    const cfgBob = loadConfig({ DKG_MINI_DATA_DIR: dirSelected, TEAM_SWM_PASSPHRASE: sharedPassphrase, DKG_API_URL: 'http://127.0.0.1:9200' });
-    const cfgCharlie = loadConfig({ DKG_MINI_DATA_DIR: dirUnselected, TEAM_SWM_PASSPHRASE: sharedPassphrase, DKG_API_URL: 'http://127.0.0.1:9200' });
+    const cfgSender = loadConfig({ DKG_MINI_DATA_DIR: dirSender, TEAM_SWM_PASSPHRASE: sharedPassphrase, ...hub.env });
+    const cfgBob = loadConfig({ DKG_MINI_DATA_DIR: dirSelected, TEAM_SWM_PASSPHRASE: sharedPassphrase, ...hub.env });
+    const cfgCharlie = loadConfig({ DKG_MINI_DATA_DIR: dirUnselected, TEAM_SWM_PASSPHRASE: sharedPassphrase, ...hub.env });
 
     const dkgSender = new DkgBridge({ store: storeSender, config: cfgSender, broadcast: () => {}, fetchFn: mockFetch });
     const dkgBob = new DkgBridge({ store: storeBob, config: cfgBob, broadcast: () => {}, fetchFn: mockFetch });

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -207,31 +208,22 @@ describe('AgentRunner Guardrails (Circuit-Breaker & HITL Approval)', () => {
 describe('HTTP + WebSocket Server Integration', () => {
   it('enforces DEVICE_BEARER_TOKEN auth, serves REST endpoints, and broadcasts WS events', async () => {
     const dir = createTempDir();
+    const hub = createFakeDkgHub();
+    hub.node.faults.publisherEnabled = true;
     const config = loadConfig({
       DAEMON_HOST: '127.0.0.1',
       DAEMON_PORT: '0',
       DKG_MINI_DATA_DIR: dir,
       DEVICE_BEARER_TOKEN: 'dev-secret-token-42',
       AI_PROVIDER: 'heuristic',
+      ...hub.env,
     });
 
     const app = createDaemonApp({
       config,
       dataDir: dir,
       startSchedulers: false,
-      fetchFn: async (input) => {
-        const url = String(input);
-        if (url.endsWith('/api/health')) {
-          return new Response(JSON.stringify({ ok: true, peerId: 'peer_1' }), { status: 200 });
-        }
-        if (url.endsWith('/api/knowledge-assets')) {
-          return new Response(JSON.stringify({ ok: true }), { status: 201 });
-        }
-        if (url.includes('/vm/publish-async')) {
-          return new Response(JSON.stringify({ ual: 'did:dkg:v10:test:1' }), { status: 202 });
-        }
-        return new Response(JSON.stringify({ results: [] }), { status: 200 });
-      },
+      fetchFn: hub.fetch,
       agentExecutor: async () => ({ done: true, output: 'Verified via API' }),
     });
 
@@ -305,9 +297,14 @@ describe('HTTP + WebSocket Server Integration', () => {
         method: 'POST',
         headers: authHeaders,
       });
-      expect(vmRes.status).toBe(200);
-      const vmBody = (await vmRes.json()) as { ual: string };
-      expect(vmBody.ual).toBe('did:dkg:v10:test:1');
+      // Accepted as a pending on-chain job; the UAL only counts once the job is finalized.
+      expect(vmRes.status).toBe(202);
+      const vmBody = (await vmRes.json()) as { anchor: { state: string; jobId: string; kaUal: string } };
+      expect(vmBody.anchor.state).toBe('pending');
+      expect(app.store.getItemById(parseBody.item.id)?.dkgUal).toBeUndefined();
+      hub.node.setJobStatus(vmBody.anchor.jobId, 'finalized');
+      await app.dkg.syncNow();
+      expect(app.store.getItemById(parseBody.item.id)?.dkgUal).toBe(vmBody.anchor.kaUal);
 
       // Wait briefly for WS frames to flush
       await new Promise((r) => setTimeout(r, 50));

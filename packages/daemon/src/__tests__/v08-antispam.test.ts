@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -44,7 +45,7 @@ async function startTestApp(): Promise<{ app: DaemonApp; baseUrl: string }> {
     config,
     dataDir: dir,
     startSchedulers: false,
-    fetchFn: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    fetchFn: createFakeDkgHub().fetch,
   });
   appsToClose.push(app);
   const addr = await app.listen();
@@ -335,19 +336,16 @@ describe('v0.8 SwmAntiSpamGuard & Rate Limiting', () => {
       makePacket(99, 'Message #0', 'Distinct body #0'),
     ];
 
+    const hub = createFakeDkgHub();
     const events: DaemonWsEvent[] = [];
     const bridge = new DkgBridge({
       store,
-      config,
+      config: { ...config, dkgApiUrl: hub.url, dkgAuthToken: hub.token, dkgContextGraphId: hub.env.DKG_CONTEXT_GRAPH_ID },
       broadcast: (e) => events.push(e),
       antiSpam: new SwmAntiSpamGuard(),
-      fetchFn: async (input) => {
-        if (String(input).endsWith('/api/query')) {
-          return new Response(JSON.stringify({ results: packets }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      },
+      fetchFn: hub.fetch,
     });
+    for (const packet of packets) hub.inject(packet);
 
     const pulled = await bridge.pollSwm();
     expect(pulled).toBe(10);

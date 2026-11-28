@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -271,25 +272,8 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
     const dirSender = createTempDir();
     const dirReceiver = createTempDir();
     const sharedPassphrase = 'team-swm-v07-block-drop';
-    const dkgPackets: SwmWirePacket[] = [];
-
-    const mockFetch: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/api/health')) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/knowledge-assets') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { visibility?: string; content?: SwmWirePacket };
-        if (body.visibility === 'swm' && body.content) {
-          dkgPackets.push(body.content);
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/query') && init?.method === 'POST') {
-        return new Response(JSON.stringify({ results: dkgPackets }), { status: 200 });
-      }
-      return new Response('not found', { status: 404 });
-    };
+    const hub = createFakeDkgHub();
+    const mockFetch = hub.fetch;
 
     const appSender = createDaemonApp({
       config: loadConfig({
@@ -297,7 +281,7 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
         DAEMON_HOST: '127.0.0.1',
         DAEMON_PORT: '0',
         TEAM_SWM_PASSPHRASE: sharedPassphrase,
-        DKG_API_URL: 'http://127.0.0.1:9200',
+        ...hub.env,
       }),
       dataDir: dirSender,
       fetchFn: mockFetch,
@@ -309,7 +293,7 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
         DAEMON_HOST: '127.0.0.1',
         DAEMON_PORT: '0',
         TEAM_SWM_PASSPHRASE: sharedPassphrase,
-        DKG_API_URL: 'http://127.0.0.1:9200',
+        ...hub.env,
       }),
       dataDir: dirReceiver,
       fetchFn: mockFetch,
@@ -345,8 +329,8 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
       recipient: { kind: 'team', handle: '@team' },
     });
     await appSender.dkg.publishToSwm(blockedItem);
-    expect(dkgPackets).toHaveLength(1);
-    const droppedPacketId = dkgPackets[0].packetId;
+    expect(hub.packets()).toHaveLength(1);
+    const droppedPacketId = hub.packets()[0].packetId;
 
     const imported = await appReceiver.dkg.pollSwm();
     expect(imported).toBe(0);
@@ -375,25 +359,8 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
     const dirBob = createTempDir();
     const initialPassphrase = 'initial-swm-passphrase-2026';
     const rotatedPassphrase = 'rotated-swm-passphrase-v07-999';
-    const dkgPackets: SwmWirePacket[] = [];
-
-    const mockFetch: typeof fetch = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/api/health')) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/knowledge-assets') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { visibility?: string; content?: SwmWirePacket };
-        if (body.visibility === 'swm' && body.content) {
-          dkgPackets.push(body.content);
-        }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      if (url.endsWith('/api/query') && init?.method === 'POST') {
-        return new Response(JSON.stringify({ results: dkgPackets }), { status: 200 });
-      }
-      return new Response('not found', { status: 404 });
-    };
+    const hub = createFakeDkgHub();
+    const mockFetch = hub.fetch;
 
     const appAlice = createDaemonApp({
       config: loadConfig({
@@ -401,7 +368,7 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
         DAEMON_HOST: '127.0.0.1',
         DAEMON_PORT: '0',
         TEAM_SWM_PASSPHRASE: initialPassphrase,
-        DKG_API_URL: 'http://127.0.0.1:9200',
+        ...hub.env,
       }),
       dataDir: dirAlice,
       fetchFn: mockFetch,
@@ -413,7 +380,7 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
         DAEMON_HOST: '127.0.0.1',
         DAEMON_PORT: '0',
         TEAM_SWM_PASSPHRASE: initialPassphrase,
-        DKG_API_URL: 'http://127.0.0.1:9200',
+        ...hub.env,
       }),
       dataDir: dirBob,
       fetchFn: mockFetch,
