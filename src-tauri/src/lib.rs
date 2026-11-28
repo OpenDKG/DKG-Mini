@@ -2,18 +2,19 @@ mod daemon;
 mod paths;
 mod platform;
 mod session;
+mod shortcut;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_notification::NotificationExt;
 
 const PILL_WIDTH: f64 = 76.0;
@@ -1431,9 +1432,6 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let primary_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
-    let fallback_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-
     tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this instance and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -1444,14 +1442,14 @@ pub fn run() {
         }))
         .manage(AppState::default())
         .manage(daemon::Supervisor::default())
+        .manage(shortcut::State::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, shortcut, event| {
-                    if event.state() == ShortcutState::Pressed
-                        && (*shortcut == primary_shortcut || *shortcut == fallback_shortcut)
-                    {
+                // Only the one shortcut from `shortcut::apply` is ever registered.
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
                         toggle_from_shell(app);
                     }
                 })
@@ -1460,6 +1458,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_connection,
             daemon_status,
+            shortcut::global_shortcut_status,
+            shortcut::set_global_shortcut,
             open_external_url,
             set_panel_expanded,
             set_window_mode,
@@ -1530,12 +1530,8 @@ pub fn run() {
                 }
             });
 
-            // Register global shortcut: Alt+Space, falling back to Ctrl+Shift+Space.
-            if app.global_shortcut().register(primary_shortcut).is_err() {
-                if let Err(err) = app.global_shortcut().register(fallback_shortcut) {
-                    eprintln!("[dkg-mini] failed to register fallback global shortcut: {err}");
-                }
-            }
+            // Saved or default (Ctrl+Shift+Space) global shortcut, with fallback and a message.
+            shortcut::init(app.handle());
 
             // Build system tray menu.
             let toggle_item = MenuItem::with_id(
@@ -1567,6 +1563,40 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let shortcut_label = MenuItem::with_id(
+                app,
+                "shortcut_label",
+                shortcut::label(shortcut::current(app.handle()).as_ref()),
+                false,
+                None::<&str>,
+            )?;
+            let shortcut_choices = shortcut::CHOICES
+                .iter()
+                .map(|choice| {
+                    CheckMenuItem::with_id(
+                        app,
+                        format!("shortcut:{choice}"),
+                        *choice,
+                        true,
+                        false,
+                        None::<&str>,
+                    )
+                    .map(|item| (choice.to_string(), item))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let shortcut_menu = Submenu::with_id(app, "shortcut", "Shortcut", true)?;
+            shortcut_menu.append(&shortcut_label)?;
+            shortcut_menu.append(&PredefinedMenuItem::separator(app)?)?;
+            for (_, item) in &shortcut_choices {
+                shortcut_menu.append(item)?;
+            }
+            shortcut::attach_tray(
+                app.handle(),
+                shortcut::TrayItems {
+                    label: shortcut_label,
+                    choices: shortcut_choices,
+                },
+            );
             let sep_quit = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
@@ -1581,6 +1611,7 @@ pub fn run() {
                     &dock_left_item,
                     &sep_tools,
                     &captures_item,
+                    &shortcut_menu,
                     &sep_quit,
                     &quit_item,
                 ],
@@ -1606,6 +1637,13 @@ pub fn run() {
                     },
                     "quit" => {
                         app.exit(0);
+                    }
+                    id if id.starts_with("shortcut:") => {
+                        if let Err(err) =
+                            shortcut::set_global_shortcut(app.clone(), id["shortcut:".len()..].to_string())
+                        {
+                            eprintln!("[dkg-mini] {err}");
+                        }
                     }
                     _ => {}
                 })

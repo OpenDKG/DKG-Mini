@@ -354,3 +354,46 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   }
   return false;
 }
+
+/** The global show/hide shortcut as the shell registered it (see src-tauri/src/shortcut.rs). */
+export interface GlobalShortcutStatus {
+  /** The user's choice; "Off" disables it. */
+  requested: string;
+  /** What is registered now, or null. */
+  active: string | null;
+  /** Conflict or "not available" text to show the user, or null. */
+  message: string | null;
+  /** False on Wayland, where no global shortcut can be registered. */
+  supported: boolean;
+  choices: string[];
+}
+
+export async function getTauriGlobalShortcut(): Promise<GlobalShortcutStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<GlobalShortcutStatus | null>('global_shortcut_status');
+  } catch (err) {
+    console.warn('[tauri] global_shortcut_status failed:', err);
+    return null;
+  }
+}
+
+/** Saves and registers a shortcut (e.g. "Ctrl+Alt+Space" or "Off"); rejects invalid input. */
+export async function setTauriGlobalShortcut(shortcut: string): Promise<GlobalShortcutStatus> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<GlobalShortcutStatus>('set_global_shortcut', { shortcut });
+}
+
+export async function listenTauriGlobalShortcutChanged(
+  handler: (status: GlobalShortcutStatus) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<GlobalShortcutStatus>('global-shortcut-changed', (event) => handler(event.payload));
+  } catch (err) {
+    console.warn('[tauri] listen(global-shortcut-changed) failed:', err);
+    return () => {};
+  }
+}
