@@ -14,6 +14,8 @@ import type {
   GuardScanResult,
   GuardVerdictAction,
   SecurityEvent,
+  ServiceHealthEntry,
+  ServiceHealthState,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { cn } from '../../lib/cn';
@@ -22,7 +24,30 @@ interface SecurityGuardCardProps {
   daemonOnline: boolean;
   accentHex?: string;
   onGuardModeChanged?: (mode: GuardMode) => void;
+  healthEntry?: ServiceHealthEntry | null;
+  onRepair?: () => void;
 }
+
+const HEALTH_PILL_STYLES: Record<
+  ServiceHealthState,
+  { label: string; pill: string; dot: string }
+> = {
+  running: {
+    label: 'Running',
+    pill: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300',
+    dot: 'bg-emerald-400',
+  },
+  degraded: {
+    label: 'Degraded',
+    pill: 'border-amber-400/35 bg-amber-500/15 text-amber-300',
+    dot: 'bg-amber-400',
+  },
+  offline: {
+    label: 'Offline',
+    pill: 'border-rose-400/35 bg-rose-500/15 text-rose-300',
+    dot: 'bg-rose-400',
+  },
+};
 
 const GUARD_MODES: Array<{ value: GuardMode; label: string; hint: string }> = [
   {
@@ -76,6 +101,8 @@ export function SecurityGuardCard({
   daemonOnline,
   accentHex = '#34d399',
   onGuardModeChanged,
+  healthEntry = null,
+  onRepair,
 }: SecurityGuardCardProps) {
   const [status, setStatus] = useState<BlackboxStatus | null>(null);
   const [mode, setMode] = useState<GuardMode>('strict');
@@ -89,6 +116,7 @@ export function SecurityGuardCard({
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
 
   const loadStatusOnly = useCallback(async () => {
     if (!daemonOnline) return;
@@ -250,8 +278,23 @@ export function SecurityGuardCard({
     }
   };
 
+  const handleRepair = async () => {
+    if (!onRepair || repairing) return;
+    setRepairing(true);
+    try {
+      await onRepair();
+      await loadStatusOnly();
+    } finally {
+      setRepairing(false);
+    }
+  };
+
   const activeModeMeta = GUARD_MODES.find((m) => m.value === mode) ?? GUARD_MODES[0];
   const verdictStyle = scanResult ? VERDICT_STYLES[scanResult.action] : null;
+  const healthState: ServiceHealthState = daemonOnline
+    ? healthEntry?.state ?? 'running'
+    : 'offline';
+  const healthPill = HEALTH_PILL_STYLES[healthState];
 
   return (
     <div
@@ -268,22 +311,42 @@ export function SecurityGuardCard({
           <span>Umanitek Blackbox Guard</span>
         </span>
 
-        <div className="flex items-center gap-1.5">
-          {daemonOnline ? (
-            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-bold text-emerald-300">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              <span>Local Active</span>
-            </span>
-          ) : (
-            <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[9px] font-bold text-amber-300">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              <span>Offline</span>
-            </span>
-          )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={cn(
+              'font-mono-axiom inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold',
+              healthPill.pill,
+            )}
+            title={
+              !daemonOnline
+                ? 'Blackbox Guard: daemon offline'
+                : `Blackbox Guard: ${healthPill.label}${healthEntry?.summary ? ` — ${healthEntry.summary}` : ''}`
+            }
+          >
+            <span className={cn('h-1.5 w-1.5 rounded-full', healthPill.dot)} />
+            <span>{healthPill.label}</span>
+          </span>
           {daemonOnline && status?.umanitekCliAvailable && (
             <span className="font-mono-axiom rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[9px] font-bold text-sky-300">
               CLI Linked
             </span>
+          )}
+          {onRepair && (
+            <button
+              type="button"
+              disabled={!daemonOnline || repairing}
+              onClick={() => void handleRepair()}
+              title="Repair Blackbox Guard (rescan CLI & re-run self-test)"
+              className={cn(
+                'font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold transition disabled:cursor-not-allowed disabled:opacity-45',
+                healthState === 'running'
+                  ? 'border border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25',
+              )}
+            >
+              <RefreshCw size={9} className={repairing ? 'animate-spin' : ''} />
+              <span>{repairing ? 'Repairing…' : 'Repair'}</span>
+            </button>
           )}
         </div>
       </div>
@@ -320,6 +383,15 @@ export function SecurityGuardCard({
         <p className="font-mono-axiom mt-1.5 text-[10px] text-slate-400">
           {activeModeMeta.hint}
         </p>
+        {healthEntry && (
+          <p className="font-mono-axiom mt-1 text-[10px] text-slate-500">
+            {healthEntry.repairing ? 'Auto-repairing in background… · ' : ''}
+            {healthEntry.summary}
+            {healthEntry.lastRepairResult && healthEntry.lastRepairResult !== healthEntry.summary
+              ? ` · ${healthEntry.lastRepairResult}`
+              : ''}
+          </p>
+        )}
       </div>
 
       {/* Compact 3-stat strip */}

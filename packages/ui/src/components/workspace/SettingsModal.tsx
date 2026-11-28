@@ -14,6 +14,7 @@ import {
   Server,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
@@ -27,6 +28,8 @@ import {
   type GuardMode,
   type IconShape,
   type SandboxPolicy,
+  type ServiceHealthState,
+  type ServicesHealthSnapshot,
   type TeamGroup,
   type UiCustomization,
   type WorkspaceMode,
@@ -70,6 +73,8 @@ interface SettingsModalProps {
   onReconnectDaemon: () => void;
   onInstallPwa: () => Promise<void>;
   onGuardModeChanged?: (mode: GuardMode) => void;
+  servicesHealth?: ServicesHealthSnapshot | null;
+  onRepairServices?: (target: 'all' | 'blackbox' | 'dkg') => Promise<void> | void;
 }
 
 const SHAPE_LABELS: Record<IconShape, string> = {
@@ -77,6 +82,27 @@ const SHAPE_LABELS: Record<IconShape, string> = {
   orb: 'Orb',
   hex: 'Hex',
   pebble: 'Pebble',
+};
+
+const SERVICE_HEALTH_PILL: Record<
+  ServiceHealthState,
+  { label: string; pill: string; dot: string }
+> = {
+  running: {
+    label: 'Running',
+    pill: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300',
+    dot: 'bg-emerald-400',
+  },
+  degraded: {
+    label: 'Degraded',
+    pill: 'border-amber-400/35 bg-amber-500/15 text-amber-300',
+    dot: 'bg-amber-400',
+  },
+  offline: {
+    label: 'Offline',
+    pill: 'border-rose-400/35 bg-rose-500/15 text-rose-300',
+    dot: 'bg-rose-400',
+  },
 };
 
 export function SettingsModal({
@@ -99,6 +125,8 @@ export function SettingsModal({
   onReconnectDaemon,
   onInstallPwa,
   onGuardModeChanged,
+  servicesHealth = null,
+  onRepairServices,
 }: SettingsModalProps) {
   const [daemonUrl, setDaemonUrl] = useState(() => getConfiguredDaemonUrl());
   const [bearerToken, setBearerToken] = useState(() => {
@@ -115,6 +143,8 @@ export function SettingsModal({
   const [aiSaveError, setAiSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [repairingAll, setRepairingAll] = useState(false);
+  const [repairingDkg, setRepairingDkg] = useState(false);
 
   const [accentScope, setAccentScope] = useState<'mode' | 'global'>('mode');
   const [clearTarget, setClearTarget] = useState<string>('all');
@@ -290,6 +320,58 @@ export function SettingsModal({
       }
     }, 180);
   };
+
+  const handleRepairAll = async () => {
+    if (!onRepairServices || repairingAll) return;
+    setRepairingAll(true);
+    try {
+      await onRepairServices('all');
+    } finally {
+      setRepairingAll(false);
+    }
+  };
+
+  const handleRepairDkg = async () => {
+    if (!onRepairServices || repairingDkg) return;
+    setRepairingDkg(true);
+    try {
+      await onRepairServices('dkg');
+    } finally {
+      setRepairingDkg(false);
+    }
+  };
+
+  const blackboxStripState: ServiceHealthState = servicesHealth?.blackbox.state ?? 'offline';
+  const dkgStripState: ServiceHealthState = servicesHealth?.dkg.state ?? 'offline';
+  const dkgDisplayState: ServiceHealthState =
+    servicesHealth?.dkg.state ?? (dkgStatus?.connected ? 'running' : 'offline');
+  const dkgDisplayPill = SERVICE_HEALTH_PILL[dkgDisplayState];
+  const needsServiceRepair =
+    blackboxStripState !== 'running' || dkgStripState !== 'running';
+  const dkgAutoRepairLine = servicesHealth?.dkg.repairing
+    ? 'Auto-repairing in background…'
+    : servicesHealth?.dkg.lastRepairAt
+      ? `Last repair: ${new Date(servicesHealth.dkg.lastRepairAt).toLocaleTimeString()}`
+      : 'Auto-repair monitoring';
+  const serviceStripRows: Array<{
+    key: string;
+    title: string;
+    state: ServiceHealthState;
+    summary: string;
+  }> = [
+    {
+      key: 'blackbox',
+      title: 'Blackbox Guard',
+      state: blackboxStripState,
+      summary: servicesHealth?.blackbox.summary ?? 'Awaiting health check',
+    },
+    {
+      key: 'dkg',
+      title: 'DKG Node',
+      state: dkgStripState,
+      summary: servicesHealth?.dkg.summary ?? 'Awaiting health check',
+    },
+  ];
 
   return (
     <motion.div
@@ -567,11 +649,77 @@ export function SettingsModal({
             )}
           </div>
 
+          {/* v1.2 Auto-Repair Service Health Summary */}
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <ShieldCheck size={13} style={{ color: modeTheme.accentHex }} />
+                <span>Auto-Repair Service Health</span>
+              </span>
+              {needsServiceRepair && daemonOnline && (
+                <button
+                  type="button"
+                  disabled={repairingAll}
+                  onClick={() => void handleRepairAll()}
+                  title="Repair Blackbox Guard & DKG node"
+                  className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RefreshCw size={10} className={repairingAll ? 'animate-spin' : ''} />
+                  <span>{repairingAll ? 'Repairing…' : 'Repair All'}</span>
+                </button>
+              )}
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-1.5">
+              {serviceStripRows.map((svc) => {
+                const pill = SERVICE_HEALTH_PILL[svc.state];
+                return (
+                  <div
+                    key={svc.key}
+                    className="rounded-xl px-2.5 py-1.5"
+                    style={{
+                      background: 'var(--surface-input)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-mono-axiom text-[10px] font-semibold text-[var(--text-secondary)]">
+                        {svc.title}
+                      </span>
+                      <span
+                        className={`font-mono-axiom inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${pill.pill}`}
+                        title={svc.summary}
+                      >
+                        <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
+                        <span>{pill.label}</span>
+                      </span>
+                    </div>
+                    <p className="font-mono-axiom mt-0.5 truncate text-[9px] text-[var(--text-muted)]">
+                      {svc.summary}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+            {!daemonOnline && (
+              <p className="font-mono-axiom mt-1.5 text-[10px] text-amber-300">
+                Daemon offline — live service health & auto-repair require the local daemon.
+              </p>
+            )}
+          </div>
+
           {/* Umanitek Blackbox Guard + Sandbox Policy Summary */}
           <SecurityGuardCard
             daemonOnline={daemonOnline}
             accentHex={modeTheme.accentHex}
             onGuardModeChanged={onGuardModeChanged}
+            healthEntry={servicesHealth?.blackbox ?? null}
+            onRepair={() => onRepairServices?.('blackbox')}
           />
 
           <div
@@ -675,32 +823,61 @@ export function SettingsModal({
               border: '1px solid var(--border-subtle)',
             }}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[var(--text-primary)]">
-                OriginTrail DKG V10 (WM / SWM)
-              </span>
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={async () => {
-                  setSyncing(true);
-                  try {
-                    await onSyncDkg();
-                  } finally {
-                    setSyncing(false);
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <span>OriginTrail DKG V10 (WM / SWM)</span>
+                <span
+                  className={`font-mono-axiom inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold ${dkgDisplayPill.pill}`}
+                  title={
+                    servicesHealth?.dkg.summary ??
+                    (dkgStatus?.connected ? 'Connected to DKG node' : 'DKG node unreachable')
                   }
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-                style={{ background: modeTheme.softTintRgba, color: modeTheme.accentHex }}
-              >
-                <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
-                <span>Sync Now</span>
-              </button>
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${dkgDisplayPill.dot}`} />
+                  <span>{dkgDisplayPill.label}</span>
+                </span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!daemonOnline || repairingDkg}
+                  onClick={() => void handleRepairDkg()}
+                  title="Repair DKG node connection, rediscover local node & flush offline queue"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RefreshCw size={11} className={repairingDkg ? 'animate-spin' : ''} />
+                  <span>{repairingDkg ? 'Repairing…' : 'Repair'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={async () => {
+                    setSyncing(true);
+                    try {
+                      await onSyncDkg();
+                    } finally {
+                      setSyncing(false);
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{ background: modeTheme.softTintRgba, color: modeTheme.accentHex }}
+                >
+                  <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
+                  <span>Sync Now</span>
+                </button>
+              </div>
             </div>
             <div className="font-mono-axiom mt-2 space-y-0.5 text-[10px] text-[var(--text-muted)]">
               <p>Node URL: {dkgStatus?.url ?? 'http://127.0.0.1:9200'}</p>
               <p>Context Graph: {dkgStatus?.contextGraphId ?? 'dkg-mini-team'}</p>
               <p>Queued SWM Packets: {dkgStatus?.queuedSyncCount ?? 0}</p>
+              {dkgStatus?.peerId && (
+                <p className="truncate">Peer ID: {dkgStatus.peerId}</p>
+              )}
+              {dkgStatus?.lastError && (
+                <p className="text-amber-300">Last error: {dkgStatus.lastError}</p>
+              )}
+              <p className="text-slate-500">{dkgAutoRepairLine}</p>
             </div>
           </div>
 

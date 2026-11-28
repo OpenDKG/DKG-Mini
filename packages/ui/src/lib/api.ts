@@ -24,6 +24,7 @@ import type {
   ReorderItemsRequest,
   SandboxPolicy,
   SecurityEvent,
+  ServicesHealthSnapshot,
   StagedAttachment,
   TeamGroup,
   UpdateContactRequest,
@@ -642,6 +643,23 @@ export const daemonApi = {
     apiFetch<{ cleared?: boolean; deletedCount?: number }>('/api/security/events', {
       method: 'DELETE',
     }),
+
+  // v1.2 Seamless Blackbox & DKG Auto-Repair Supervisor
+  getServicesHealth: (): Promise<ServicesHealthSnapshot> =>
+    apiFetch<{ ok: boolean; health: ServicesHealthSnapshot }>(
+      '/api/services/health',
+    ).then((r) => r.health),
+
+  repairServices: (
+    target: 'all' | 'blackbox' | 'dkg' = 'all',
+  ): Promise<{ ok: boolean; target: string; health: ServicesHealthSnapshot }> =>
+    apiFetch<{ ok: boolean; target: string; health: ServicesHealthSnapshot }>(
+      '/api/services/repair',
+      {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      },
+    ),
 
   // v1.0 MCP, AI Harnesses, Persistent Auth Sessions, Updates & DKG-Wiki Bridge
   getMcpInfo: () => apiFetch<McpInfoResponse>('/api/mcp/info'),

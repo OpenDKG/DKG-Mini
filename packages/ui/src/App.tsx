@@ -56,6 +56,7 @@ import {
   type MicroToolResult,
   type RecipientRef,
   type RegisterAgentRequest,
+  type ServicesHealthSnapshot,
   type StagedAttachment,
   type StickyColor,
   type StickyMeta,
@@ -157,14 +158,18 @@ const AboutModal = lazy(() =>
 );
 
 async function blobToBase64(blob: Blob): Promise<string> {
-  const buf = await blob.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error('Failed to read recording blob'));
+    };
+    reader.readAsDataURL(blob);
+  });
 }
 
 interface BeforeInstallPromptEvent extends Event {
@@ -222,6 +227,7 @@ export function App() {
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
   const [teams, setTeams] = useState<TeamGroup[]>([]);
   const [dkgStatus, setDkgStatus] = useState<DkgStatus | null>(null);
+  const [servicesHealth, setServicesHealth] = useState<ServicesHealthSnapshot | null>(null);
   const [wikiStatus, setWikiStatus] = useState<DkgWikiStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
@@ -289,6 +295,9 @@ export function App() {
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
+  const recordingStartBusyRef = useRef(false);
+  const recordingPrevModeRef = useRef<WindowDisplayMode>('expanded');
   const windowMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const windowMenuRef = useRef<HTMLDivElement | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
@@ -477,9 +486,14 @@ export function App() {
     };
   }, []);
 
-  // Sync Tauri window mode
+  // Sync Tauri window mode without duplicating imperative transitions
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    if (lastTauriWindowModeRef.current === windowMode) {
+      void setTauriDockSide(dockSide);
+      return;
+    }
+    lastTauriWindowModeRef.current = windowMode;
     void setTauriWindowMode(windowMode, dockSide);
   }, [windowMode, dockSide]);
 
@@ -572,6 +586,7 @@ export function App() {
         fetchedTeams,
         fetchedWiki,
         fetchedUpdates,
+        fetchedServicesHealth,
         fetchedAuthSession,
       ] = await Promise.all([
         daemonApi.getHealth(),
@@ -586,6 +601,7 @@ export function App() {
         daemonApi.getTeams().catch(() => []),
         daemonApi.getWikiStatus().catch(() => null),
         daemonApi.getUpdateStatus().catch(() => null),
+        daemonApi.getServicesHealth().catch(() => null),
         daemonApi.getAuthSession().catch(() => null),
       ]);
 
@@ -616,10 +632,48 @@ export function App() {
       }
       setLogsByRun((prev) => ({ ...normalizedLogs, ...prev }));
       if (fetchedDkg) setDkgStatus(fetchedDkg);
+      if (fetchedServicesHealth) setServicesHealth(fetchedServicesHealth);
     } catch {
       setDaemonOnline(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!daemonOnline) {
+      setDkgStatus(null);
+      setServicesHealth(null);
+    }
+  }, [daemonOnline]);
+
+  const handleRepairServices = useCallback(
+    async (target: 'all' | 'blackbox' | 'dkg' = 'all') => {
+      if (!daemonOnline) {
+        showBanner('Daemon offline - service repair requires the local daemon.', 'warning');
+        return;
+      }
+      try {
+        const res = await daemonApi.repairServices(target);
+        if (res.health) setServicesHealth(res.health);
+        if (target !== 'blackbox') {
+          const nextDkg = await daemonApi.getDkgStatus().catch(() => null);
+          if (nextDkg) setDkgStatus(nextDkg);
+        }
+        showBanner(
+          target === 'blackbox'
+            ? 'Blackbox Guard repaired'
+            : target === 'dkg'
+              ? 'DKG node repaired'
+              : 'Services repaired',
+        );
+      } catch (err) {
+        showBanner(
+          err instanceof Error ? `Service repair failed: ${err.message}` : 'Service repair failed',
+          'warning',
+        );
+      }
+    },
+    [daemonOnline, showBanner],
+  );
 
   // Connect WebSocket for real-time daemon events
   useEffect(() => {
@@ -677,6 +731,9 @@ export function App() {
             break;
           case 'dkg_status':
             setDkgStatus(event.status);
+            break;
+          case 'services_health':
+            setServicesHealth(event.health);
             break;
           case 'inbox_delivery':
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
@@ -1193,9 +1250,11 @@ export function App() {
           ]);
         }
         void writeTauriClipboardText(res.path);
-        const opened = await openTauriCapturesFolder(res.path);
-        if (!opened && daemonOnline) {
-          void daemonApi.openCaptures(true).catch(() => {});
+        if (kind === 'screenshot') {
+          const opened = await openTauriCapturesFolder(res.path);
+          if (!opened && daemonOnline) {
+            void daemonApi.openCaptures(true).catch(() => {});
+          }
         }
         showBanner(`Saved ${res.fileName} to Captures/`);
         return;
@@ -1277,11 +1336,65 @@ export function App() {
     windowMode,
   ]);
 
+  const restoreRecordingPrevMode = useCallback(async () => {
+    const rawPrev = recordingPrevModeRef.current;
+    const target: WindowDisplayMode =
+      rawPrev === 'capture_picker' || rawPrev === 'capture_overlay' ? 'expanded' : rawPrev;
+    if (target === 'pill') {
+      if (isTauriRuntime()) {
+        lastTauriWindowModeRef.current = 'pill';
+        await setTauriWindowMode('pill', dockSide);
+        await setTauriPillSize(76, 128);
+      }
+      setWindowMode('pill');
+      return;
+    }
+    if (isTauriRuntime()) {
+      lastTauriWindowModeRef.current = target;
+      await setTauriWindowMode(target, dockSide);
+    }
+    setWindowMode(target);
+  }, [dockSide]);
+
+  const handleStopScreenRecording = useCallback(() => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.requestData();
+      } catch {
+        // Ignore requestData errors on browsers that flush on stop
+      }
+      try {
+        recorder.stop();
+        return;
+      } catch {
+        // Fall through to hard cleanup if stop() cannot be issued.
+      }
+    }
+    mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    mediaStreamRef.current = null;
+    mediaRecorderRef.current = null;
+    recChunksRef.current = [];
+    setCapturePillMode('idle');
+    setRecordingPaused(false);
+    void restoreRecordingPrevMode();
+  }, [restoreRecordingPrevMode]);
+
   const handleStartAreaSelection = useCallback(() => {
+    if (
+      capturePillMode === 'recording' ||
+      (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive')
+    ) {
+      handleStopScreenRecording();
+    }
     preOverlayModeRef.current = windowMode === 'capture_overlay' ? 'expanded' : windowMode;
     setCaptureMenuOpen(false);
     setWindowMode('capture_overlay');
-  }, [windowMode]);
+  }, [capturePillMode, handleStopScreenRecording, windowMode]);
 
   const handleCancelAreaSelection = useCallback(() => {
     const restoreMode =
@@ -1337,22 +1450,6 @@ export function App() {
     ],
   );
 
-  const handleStopScreenRecording = useCallback(() => {
-    if (recTimerRef.current) {
-      clearInterval(recTimerRef.current);
-      recTimerRef.current = null;
-    }
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== 'inactive') {
-      try {
-        recorder.requestData();
-      } catch {
-        // Ignore requestData errors on browsers that flush on stop
-      }
-      recorder.stop();
-    }
-  }, []);
-
   const handleTogglePauseRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
     if (!recorder || recorder.state === 'inactive') return;
@@ -1366,7 +1463,12 @@ export function App() {
   }, []);
 
   const handleStartScreenRecording = useCallback(async () => {
-    if (mediaRecorderRef.current) return;
+    if (
+      recordingStartBusyRef.current ||
+      (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive')
+    ) {
+      return;
+    }
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getDisplayMedia ||
@@ -1375,50 +1477,67 @@ export function App() {
       showBanner('Screen recording is not supported in this runtime.');
       return;
     }
+
     const prevMode: WindowDisplayMode =
       windowMode === 'capture_overlay' || windowMode === 'capture_picker' ? 'expanded' : windowMode;
+    recordingPrevModeRef.current = prevMode;
+    recordingStartBusyRef.current = true;
+    let stream: MediaStream | null = null;
 
     try {
       // WebView2 requires a tall/wide window (>= 600px) so its native getDisplayMedia picker isn't clipped.
       if (isTauriRuntime()) {
+        lastTauriWindowModeRef.current = 'capture_picker';
         setWindowMode('capture_picker');
         await setTauriWindowMode('capture_picker', dockSide);
         await new Promise((r) => setTimeout(r, 140));
       }
 
-      let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: { frameRate: { ideal: 30, max: 30 } },
           audio: captureIncludeAudio,
         });
       } catch (firstErr) {
-        if (!captureIncludeAudio) throw firstErr;
+        const shouldRetryWithoutAudio =
+          captureIncludeAudio &&
+          (firstErr instanceof DOMException
+            ? firstErr.name !== 'NotAllowedError' && firstErr.name !== 'AbortError'
+            : true);
+        if (!shouldRetryWithoutAudio) throw firstErr;
         // System/tab audio often throws NotSupportedError/OverconstrainedError when sharing a single window.
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 30, max: 30 } },
-          audio: false,
-        });
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
         showBanner('Recording video (system audio unavailable for selected source).');
       }
 
+      if (!stream) throw new Error('Screen recording stream unavailable.');
+      const activeStream: MediaStream = stream;
       const preferredTypes = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
         'video/webm;codecs=vp9',
         'video/webm;codecs=vp8',
         'video/webm',
+        '',
       ];
-      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ?? 'video/webm';
-      const recorderOptions: MediaRecorderOptions = MediaRecorder.isTypeSupported(mimeType)
-        ? { mimeType, videoBitsPerSecond: 2_500_000 }
+      const chosenMimeType =
+        preferredTypes.find((t) => t === '' || MediaRecorder.isTypeSupported(t)) ?? '';
+      const recorderOptions: MediaRecorderOptions = chosenMimeType
+        ? { mimeType: chosenMimeType, videoBitsPerSecond: 2_500_000 }
         : { videoBitsPerSecond: 2_500_000 };
 
-      const recorder = new MediaRecorder(stream, recorderOptions);
-      mediaStreamRef.current = stream;
+      const recorder = new MediaRecorder(activeStream, recorderOptions);
+      mediaStreamRef.current = activeStream;
       mediaRecorderRef.current = recorder;
       recChunksRef.current = [];
       setRecordingDurationSec(0);
       setRecordingPaused(false);
-      await setTauriPillSize(148, 168);
+
+      if (isTauriRuntime()) {
+        lastTauriWindowModeRef.current = 'pill';
+        await setTauriWindowMode('pill', dockSide);
+        await setTauriPillSize(148, 168);
+      }
       setCapturePillMode('recording');
       setWindowMode('pill');
 
@@ -1434,19 +1553,27 @@ export function App() {
         }
       };
 
+      let endedTriggered = false;
+      activeStream.getVideoTracks().forEach((track) => {
+        track.addEventListener('ended', () => {
+          if (endedTriggered) return;
+          endedTriggered = true;
+          handleStopScreenRecording();
+        });
+      });
+
       recorder.onerror = () => {
         if (recTimerRef.current) {
           clearInterval(recTimerRef.current);
           recTimerRef.current = null;
         }
-        stream.getTracks().forEach((t) => t.stop());
+        activeStream.getTracks().forEach((t) => t.stop());
         recChunksRef.current = [];
         mediaRecorderRef.current = null;
         mediaStreamRef.current = null;
         setCapturePillMode('idle');
         setRecordingPaused(false);
-        void setTauriPillSize(76, 128);
-        expandPanel(false);
+        void restoreRecordingPrevMode();
         flashMood('error', 2000);
         playChimeIfAllowed(playErrorChime);
         showBanner('Screen recorder encountered a media encoding error.');
@@ -1457,63 +1584,78 @@ export function App() {
           clearInterval(recTimerRef.current);
           recTimerRef.current = null;
         }
-        stream.getTracks().forEach((t) => t.stop());
+        activeStream.getTracks().forEach((t) => t.stop());
         const chunks = recChunksRef.current;
         recChunksRef.current = [];
+        const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
         mediaRecorderRef.current = null;
         mediaStreamRef.current = null;
         setCapturePillMode('idle');
         setRecordingPaused(false);
-        void setTauriPillSize(76, 128);
-        expandPanel(false);
+        void restoreRecordingPrevMode();
 
         if (chunks.length === 0) {
-          showBanner('Recording was empty — keep recording for at least 1 second.');
+          showBanner('Recording was empty - keep recording for at least 1 second.');
           return;
         }
 
         void (async () => {
           try {
-            const blob = new Blob(chunks, { type: mimeType });
+            const blob = new Blob(chunks, { type: finalMimeType });
             const b64 = await blobToBase64(blob);
             if (!b64) {
               showBanner('Recording produced empty video data.');
               return;
             }
-            await persistCapturedAsset('recording', mimeType, b64);
+            await persistCapturedAsset('recording', finalMimeType, b64);
             flashMood('happy', 1600);
             playChimeIfAllowed(playSuccessChime);
           } catch (saveErr) {
             flashMood('error', 2000);
             playChimeIfAllowed(playErrorChime);
             showBanner(
-              saveErr instanceof Error ? `Save recording failed: ${saveErr.message}` : 'Save recording failed',
+              saveErr instanceof Error
+                ? `Save recording failed: ${saveErr.message}`
+                : 'Save recording failed',
             );
           }
         })();
       };
 
-      stream.getVideoTracks()[0]?.addEventListener('ended', handleStopScreenRecording);
       recorder.start(1000);
     } catch (err) {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (recTimerRef.current) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      recChunksRef.current = [];
       mediaRecorderRef.current = null;
       mediaStreamRef.current = null;
       setCapturePillMode('idle');
-      void setTauriPillSize(76, 128);
-      setWindowMode(prevMode);
-      if (isTauriRuntime()) {
-        void setTauriWindowMode(prevMode, dockSide);
+      setRecordingPaused(false);
+      await restoreRecordingPrevMode();
+
+      const userCancelled =
+        err instanceof DOMException
+          ? err.name === 'NotAllowedError' || err.name === 'AbortError'
+          : false;
+      if (userCancelled) {
+        showBanner('Screen recording cancelled');
+      } else {
+        showBanner(err instanceof Error ? err.message : 'Screen recording canceled.');
       }
-      showBanner(err instanceof Error ? err.message : 'Screen recording canceled.');
+    } finally {
+      recordingStartBusyRef.current = false;
     }
   }, [
     captureIncludeAudio,
     dockSide,
-    expandPanel,
     flashMood,
     handleStopScreenRecording,
     persistCapturedAsset,
     playChimeIfAllowed,
+    restoreRecordingPrevMode,
     showBanner,
     windowMode,
   ]);
@@ -2429,7 +2571,15 @@ export function App() {
                   onCaptureArea={handleStartAreaSelection}
                   onTogglePauseRecording={handleTogglePauseRecording}
                   onStopRecording={handleStopScreenRecording}
-                  onExitCapturePill={() => setCapturePillMode('idle')}
+                  onExitCapturePill={() => {
+                    if (
+                      capturePillMode === 'recording' ||
+                      (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive')
+                    ) {
+                      handleStopScreenRecording();
+                    }
+                    setCapturePillMode('idle');
+                  }}
                   onExpand={expandPanel}
                   onDragExpand={(files) => {
                     expandPanel(false);
@@ -2534,6 +2684,8 @@ export function App() {
                   guardMode={guardMode}
                   dkgConnected={Boolean(dkgStatus?.connected)}
                   daemonOnline={daemonOnline}
+                  blackboxHealthState={servicesHealth?.blackbox.state}
+                  dkgHealthState={servicesHealth?.dkg.state}
                   wikiStatus={wikiStatus}
                   appVersion="1.2.0"
                   hasUpdateAvailable={Boolean(
@@ -3482,6 +3634,8 @@ export function App() {
                       dockSide={dockSide}
                       dkgStatus={dkgStatus}
                       daemonOnline={daemonOnline}
+                      servicesHealth={servicesHealth}
+                      onRepairServices={handleRepairServices}
                       canInstallPwa={Boolean(installPrompt)}
                       customization={customization}
                       localAgents={localAgents}
