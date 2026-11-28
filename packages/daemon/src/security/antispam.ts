@@ -5,7 +5,12 @@ export type AntiSpamErrorCode =
   | 'ANTISPAM_DUPLICATE'
   | 'ANTISPAM_TEAM_LIMIT'
   | 'ANTISPAM_TARGET_LIMIT'
+  // Flood / rate-window rejection. Callers (e.g. dkg/client.ts pollSwm) should
+  // DEFER: do NOT markSeenSwmPacket/recordSwmReplay and do NOT advance the cursor
+  // past the packet, so it is re-fetched and delivered once the window expires.
   | 'ANTISPAM_INBOUND_LIMIT'
+  // Duplicate-cooldown rejection. Callers should DROP: the same content from the
+  // same sender was already delivered within the cooldown, so mark seen/advance.
   | 'ANTISPAM_INBOUND_DUPLICATE';
 
 export interface AntiSpamCheckResult {

@@ -23,6 +23,7 @@ import {
   type DaemonWsEvent,
   type DkgStatus,
   type HandoffRun,
+  type ItemStatus,
   type ServiceHealthState,
   type VmAnchorState,
   type WorkspaceItem,
@@ -302,6 +303,9 @@ export class DkgBridge {
   private syncInFlight: Promise<DkgSyncSummary> | undefined;
   private readonly undecryptablePacketIds = new Set<string>();
   private lastDecryptError: string | undefined;
+  /** True when importPacket deferred a packet because of the inbound rate limit (#89). */
+  private lastImportDeferredByRateLimit = false;
+  private readonly rateLimitNotifiedPacketIds = new Set<string>();
   private rejectedLegacyCount = 0;
   private readonly scryptCache = new Map<string, Buffer>();
 
@@ -1288,7 +1292,11 @@ export class DkgBridge {
           isBroadcast = true;
         } else {
           // Named teams expand at send time to their current member list (#104).
-          const team = this.store.findTeamByIdOrHandle(recipient.actorId ?? recipient.handle);
+          const team =
+            this.store.findTeamByIdOrHandle(recipient.actorId ?? recipient.handle) ??
+            (recipient.actorId && recipient.handle
+              ? this.store.findTeamByIdOrHandle(recipient.handle)
+              : undefined);
           if (team) {
             for (const memberId of team.memberActorIds) {
               targetActorIdSet.add(memberId);
@@ -1361,6 +1369,18 @@ export class DkgBridge {
         ? new Date(baseMs + 1).toISOString()
         : run.updatedAt;
 
+    // #106: preserve the sender's handoff metadata and carry the recipient's run result /
+    // reject reason back inside the swm_status handoff payload. HandoffRun uses `lastError`
+    // for both execution failures and the reject reason.
+    const runError = run.lastError;
+    const handoffWithRun = item.handoff
+      ? {
+          ...item.handoff,
+          ...(run.output && run.output.trim() ? { lastRunOutput: run.output } : {}),
+          ...(runError && runError.trim() ? { lastRunError: runError } : {}),
+        }
+      : item.handoff;
+
     const statusItem: WorkspaceItem = {
       ...item,
       senderId: localExecutor.actorId,
@@ -1379,7 +1399,39 @@ export class DkgBridge {
             : run.status === 'running'
               ? 'running'
               : 'accepted',
+      ...(handoffWithRun ? { handoff: handoffWithRun } : {}),
       updatedAt: nextUpdatedAt,
+    };
+    const packet = this.createEncryptedSwmPacket(statusItem);
+    return this.sendOrQueueSwm('swm_status', packet, item.id);
+  }
+
+  public async publishInboxAckToSwm(
+    item: WorkspaceItem,
+    ack: { actorId: string; status: ItemStatus; message?: string; output?: string },
+  ): Promise<boolean> {
+    if (item.visibility === 'private') return false;
+    const actor = this.store.getActorById(ack.actorId) ?? this.store.getSelfIdentity();
+    const handoffWithRun = item.handoff
+      ? {
+          ...item.handoff,
+          ...(ack.output && ack.output.trim() ? { lastRunOutput: ack.output } : {}),
+        }
+      : item.handoff;
+
+    const statusItem: WorkspaceItem = {
+      ...item,
+      senderId: actor.actorId,
+      senderHandle: actor.handle,
+      senderKind: actor.kind,
+      recipient: {
+        kind: item.senderKind,
+        actorId: item.senderId,
+        handle: item.senderHandle,
+      },
+      status: ack.status,
+      ...(handoffWithRun ? { handoff: handoffWithRun } : {}),
+      updatedAt: item.updatedAt,
     };
     const packet = this.createEncryptedSwmPacket(statusItem);
     return this.sendOrQueueSwm('swm_status', packet, item.id);
@@ -1580,18 +1632,29 @@ export class DkgBridge {
       : '';
     let imported = 0;
     let maxTs = cursor ?? '';
+    let earliestDeferredAt: string | undefined;
     try {
       for (let page = 0; page < SWM_MAX_PAGES_PER_POLL; page += 1) {
         const rows = await this.querySwmPage(cg, since, page * SWM_PAGE_SIZE);
         for (const row of rows) {
-          if (row.sentAt > maxTs) maxTs = row.sentAt;
+          let deferredThisRow = false;
           const decoded = this.decodeEnvelope(row.envelope);
           if (decoded.kind === 'legacy_v1') {
             this.handleLegacyV1Rejection(decoded.packetId);
-            continue;
+          } else if (decoded.kind === 'v2') {
+            this.lastImportDeferredByRateLimit = false;
+            if (this.importPacket(decoded.packet)) imported += 1;
+            deferredThisRow = this.lastImportDeferredByRateLimit;
           }
-          if (decoded.kind !== 'v2') continue;
-          if (this.importPacket(decoded.packet)) imported += 1;
+          if (deferredThisRow) {
+            // Leave the cursor before a packet the inbound rate limiter deferred; the next poll
+            // after the window must fetch and deliver it (#89).
+            if (!earliestDeferredAt || row.sentAt < earliestDeferredAt) {
+              earliestDeferredAt = row.sentAt;
+            }
+          } else if (!earliestDeferredAt && row.sentAt > maxTs) {
+            maxTs = row.sentAt;
+          }
         }
         if (rows.length < SWM_PAGE_SIZE) break;
       }
@@ -1600,6 +1663,13 @@ export class DkgBridge {
       if (e.kind === 'context_graph') this.contextGraphReadyFor = undefined;
       this.lastPollError = e.message;
       throw e;
+    }
+    if (earliestDeferredAt) {
+      const deferredMs = Date.parse(earliestDeferredAt);
+      if (Number.isFinite(deferredMs)) {
+        const beforeDeferred = new Date(Math.max(0, deferredMs - 1)).toISOString();
+        if (!maxTs || beforeDeferred < maxTs) maxTs = beforeDeferred;
+      }
     }
     if (maxTs) this.store.setSetting(this.cursorKey(cg), maxTs);
     this.lastPollError = undefined;
@@ -1692,6 +1762,7 @@ export class DkgBridge {
 
   /** Applies one authenticated v2 inbound packet; returns true when an item was created or updated. */
   private importPacket(packet: SwmWirePacket): boolean {
+    this.lastImportDeferredByRateLimit = false;
     if (this.store.hasSeenSwmPacket(packet.packetId)) return false;
 
     // 1. Verify Ed25519 signature over canonical header + ciphertext BEFORE any KDF/decrypt (#17).
@@ -1713,7 +1784,10 @@ export class DkgBridge {
 
     const existingActor = this.store.getActorById(packet.senderId);
     if (existingActor) {
-      if (existingActor.blocked) {
+      // `trustLevel` is typed as a literal union that does not model the runtime-only 'blocked'
+      // marker (blocked contacts are stored via the `blocked` boolean), so widen before comparing.
+      const senderTrust = (existingActor.trustLevel as string | undefined) ?? '';
+      if (existingActor.blocked || senderTrust === 'blocked') {
         this.store.markSeenSwmPacket(packet.packetId);
         return false;
       }
@@ -1787,6 +1861,18 @@ export class DkgBridge {
       this.lastDecryptError = undefined;
     }
 
+    // A blocked human owner also blocks every agent handle under that owner (#110).
+    const blockedOwner = this.findBlockedHumanOwner(payload.senderHandle);
+    if (blockedOwner) {
+      this.store.markSeenSwmPacket(packet.packetId);
+      this.emitSecurityBlock(
+        packet.packetId,
+        payload.senderHandle,
+        `Rejected SWM packet: sender's owner ${blockedOwner.handle} is blocked`,
+      );
+      return false;
+    }
+
     // Check handle consistency / anti-impersonation against local contacts before TOFU pinning.
     if (existingActor && payload.senderHandle.toLowerCase() !== existingActor.handle.toLowerCase()) {
       this.store.markSeenSwmPacket(packet.packetId);
@@ -1827,7 +1913,7 @@ export class DkgBridge {
 
     // 6. Enforce addressing on decrypted routing metadata (#104).
     const existingItem = this.store.getItemById(payload.item.id);
-    if (!this.isAddressedToLocalWorkspaceV2(payload, existingItem)) {
+    if (!this.isAddressedToLocalWorkspaceV2(payload, existingItem, packet.senderId)) {
       this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
       this.store.markSeenSwmPacket(packet.packetId);
       return false;
@@ -1904,8 +1990,27 @@ export class DkgBridge {
         body: decryptedItem.body,
       });
       if (!inboundCheck.allowed) {
-        this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
-        this.store.markSeenSwmPacket(packet.packetId);
+        if (inboundCheck.code === 'ANTISPAM_INBOUND_LIMIT') {
+          if (!this.rateLimitNotifiedPacketIds.has(packet.packetId)) {
+            this.rateLimitNotifiedPacketIds.add(packet.packetId);
+            const event = this.store.appendSecurityEvent({
+              source: 'swm_inbound',
+              sourceId: decryptedItem.id,
+              actorHandle: payload.senderHandle,
+              action: 'block',
+              severity: 'medium',
+              riskScore: 65,
+              summary: inboundCheck.reason ?? 'Anti-spam: inbound SWM packet blocked',
+              findings: [],
+              engineUsed: 'local',
+            });
+            this.broadcast({ type: 'security_event', event });
+          }
+          // Rate-limit deferral, not a permanent drop: leave the packet unseen and unrecorded so
+          // the next poll after the window can deliver it (#89).
+          this.lastImportDeferredByRateLimit = true;
+          return false;
+        }
         const event = this.store.appendSecurityEvent({
           source: 'swm_inbound',
           sourceId: decryptedItem.id,
@@ -1918,6 +2023,8 @@ export class DkgBridge {
           engineUsed: 'local',
         });
         this.broadcast({ type: 'security_event', event });
+        this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
+        this.store.markSeenSwmPacket(packet.packetId);
         return false;
       }
     }
@@ -1932,6 +2039,7 @@ export class DkgBridge {
     }
     this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
     this.store.markSeenSwmPacket(packet.packetId);
+    this.rateLimitNotifiedPacketIds.delete(packet.packetId);
 
     const trustLevel = existingActor?.trustLevel ?? 'external';
     const inboundText = [
@@ -2005,6 +2113,22 @@ export class DkgBridge {
       this.maybeAutoAcceptHandoff(persisted.item, existingActor);
     }
     return true;
+  }
+
+  /** Returns the local human contact that owns `@owner/agent`, when that owner is blocked (#110). */
+  private findBlockedHumanOwner(senderHandle: string): ActorIdentity | undefined {
+    const trimmed = senderHandle.trim();
+    if (!trimmed.startsWith('@')) return undefined;
+    const slash = trimmed.indexOf('/');
+    if (slash <= 1 || slash === trimmed.length - 1) return undefined;
+    const ownerHandle = trimmed.slice(0, slash);
+    const agentPart = trimmed.slice(slash + 1);
+    if (ownerHandle.includes('/') || agentPart.includes('/')) return undefined;
+    const owner = this.store.findActorByHandleOrId(ownerHandle);
+    if (!owner) return undefined;
+    // See importPacket: 'blocked' is a runtime marker backed by the `blocked` boolean.
+    const ownerTrust = (owner.trustLevel as string | undefined) ?? '';
+    return owner.blocked || ownerTrust === 'blocked' ? owner : undefined;
   }
 
   private noteUndecryptablePacket(packet: SwmWirePacket, actorHandle?: string): void {
@@ -2251,9 +2375,22 @@ export class DkgBridge {
   private isAddressedToLocalWorkspaceV2(
     payload: Extract<SwmPlaintextPayloadV2, { kind: 'item' }>,
     existingItem?: WorkspaceItem,
+    senderId?: string,
   ): boolean {
+    if (existingItem) {
+      // An inbound status/ack from a sibling recipient must address THIS workspace; otherwise
+      // Dave's reply to Bob could overwrite Bob's own copy on every peer that stored the item (#107).
+      if (senderId && senderId !== existingItem.senderId && !this.store.isSelfOrOwnedActor(existingItem.senderId)) {
+        const addressesLocal =
+          (payload.recipientId ? this.store.isSelfOrOwnedActor(payload.recipientId) : false) ||
+          (payload.recipientHandle
+            ? this.store.isSelfOrOwnedActor(payload.recipientHandle)
+            : false);
+        if (!addressesLocal) return false;
+      }
+      return true;
+    }
     if (payload.isBroadcast) return true;
-    if (existingItem) return true;
 
     const self = this.store.getSelfIdentity();
     const localAgents = this.store.listLocalAgents();

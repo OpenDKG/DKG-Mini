@@ -443,6 +443,126 @@ function extractOutboundTargets(
   return { targetKeys, isTeamBroadcast };
 }
 
+interface TeamLookupShape {
+  id?: string;
+  actorId?: string;
+  name?: string;
+  handle?: string;
+  slug?: string;
+  memberActorIds?: string[];
+  members?: Array<{ actorId?: string; handle?: string; displayName?: string; kind?: string } | string>;
+}
+
+interface ContactLookupShape {
+  actorId?: string;
+  handle?: string;
+  blocked?: boolean;
+  trustLevel?: string;
+}
+
+function normalizeLookupKeys(values: Array<string | undefined>): Set<string> {
+  const keys = new Set<string>();
+  const add = (value: string | undefined): void => {
+    if (!value) return;
+    const raw = value.trim().toLowerCase();
+    if (!raw) return;
+    keys.add(raw);
+    const withoutAt = raw.replace(/^@+/, '');
+    if (withoutAt && withoutAt !== raw) keys.add(withoutAt);
+    if (withoutAt.startsWith('team/')) keys.add(withoutAt.slice('team/'.length));
+    if (withoutAt.startsWith('group/')) keys.add(withoutAt.slice('group/'.length));
+  };
+  for (const value of values) add(value);
+  return keys;
+}
+
+function findTeamForRecipient(
+  teams: readonly unknown[],
+  recipient: RecipientRef,
+): TeamLookupShape | undefined {
+  const targetKeys = normalizeLookupKeys([recipient.actorId, recipient.handle]);
+  if (targetKeys.size === 0) return undefined;
+  const targetActorId = recipient.actorId?.trim().toLowerCase();
+  let best: TeamLookupShape | undefined;
+  let bestScore = 0;
+  for (const candidate of teams) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const team = candidate as TeamLookupShape;
+    const teamKeys = normalizeLookupKeys([
+      team.actorId,
+      team.id,
+      team.name,
+      team.handle,
+      team.slug,
+    ]);
+    let score = 0;
+    for (const key of targetKeys) {
+      if (!teamKeys.has(key)) continue;
+      score = Math.max(score, targetActorId && key === targetActorId ? 3 : 2);
+    }
+    if (score > bestScore) {
+      best = team;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function teamMemberActorIds(team: TeamLookupShape): string[] {
+  const ids = new Set<string>();
+  for (const id of team.memberActorIds ?? []) {
+    if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+  }
+  for (const member of team.members ?? []) {
+    if (typeof member === 'string') {
+      if (member.trim()) ids.add(member.trim());
+      continue;
+    }
+    if (member && typeof member.actorId === 'string' && member.actorId.trim()) {
+      ids.add(member.actorId.trim());
+    }
+  }
+  return Array.from(ids);
+}
+
+function isBlockedContactTarget(
+  contacts: readonly ContactLookupShape[],
+  target: RecipientRef,
+): boolean {
+  const targetHandle = target.handle.trim().toLowerCase();
+  const targetActorId = target.actorId?.trim().toLowerCase();
+  const matches = contacts.filter(
+    (contact) =>
+      (targetActorId !== undefined &&
+        contact.actorId?.trim().toLowerCase() === targetActorId) ||
+      (targetHandle !== '' && contact.handle?.trim().toLowerCase() === targetHandle),
+  );
+  if (matches.some((contact) => Boolean(contact.blocked) || contact.trustLevel === 'blocked')) return true;
+
+  const handlesToCheck = new Set<string>();
+  if (targetHandle) handlesToCheck.add(targetHandle);
+  for (const contact of matches) {
+    const handle = contact.handle?.trim().toLowerCase();
+    if (handle) handlesToCheck.add(handle);
+  }
+  for (const handle of handlesToCheck) {
+    const ownerName = handle.match(/^@?([^/]+)\//)?.[1];
+    if (!ownerName) continue;
+    const ownerHandles = new Set([`@${ownerName}`, ownerName]);
+    if (
+      contacts.some(
+        (contact) =>
+          (Boolean(contact.blocked) || contact.trustLevel === 'blocked') &&
+          contact.handle !== undefined &&
+          ownerHandles.has(contact.handle.trim().toLowerCase()),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp {
   const config = options.config ?? loadConfig();
   const dataDir = options.dataDir ?? config.dataDir;
@@ -619,6 +739,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
     },
     onHandoffCreated: (item) => runnerRef.startRun(item, { bypassApproval: false }),
+    onInboxAck: (item, ack) => dkg.publishInboxAckToSwm(item, ack),
   });
 
   const updateChecker = new UpdateChecker({
@@ -1069,15 +1190,77 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           !input.recipient && input.recipients && input.recipients.length > 0
             ? { ...input, recipient: input.recipients[0] }
             : input;
-        if (normalizedInput.visibility !== 'private') {
+
+        // #104: a named team recipient is delivered to its members even when the receiver
+        // has not registered the team locally. Keep the team ref as the primary recipient.
+        let itemInput = normalizedInput;
+        if (
+          normalizedInput.recipient?.kind === 'team' &&
+          normalizedInput.recipient.handle.trim().toLowerCase() !== '@team'
+        ) {
+          const team = findTeamForRecipient(store.listTeams(), normalizedInput.recipient);
+          if (team) {
+            const existingRecipients = normalizedInput.recipients ?? [];
+            const knownActorIds = new Set<string>();
+            const knownHandles = new Set<string>();
+            const rememberRecipient = (ref: RecipientRef): void => {
+              const actorId = ref.actorId?.trim().toLowerCase();
+              const handle = ref.handle.trim().toLowerCase();
+              if (actorId) knownActorIds.add(actorId);
+              if (handle) knownHandles.add(handle);
+            };
+            rememberRecipient(normalizedInput.recipient);
+            for (const ref of existingRecipients) rememberRecipient(ref);
+
+            const memberRefs: RecipientRef[] = [];
+            for (const memberActorId of teamMemberActorIds(team)) {
+              const actor = store.findActorByHandleOrId(memberActorId);
+              const memberRef: RecipientRef = {
+                kind: actor?.kind === 'agent' ? 'agent' : 'human',
+                actorId: actor?.actorId ?? memberActorId,
+                handle: actor?.handle ?? memberActorId,
+                ...(actor?.displayName ? { displayName: actor.displayName } : {}),
+              };
+              const memberActorIdKey = memberRef.actorId?.trim().toLowerCase();
+              const memberHandleKey = memberRef.handle.trim().toLowerCase();
+              if (
+                (memberActorIdKey && knownActorIds.has(memberActorIdKey)) ||
+                (memberHandleKey && knownHandles.has(memberHandleKey))
+              ) {
+                continue;
+              }
+              if (memberActorIdKey) knownActorIds.add(memberActorIdKey);
+              if (memberHandleKey) knownHandles.add(memberHandleKey);
+              memberRefs.push(memberRef);
+            }
+
+            if (memberRefs.length > 0) {
+              itemInput = {
+                ...normalizedInput,
+                recipients: [...existingRecipients, ...memberRefs],
+              };
+            }
+          }
+        }
+
+        if (itemInput.visibility !== 'private') {
+          const contacts = store.listContacts();
+          const explicitTargets = [
+            ...(itemInput.recipient ? [itemInput.recipient] : []),
+            ...(itemInput.recipients ?? []),
+          ];
+          if (explicitTargets.some((target) => isBlockedContactTarget(contacts, target))) {
+            throw new HttpError(403, 'Cannot send to a blocked contact');
+          }
+
           const { targetKeys, isTeamBroadcast } = extractOutboundTargets(
-            normalizedInput.recipient,
-            normalizedInput.recipients,
+            itemInput.recipient,
+            itemInput.recipients,
           );
           const check = antiSpam.checkOutbound({
-            mode: normalizedInput.mode,
-            title: normalizedInput.title,
-            body: normalizedInput.body,
+            mode: itemInput.mode,
+            title: itemInput.title,
+            body: itemInput.body,
             targetKeys,
             isTeamBroadcast,
           });
@@ -1090,7 +1273,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             return;
           }
         }
-        const item = store.createItem(normalizedInput, senderOverride);
+        const item = store.createItem(itemInput, senderOverride);
         broadcast({ type: 'item_created', item });
         const allTargets = [
           ...(item.recipient ? [item.recipient] : []),
@@ -1613,6 +1796,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const result = store.ackInboxItem(itemId, ackInput);
         if (!result) throw new HttpError(404, `Item ${itemId} not found`);
         broadcast({ type: 'item_updated', item: result.item });
+        if (result.item.visibility !== 'private') {
+          void dkg.publishInboxAckToSwm(result.item, ackInput);
+        }
         sendJson(res, 200, result);
         return;
       }

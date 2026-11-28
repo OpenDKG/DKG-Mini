@@ -99,6 +99,9 @@ const ACTIVE_RUN_STATUS_SQL = ACTIVE_HANDOFF_RUN_STATUSES.map((s) => `'${s}'`).j
 /** The target a run belongs to: its actor id, else its lower-cased handle. */
 const RUN_TARGET_KEY_SQL = `COALESCE(target_actor_id, lower(target_handle))`;
 
+/** Optional run-result fields a recipient reports back (#106); also added to the handoff schema. */
+type HandoffRunResultFields = { lastRunOutput?: string; lastRunError?: string };
+
 /** Thrown when a handoff already has a run that is not finished (#13). */
 export class ActiveHandoffRunError extends Error {
   public readonly status = 409;
@@ -1715,6 +1718,49 @@ export class DaemonStore {
     return this.getActorById(actorId)!;
   }
 
+  /**
+   * Returns a contact handle that no *different* actor already owns (#108).
+   *
+   * A fresh install owns both `@owner` and `@owner/opencode`; an imported invite card that
+   * reuses one of those handles would otherwise fail with
+   * `UNIQUE constraint failed: actors.handle`. Instead the handle is re-shaped with a short,
+   * stable suffix derived from the contact's actor id, preserving the `@handle` /
+   * `@owner/agent` form.
+   */
+  private resolveUniqueContactHandle(desiredRaw: string, actorId: string): string {
+    const desired = desiredRaw.trim().toLowerCase();
+    const isTakenByOther = (candidate: string): boolean => {
+      const row = this.db
+        .prepare(`SELECT actor_id FROM actors WHERE LOWER(handle) = LOWER(?) LIMIT 1`)
+        .get(candidate) as RawRow | undefined;
+      return Boolean(row && String(row.actor_id) !== actorId);
+    };
+
+    if (!isTakenByOther(desired)) return desired;
+
+    const stem =
+      actorId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(-6) ||
+      crypto.createHash('sha256').update(actorId).digest('hex').slice(0, 6);
+
+    const withSuffix = (suffix: string): string => {
+      const slash = desired.indexOf('/');
+      if (slash >= 0) {
+        return `${desired.slice(0, slash)}-${suffix}/${desired.slice(slash + 1)}`;
+      }
+      return `${desired}-${suffix}`;
+    };
+
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const base = stem.slice(0, 4) || 'x';
+      const suffix = attempt === 0 ? base : `${base}${attempt}`;
+      const candidate = withSuffix(suffix);
+      if (!isTakenByOther(candidate)) return candidate;
+    }
+
+    // Practically unreachable: a random suffix guarantees the handle is free.
+    return withSuffix(crypto.randomBytes(3).toString('hex'));
+  }
+
   public importContactCard(
     uriOrDkgId: string,
     options?: {
@@ -1733,6 +1779,11 @@ export class DaemonStore {
     if (existing && existing.trustLevel === 'self') {
       return existing;
     }
+
+    // #108: a fresh install owns both `@owner` and `@owner/opencode`. An imported card that
+    // reuses one of those handles must not hit a UNIQUE constraint; disambiguate it
+    // deterministically from the actor id and leave the local actor's handle untouched.
+    const resolvedHandle = this.resolveUniqueContactHandle(payload.handle, payload.actorId);
 
     const now = nowIso();
     const trustLevel = options?.trustLevel ?? existing?.trustLevel ?? 'known';
@@ -1764,7 +1815,7 @@ export class DaemonStore {
       .run(
         payload.actorId,
         payload.kind,
-        payload.handle.toLowerCase(),
+        resolvedHandle,
         payload.displayName,
         payload.email?.trim().toLowerCase() ?? null,
         payload.emailVerified ? 1 : 0,
@@ -2212,15 +2263,29 @@ export class DaemonStore {
     if (role === 'recipient') {
       // Addressed recipients can only advance status or merge checklist steps, never alter
       // the author, title, body, handoff instructions, or recipient list (#83).
+      // #106: fold the executing peer's run result / reject reason into the stored handoff
+      // without touching the sender's own handoff metadata.
+      const mergedHandoff = this.mergeRecipientHandoffResult(existing.handoff, item.handoff);
+      // Persist the merge: a sender's stored handoff metadata is kept, only the recipient's
+      // lastRunOutput / lastRunError are folded in; NULL is stored when neither side has one.
+      const mergedHandoffJson = mergedHandoff ? JSON.stringify(mergedHandoff) : null;
+      // #107: a handoff this machine has already completed locally is never downgraded by an
+      // inbound status update from a sibling recipient.
+      const hasCompletedLocalRun = this.listHandoffRuns(existing.id).some(
+        (run) => run.status === 'completed',
+      );
+      const keepDone = existing.status === 'done' && hasCompletedLocalRun;
+      const nextStatus = keepDone ? 'done' : item.status;
       this.db
         .prepare(
           `UPDATE items SET
-            checklist_json = ?, status = ?, swm_synced = 1, updated_at = ?
+            checklist_json = ?, status = ?, handoff_json = ?, swm_synced = 1, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           nextChecklist ? JSON.stringify(nextChecklist) : null,
-          item.status,
+          nextStatus,
+          mergedHandoffJson,
           item.updatedAt,
           item.id,
         );
@@ -2268,9 +2333,9 @@ export class DaemonStore {
   }
 
   /**
-   * Merges an inbound checklist into the locally stored one so newly checked steps survive in both
-   * directions: remotely checked steps land with their completedBy/completedAt metadata, while
-   * steps checked locally are never reset by a stale remote copy.
+   * Merges an inbound checklist into the locally stored one. The inbound copy is authoritative for
+   * a step's `done` flag in both directions (ticked and un-ticked, #111); the remote completion
+   * metadata is kept, falling back to the local actor when a bare tick carries none.
    */
   private mergeChecklistUpdates(
     existing: ChecklistStep[] | undefined,
@@ -2282,9 +2347,45 @@ export class DaemonStore {
     return incoming.map((step) => {
       const local = existingById.get(step.id);
       if (!local) return step;
-      if (step.done) return step;
-      return local.done ? local : step;
+      // The incoming checklist is newer than the stored one (upsertExternalItem rejects stale
+      // timestamps before merging), so its `done` flag wins in BOTH directions: ticking
+      // (false -> true) and un-ticking (true -> false) a step (#111).
+      if (step.done) {
+        if (!step.completedBy && !step.completedAt && (local.completedBy || local.completedAt)) {
+          return {
+            ...step,
+            ...(local.completedBy ? { completedBy: local.completedBy } : {}),
+            ...(local.completedAt ? { completedAt: local.completedAt } : {}),
+          };
+        }
+        return step;
+      }
+      // Untick: apply the cleared state and drop stale local completion metadata.
+      return { ...step, done: false };
     });
+  }
+
+  /**
+   * Merges the run result a recipient reports back into the stored handoff (#106): only
+   * `lastRunOutput` / `lastRunError` are taken over, the sender's own handoff metadata stays put.
+   * When nothing run-related is reported, the stored handoff is returned unchanged, and an
+   * incoming handoff is only adopted whole when there is no stored one yet.
+   */
+  private mergeRecipientHandoffResult(
+    existing: AgentHandoffPayload | undefined,
+    incoming: AgentHandoffPayload | undefined,
+  ): AgentHandoffPayload | undefined {
+    if (!incoming) return existing;
+    const incomingOutput = (incoming as AgentHandoffPayload & HandoffRunResultFields).lastRunOutput;
+    const incomingError = (incoming as AgentHandoffPayload & HandoffRunResultFields).lastRunError;
+    if (incomingOutput === undefined && incomingError === undefined) return existing;
+    if (!existing) return incoming;
+    const merged: AgentHandoffPayload & HandoffRunResultFields = {
+      ...existing,
+      ...(incomingOutput !== undefined ? { lastRunOutput: incomingOutput } : {}),
+      ...(incomingError !== undefined ? { lastRunError: incomingError } : {}),
+    };
+    return merged;
   }
 
   private insertItemRecord(item: WorkspaceItem): void {
@@ -2596,6 +2697,12 @@ export class DaemonStore {
     const ackInput = InboxAckRequestSchema.parse(rawAck);
     const ackId = `ack_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = nowIso();
+    // #105: successive acks of one item must land in order on the other machine. A strictly
+    // monotonic timestamp (always newer than the stored one) keeps every ack above `staleOrEqual`.
+    const existingMs = Date.parse(existing.updatedAt);
+    const nextUpdatedAt = new Date(
+      Math.max(Date.now(), Number.isFinite(existingMs) ? existingMs + 1 : 0),
+    ).toISOString();
 
     this.db
       .prepare(
@@ -2614,7 +2721,7 @@ export class DaemonStore {
 
     this.db
       .prepare(`UPDATE items SET status = ?, updated_at = ? WHERE id = ?`)
-      .run(ackInput.status, now, itemId);
+      .run(ackInput.status, nextUpdatedAt, itemId);
 
     const updatedItem = this.getItemById(itemId)!;
     return {
