@@ -298,6 +298,7 @@ export function App() {
   const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
   const recordingStartBusyRef = useRef(false);
   const recordingPrevModeRef = useRef<WindowDisplayMode>('expanded');
+  const skipRecordingRestoreRef = useRef(false);
   const windowMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const windowMenuRef = useRef<HTMLDivElement | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
@@ -658,13 +659,29 @@ export function App() {
           const nextDkg = await daemonApi.getDkgStatus().catch(() => null);
           if (nextDkg) setDkgStatus(nextDkg);
         }
-        showBanner(
+        const health = res.health;
+        const targetHealthy =
           target === 'blackbox'
-            ? 'Blackbox Guard repaired'
+            ? health?.blackbox.state === 'running'
             : target === 'dkg'
-              ? 'DKG node repaired'
-              : 'Services repaired',
-        );
+              ? health?.dkg.state === 'running'
+              : health?.overall === 'running';
+        if (targetHealthy) {
+          showBanner(
+            target === 'blackbox'
+              ? 'Blackbox Guard running'
+              : target === 'dkg'
+                ? 'DKG node connected'
+                : 'Blackbox & DKG running',
+          );
+        } else {
+          showBanner(
+            target === 'dkg' || health?.dkg.state === 'offline'
+              ? 'DKG node offline — offline queue active & auto-repair monitoring'
+              : 'Service repair check complete (degraded)',
+            'warning',
+          );
+        }
       } catch (err) {
         showBanner(
           err instanceof Error ? `Service repair failed: ${err.message}` : 'Service repair failed',
@@ -1337,6 +1354,13 @@ export function App() {
   ]);
 
   const restoreRecordingPrevMode = useCallback(async () => {
+    if (skipRecordingRestoreRef.current) {
+      skipRecordingRestoreRef.current = false;
+      if (isTauriRuntime()) {
+        await setTauriPillSize(76, 128);
+      }
+      return;
+    }
     const rawPrev = recordingPrevModeRef.current;
     const target: WindowDisplayMode =
       rawPrev === 'capture_picker' || rawPrev === 'capture_overlay' ? 'expanded' : rawPrev;
@@ -1352,6 +1376,7 @@ export function App() {
     if (isTauriRuntime()) {
       lastTauriWindowModeRef.current = target;
       await setTauriWindowMode(target, dockSide);
+      await setTauriPillSize(76, 128);
     }
     setWindowMode(target);
   }, [dockSide]);
@@ -1385,13 +1410,14 @@ export function App() {
   }, [restoreRecordingPrevMode]);
 
   const handleStartAreaSelection = useCallback(() => {
+    preOverlayModeRef.current = windowMode === 'capture_overlay' ? 'expanded' : windowMode;
     if (
       capturePillMode === 'recording' ||
       (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive')
     ) {
+      skipRecordingRestoreRef.current = true;
       handleStopScreenRecording();
     }
-    preOverlayModeRef.current = windowMode === 'capture_overlay' ? 'expanded' : windowMode;
     setCaptureMenuOpen(false);
     setWindowMode('capture_overlay');
   }, [capturePillMode, handleStopScreenRecording, windowMode]);
@@ -1481,6 +1507,7 @@ export function App() {
     const prevMode: WindowDisplayMode =
       windowMode === 'capture_overlay' || windowMode === 'capture_picker' ? 'expanded' : windowMode;
     recordingPrevModeRef.current = prevMode;
+    skipRecordingRestoreRef.current = false;
     recordingStartBusyRef.current = true;
     let stream: MediaStream | null = null;
 
