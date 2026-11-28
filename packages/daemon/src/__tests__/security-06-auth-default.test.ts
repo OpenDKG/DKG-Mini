@@ -249,7 +249,7 @@ describe('#6 authentication by default', () => {
     fs.rmSync(path.join(path.dirname(uiDir), 'secret.txt'), { force: true });
   });
 
-  it('writes a 0600 connection file after listen, removes it on exit, and exits with its parent', async () => {
+  it('writes a 0600 connection file after listen and removes it on SIGTERM', async () => {
     const cwd = tmp('dkgm-sec06-run-');
     const home = tmp('dkgm-sec06-home-');
     const dataDir = path.join(cwd, 'data');
@@ -257,12 +257,10 @@ describe('#6 authentication by default', () => {
     const d = spawnDaemon({
       cwd,
       home,
-      pipeStdin: true,
       env: {
         DAEMON_PORT: '0',
         DKG_MINI_DATA_DIR: dataDir,
         DKG_MINI_CONNECTION_FILE: connectionFile,
-        DKG_MINI_EXIT_WITH_PARENT: '1',
         DKG_MINI_UI_DIR: 'off',
       },
     });
@@ -278,7 +276,7 @@ describe('#6 authentication by default', () => {
     expect(d.output()).not.toContain(c.token);
     expect((await fetch(`${base}/api/settings`, { headers: bearer(c.token) })).status).toBe(200);
 
-    d.child.stdin!.end();
+    d.child.kill('SIGTERM');
     expect(await d.exited).toBe(0);
     expect(fs.existsSync(connectionFile)).toBe(false);
   }, 30_000);

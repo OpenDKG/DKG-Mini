@@ -28,8 +28,6 @@ export function spawnDaemon(options: {
   cwd: string;
   home: string;
   env?: Record<string, string>;
-  /** Give the child a stdin pipe (for DKG_MINI_EXIT_WITH_PARENT tests). */
-  pipeStdin?: boolean;
 }): SpawnedDaemon {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '',
@@ -45,7 +43,7 @@ export function spawnDaemon(options: {
   const child = spawn(process.execPath, ['--import', tsxLoader, entry], {
     cwd: options.cwd,
     env,
-    stdio: [options.pipeStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
   const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));

@@ -82,16 +82,10 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
+  // The desktop shell stops the daemon with SIGTERM (its own preload turns a closed stdin
+  // pipe into SIGTERM), so these two handlers are the whole shutdown contract.
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
-
-  // Desktop shell lifecycle: the shell holds our stdin; when it quits or crashes the pipe
-  // closes and we shut down cleanly instead of being orphaned.
-  if (process.env.DKG_MINI_EXIT_WITH_PARENT === '1') {
-    process.stdin.on('end', () => void shutdown());
-    process.stdin.on('close', () => void shutdown());
-    process.stdin.resume();
-  }
 }
 
 const isEntrypoint =
