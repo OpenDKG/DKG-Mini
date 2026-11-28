@@ -105,6 +105,8 @@ interface MagicInputProps {
   onPopoverOpenChange?: (open: boolean) => void;
   onTypingChange: (isTyping: boolean) => void;
   onSubmit: (text: string) => Promise<void>;
+  /** When set, plain sends are blocked and this text is shown as the reason (#142). */
+  sendBlockedHint?: string;
 }
 
 const VISIBILITY_OPTIONS: Array<{
@@ -153,6 +155,7 @@ export function MagicInput({
   onPopoverOpenChange,
   onTypingChange,
   onSubmit,
+  sendBlockedHint,
 }: MagicInputProps) {
   const [text, setText] = usePersistedDraft('magic-input:text', '');
   const [focused, setFocused] = useState(false);
@@ -390,6 +393,8 @@ export function MagicInput({
   const handleSend = async () => {
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
+    // A plain message needs a recipient (#142). Slash commands are not blocked.
+    if (sendBlockedHint && !microToolResult) return;
 
     if (microToolResult?.kind === 'command') {
       setText('');
@@ -651,7 +656,8 @@ export function MagicInput({
 
   const recipientOptions: Array<{ ref: RecipientRef; badge: string }> = [];
 
-  const canSend = text.trim().length > 0 && !submitting;
+  const sendBlocked = Boolean(sendBlockedHint) && !microToolResult;
+  const canSend = text.trim().length > 0 && !submitting && !sendBlocked;
 
   return (
     <div
@@ -1486,6 +1492,12 @@ export function MagicInput({
             {voiceActive ? <MicOff size={13} /> : <Mic size={13} />}
           </button>
 
+          {sendBlocked && (
+            <span className="font-mono-axiom shrink-0 text-[10px] text-amber-300">
+              {sendBlockedHint}
+            </span>
+          )}
+
           {/* Crisp OpenBot White Circular Send Button */}
           <motion.button
             type="button"
@@ -1496,6 +1508,8 @@ export function MagicInput({
             title={
               submitting
                 ? 'Thinking…'
+                : sendBlocked
+                  ? sendBlockedHint
                 : microToolResult?.kind === 'command'
                   ? 'Execute command'
                   : 'Send (Enter)'

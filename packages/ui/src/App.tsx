@@ -3479,6 +3479,14 @@ export function App() {
 
                   <MagicInput
                     activeMode={activeMode}
+                    sendBlockedHint={
+                      activeMode === 'message' &&
+                      (selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient]).every(
+                        (r) => r.kind === 'self',
+                      )
+                        ? 'Choose who gets this'
+                        : undefined
+                    }
                     daemonOnline={daemonOnline}
                     selfIdentity={selfIdentity}
                     localAgents={localAgents}
