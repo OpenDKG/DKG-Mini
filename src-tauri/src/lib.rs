@@ -48,6 +48,9 @@ struct PersistedWindowState {
     snapped: bool,
     anchor_y_ratio: f64,
     custom_pos: Option<(i32, i32)>,
+    /// Name of the monitor the window was last placed on, so a dock on a secondary
+    /// monitor is restored there (#68). Older files have none.
+    monitor: Option<String>,
 }
 
 impl Default for PersistedWindowState {
@@ -57,6 +60,7 @@ impl Default for PersistedWindowState {
             snapped: true,
             anchor_y_ratio: 0.5,
             custom_pos: None,
+            monitor: None,
         }
     }
 }
@@ -88,9 +92,11 @@ struct AppState {
     snapped: Mutex<bool>,
     anchor_y_ratio: Mutex<f64>,
     custom_pos: Mutex<Option<(i32, i32)>>,
+    monitor: Mutex<Option<String>>,
     pill_size: Mutex<(f64, f64)>,
     pre_overlay_mode: Mutex<String>,
-    move_seq: AtomicU64,
+    /// Wakes the one long-lived worker that snaps after a user drag (#68).
+    moved_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     last_programmatic_move_ms: AtomicU64,
 }
 
@@ -102,9 +108,10 @@ impl Default for AppState {
             snapped: Mutex::new(true),
             anchor_y_ratio: Mutex::new(0.5),
             custom_pos: Mutex::new(None),
+            monitor: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
             pre_overlay_mode: Mutex::new("pill".to_string()),
-            move_seq: AtomicU64::new(0),
+            moved_tx: Mutex::new(None),
             last_programmatic_move_ms: AtomicU64::new(0),
         }
     }
@@ -179,12 +186,14 @@ fn snapshot_persisted_state(state: &AppState) -> PersistedWindowState {
         .map(|g| sanitize_anchor_y_ratio(*g))
         .unwrap_or(0.5);
     let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+    let monitor = state.monitor.lock().ok().and_then(|g| g.clone());
 
     PersistedWindowState {
         dock_side,
         snapped,
         anchor_y_ratio,
         custom_pos,
+        monitor,
     }
 }
 
@@ -235,6 +244,72 @@ fn active_monitor(window: &WebviewWindow) -> Result<Option<tauri::Monitor>, Stri
         None => window
             .primary_monitor()
             .map_err(|e| format!("Failed to query primary monitor: {e}")),
+    }
+}
+
+/// A monitor's name and work area `(x, y, width, height)` in physical pixels.
+type MonitorArea = (Option<String>, (i32, i32, i32, i32));
+
+/// Index of the monitor a window should be placed on: the one whose work area holds the
+/// free position, else the saved monitor by name, else `None` (current or primary).
+/// A free position on a monitor that is gone falls through to the primary, clamped.
+fn pick_monitor(
+    monitors: &[MonitorArea],
+    custom_pos: Option<(i32, i32)>,
+    saved_name: Option<&str>,
+) -> Option<usize> {
+    if let Some((x, y)) = custom_pos {
+        return monitors
+            .iter()
+            .position(|(_, (mx, my, mw, mh))| x >= *mx && x < mx + mw && y >= *my && y < my + mh);
+    }
+    let name = saved_name?;
+    monitors.iter().position(|(n, _)| n.as_deref() == Some(name))
+}
+
+/// The monitor to place the window on for `custom_pos` and the saved monitor name.
+fn placement_monitor(
+    window: &WebviewWindow,
+    custom_pos: Option<(i32, i32)>,
+    state: Option<&AppState>,
+) -> Result<Option<tauri::Monitor>, String> {
+    let saved = state.and_then(|s| s.monitor.lock().ok().and_then(|g| g.clone()));
+    if custom_pos.is_some() || saved.is_some() {
+        let monitors = window
+            .available_monitors()
+            .map_err(|e| format!("Failed to list monitors: {e}"))?;
+        let rects: Vec<MonitorArea> = monitors
+            .iter()
+            .map(|m| {
+                let wa = m.work_area();
+                (
+                    m.name().cloned(),
+                    (wa.position.x, wa.position.y, wa.size.width as i32, wa.size.height as i32),
+                )
+            })
+            .collect();
+        if let Some(i) = pick_monitor(&rects, custom_pos, saved.as_deref()) {
+            return Ok(monitors.into_iter().nth(i));
+        }
+        if custom_pos.is_some() {
+            // Its monitor is gone: use the primary, never wherever the window happens to be.
+            if let Some(primary) = window
+                .primary_monitor()
+                .map_err(|e| format!("Failed to query primary monitor: {e}"))?
+            {
+                return Ok(Some(primary));
+            }
+        }
+    }
+    active_monitor(window)
+}
+
+/// Remembers which monitor the window is on now, for the next start.
+fn remember_monitor(window: &WebviewWindow, state: &AppState) {
+    if let Ok(Some(m)) = window.current_monitor() {
+        if let Ok(mut g) = state.monitor.lock() {
+            *g = m.name().cloned();
+        }
     }
 }
 
@@ -350,7 +425,8 @@ fn apply_window_geometry(
         .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
         .map_err(|e| format!("Failed to resize window: {e}"))?;
 
-    if let Some(monitor) = active_monitor(window)? {
+    let free_pos = if snapped { None } else { custom_pos };
+    if let Some(monitor) = placement_monitor(window, free_pos, state)? {
         let scale = monitor.scale_factor();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
@@ -815,6 +891,7 @@ fn perform_snap_after_drag(
         *pos_guard = next_custom_pos;
     }
 
+    remember_monitor(window, state);
     save_persisted_window_state(&snapshot_persisted_state(state));
 
     if next_dock_side != prev_dock_side {
@@ -946,6 +1023,7 @@ fn set_window_position(
         *ratio_guard = ratio;
     }
 
+    remember_monitor(&window, &state);
     save_persisted_window_state(&snapshot_persisted_state(&state));
 
     Ok(())
@@ -1430,6 +1508,48 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
     }
 }
 
+/// Snaps after a user drag: waits until Moved events stop for 180 ms (and, on Windows,
+/// the mouse button is up), then runs `perform_snap_after_drag` once. One thread for the
+/// app's lifetime instead of one per Moved event (#68).
+fn snap_worker(app: tauri::AppHandle, rx: std::sync::mpsc::Receiver<()>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    while rx.recv().is_ok() {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(180)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            #[cfg(target_os = "windows")]
+            {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetAsyncKeyState(vKey: i32) -> i16;
+                }
+                // Still dragging with the left button down: wait (up to 15 s) for release.
+                let mut waited = 0;
+                while unsafe { GetAsyncKeyState(0x01) } < 0 && waited < 300 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    waited += 1;
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while rx.try_recv().is_ok() {}
+        let state = app.state::<AppState>();
+        if let Some(win) = app.get_webview_window("main") {
+            if let Err(err) = perform_snap_after_drag(&win, &state) {
+                eprintln!("[dkg-mini] snap after drag failed: {err}");
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1501,6 +1621,18 @@ pub fn run() {
                 if let Ok(mut pos_guard) = state.custom_pos.lock() {
                     *pos_guard = persisted.custom_pos;
                 };
+                if let Ok(mut monitor_guard) = state.monitor.lock() {
+                    *monitor_guard = persisted.monitor.clone();
+                }
+                // One worker snaps after user drags; Moved events only wake it.
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Ok(mut g) = state.moved_tx.lock() {
+                    *g = Some(tx);
+                }
+                let handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("dkg-mini-snap".into())
+                    .spawn(move || snap_worker(handle, rx))?;
             }
             // Show the pill once the daemon is healthy (or after 15 s, so a broken daemon
             // still gets a visible app that can report it).
@@ -1691,38 +1823,11 @@ pub fn run() {
                     return;
                 }
 
-                let seq = state.move_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let app_handle = app.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
-                    if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq {
-                        return;
+                if let Ok(guard) = state.moved_tx.lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.send(());
                     }
-                    #[cfg(target_os = "windows")]
-                    {
-                        #[link(name = "user32")]
-                        extern "system" {
-                            fn GetAsyncKeyState(vKey: i32) -> i16;
-                        }
-                        for _ in 0..300 {
-                            if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq
-                            {
-                                return;
-                            }
-                            if unsafe { GetAsyncKeyState(0x01) } >= 0 {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                    let state = app_handle.state::<AppState>();
-                    if state.move_seq.load(Ordering::SeqCst) == seq {
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = perform_snap_after_drag(&win, &state);
-                        }
-                    }
-                });
+                };
             }
         })
         .build(tauri::generate_context!())
@@ -1737,7 +1842,23 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_external_url;
+    use super::{is_allowed_external_url, pick_monitor};
+
+    #[test]
+    fn picks_the_monitor_that_holds_a_free_position() {
+        let mons = [
+            (Some("primary".to_string()), (0, 0, 1920, 1040)),
+            (Some("right".to_string()), (1920, -200, 2560, 1400)),
+        ];
+        assert_eq!(pick_monitor(&mons, Some((2500, 300)), Some("primary")), Some(1));
+        assert_eq!(pick_monitor(&mons, Some((100, 100)), None), Some(0));
+        // Monitor 2 unplugged: no match, caller falls back to the primary and clamps.
+        assert_eq!(pick_monitor(&mons[..1], Some((2500, 300)), None), None);
+        // Docked (no free position): restore on the saved monitor by name.
+        assert_eq!(pick_monitor(&mons, None, Some("right")), Some(1));
+        assert_eq!(pick_monitor(&mons, None, Some("gone")), None);
+        assert_eq!(pick_monitor(&mons, None, None), None);
+    }
 
     #[test]
     fn allows_valid_https_and_local_http_urls() {
