@@ -112,6 +112,7 @@ import {
 import { MotionPausedContext, useDocumentVisible } from './lib/visibility';
 import { dueReminders, nextReminderDelayMs } from './lib/reminders';
 import { isOwnSendEcho, rememberCapped, routePeek } from './lib/notifications';
+import { useStageMotion, type CardRequest } from './lib/useStageMotion';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -320,6 +321,16 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.motion = motionPaused ? 'paused' : 'running';
   }, [motionPaused]);
+
+  const modeStageRef = useRef<HTMLDivElement | null>(null);
+  const [revealCard, setRevealCard] = useState<CardRequest | null>(null);
+  const [savedCard, setSavedCard] = useState<CardRequest | null>(null);
+  useStageMotion(modeStageRef, {
+    activeMode,
+    stageMounted: expanded || isMobileViewport,
+    reveal: revealCard,
+    saved: savedCard,
+  });
 
   // Read by the WebSocket handler without re-subscribing when they change.
   const selfActorIdRef = useRef(selfIdentity.actorId);
@@ -1883,6 +1894,7 @@ export function App() {
           playChimeIfAllowed(playSendChime);
           setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
           setActiveMode(createdItem.mode);
+          setSavedCard({ id: createdItem.id, nonce: Date.now() });
           setAttachedIds([]);
         } else {
           const res = await daemonApi.parseIntent({
@@ -1899,6 +1911,7 @@ export function App() {
             const createdItem = res.item;
             setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
             setActiveMode(createdItem.mode);
+            setSavedCard({ id: createdItem.id, nonce: Date.now() });
           } else {
             setActiveMode(res.parsed.mode);
           }
@@ -3332,7 +3345,7 @@ export function App() {
                 )}
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
-                <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+                <div ref={modeStageRef} className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
                   <Suspense fallback={null}>
                     <AnimatePresence mode="wait">
                       <motion.div
@@ -3699,7 +3712,15 @@ export function App() {
                       contacts={contacts}
                       localAgents={localAgents}
                       onClose={() => setPaletteOpen(false)}
-                      onSelectMode={setActiveMode}
+                      onSelectMode={(m) => {
+                        setFocusedItemId(null);
+                        setActiveMode(m);
+                      }}
+                      onSelectItem={(item) => {
+                        setFocusedItemId(item.id);
+                        setActiveMode(item.mode);
+                        setRevealCard({ id: item.id, nonce: Date.now() });
+                      }}
                       onSelectRecipient={(recipient, mode) => {
                         setSelectedRecipient(recipient);
                         setActiveMode(mode);

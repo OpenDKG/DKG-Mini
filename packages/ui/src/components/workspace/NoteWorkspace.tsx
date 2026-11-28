@@ -292,6 +292,7 @@ export function NoteWorkspace({
             return (
               <div
                 key={item.id}
+                data-item-id={item.id}
                 draggable={canReorder && !dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {

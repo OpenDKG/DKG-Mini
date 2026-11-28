@@ -381,6 +381,7 @@ export function StickyWorkspace({
             return (
               <div
                 key={item.id}
+                data-item-id={item.id}
                 draggable={!dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {

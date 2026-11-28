@@ -223,6 +223,7 @@ export function MessageWorkspace({
             return (
               <motion.div
                 key={item.id}
+                data-item-id={item.id}
                 layout
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
