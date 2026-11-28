@@ -17,6 +17,7 @@ import type { DaemonConfig } from '../config.js';
 import { ActiveHandoffRunError, type DaemonStore } from '../db.js';
 import {
   analyzeCommand,
+  COMMAND_RISK_TITLES,
   inspectInstructionText,
   resolveHandoffWorkspace,
   validateWorkspaceRoot,
@@ -488,7 +489,7 @@ export class AgentRunner {
         reasons.push('The sender asked for approval (requireApproval=true)');
       }
       for (const hint of inspectInstructionText(combinedText, { workspaceDir: workspace.dir }).slice(0, 3)) {
-        reasons.push(`Instructions contain a destructive command (${hint.label}): \`${hint.segment}\``);
+        reasons.push(`Instructions contain a risky command (${COMMAND_RISK_TITLES[hint.category ?? 'data_loss']}, ${hint.label}): \`${hint.segment}\``);
       }
     }
     if (workspace.note) reasons.push(workspace.note);
@@ -869,7 +870,7 @@ export class AgentRunner {
         }
         if (step !== loopOptions.approvedStep) {
           for (const f of analysis.findings.filter((x) => x.severity === 'destructive').slice(0, 3)) {
-            approvalReasons.push(`Destructive step command (${f.label}): ${f.reason}: \`${f.segment}\``);
+            approvalReasons.push(`${COMMAND_RISK_TITLES[f.category ?? 'data_loss']} (${f.label}): ${f.reason}: \`${f.segment}\``);
           }
           if (stepScan.action === 'quarantine') {
             approvalReasons.push(`Blackbox Guard flagged potential threat: ${stepScan.findings.map((f) => f.message).slice(0, 2).join('; ')}`);

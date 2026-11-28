@@ -12,8 +12,10 @@ export {
   analyzeCommand,
   inspectInstructionText,
   COMMAND_CHECK_LABELS,
+  COMMAND_RISK_TITLES,
   type CommandAnalysis,
   type CommandFinding,
+  type CommandRiskCategory,
   type CommandVerdict,
 } from './command-check.js';
 import { COMMAND_CHECK_LABELS, inspectInstructionText } from './command-check.js';

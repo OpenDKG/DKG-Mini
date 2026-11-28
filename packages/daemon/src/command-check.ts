@@ -23,10 +23,28 @@ import path from 'node:path';
 
 export type CommandVerdict = 'deny' | 'ask_destructive' | 'ask';
 
+/**
+ * Why a command is risky, for the approval prompt (review S2):
+ * - `data_loss`: deletes or overwrites local data (the default);
+ * - `code_execution`: runs text or a file nobody has seen as code;
+ * - `exfiltration`: sends a secret file (SSH key, vault key, .env) over the network;
+ * - `remote_irreversible`: publishes or deletes something on a remote service.
+ */
+export type CommandRiskCategory = 'data_loss' | 'code_execution' | 'exfiltration' | 'remote_irreversible';
+
+export const COMMAND_RISK_TITLES: Record<CommandRiskCategory, string> = {
+  data_loss: 'Destructive command',
+  code_execution: 'Runs unseen code',
+  exfiltration: 'Sends a secret off this machine',
+  remote_irreversible: 'Irreversible remote action',
+};
+
 export interface CommandFinding {
   /** Short stable label such as `rm -rf` or `git push --force`. */
   label: string;
   severity: 'deny' | 'destructive';
+  /** Why it is risky; absent means `data_loss`. */
+  category?: CommandRiskCategory;
   /** `high` findings also count in prose; `low` ones (move, rename, push) only on real commands. */
   weight: 'high' | 'low';
   reason: string;
@@ -449,6 +467,10 @@ interface Collector {
   findings: CommandFinding[];
   ctx: CommandContext;
   depth: number;
+  /** `alias name=value` definitions seen so far in this command. */
+  aliases?: Map<string, string>;
+  /** Files a downloader wrote earlier in this command (`curl -o x.sh`). */
+  downloaded?: Set<string>;
 }
 
 function add(
@@ -458,9 +480,185 @@ function add(
   severity: 'deny' | 'destructive',
   reason: string,
   weight: 'high' | 'low' = 'high',
+  category?: CommandRiskCategory,
 ): void {
   if (c.findings.some((f) => f.label === label && f.segment === seg && f.severity === severity)) return;
-  c.findings.push({ label, severity, weight, reason, segment: seg.slice(0, 300) });
+  c.findings.push({ label, severity, weight, reason, segment: seg.slice(0, 300), ...(category ? { category } : {}) });
+}
+
+// ---- review S2 helpers ---------------------------------------------------
+
+const NETWORK_SENDERS = new Set([
+  'curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet', 'scp', 'sftp', 'ftp', 'tftp', 'rsync', 'http', 'https', 'xh',
+  'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'mail', 'mailx', 'sendmail', 'mutt', 'openssl',
+]);
+const FILE_READERS = new Set(['cat', 'type', 'gc', 'get-content', 'base64', 'xxd', 'tar', 'gzip', 'zip', 'head', 'tail', 'less', 'more', 'strings', 'od', 'hexdump']);
+const SCRIPT_RUNNERS = new Set([...POSIX_SHELLS, 'source', '.', 'python', 'python2', 'python3', 'py', 'node', 'nodejs', 'perl', 'ruby', 'php', 'pwsh', 'powershell', 'bun', 'deno']);
+const CODE_INTERPRETERS = new Set(['python', 'python2', 'python3', 'py', 'pypy', 'node', 'nodejs', 'perl', 'ruby', 'php', 'lua', 'bun', 'deno', 'rscript', 'osascript']);
+
+/** A file whose upload is never routine: private SSH keys and the DKG Mini vault key. */
+const PRIVATE_KEY_FILE = /(^|[\/])\.ssh[\/](?!.*\.pub$)[^\/]+$|(^|[\/])id_(rsa|dsa|ecdsa|ed25519)(_sk)?$|local-vault\.key$/i;
+/** Other files that usually hold secrets. */
+const SECRET_FILE = /(^|[\/])\.env(\.[\w-]+)?$|\.pem$|\.p12$|\.pfx$|(^|[\/])\.(netrc|npmrc|pypirc|pgpass)$|(^|[\/])\.(aws|gnupg|kube|docker)[\/]|(^|[\/])\.dkg-mini[\/]/i;
+
+/** The secret file an argument names, if any (also `f=@file`, `@file`, `<file`). */
+function secretFileIn(arg: string, ctx: CommandContext): { path: string; privateKey: boolean } | undefined {
+  const candidates = new Set<string>([arg]);
+  const at = arg.lastIndexOf('@');
+  if (at !== -1 && !/^[\w.-]+@[\w.-]+:/.test(arg)) candidates.add(arg.slice(at + 1));
+  if (arg.startsWith('<')) candidates.add(arg.slice(1));
+  for (const cand of candidates) {
+    const p = cand.trim().replace(/^["']|["']$/g, '');
+    if (!p || /^https?:/i.test(p)) continue;
+    const unix = p.replace(/^(~|\$HOME|\$\{HOME\}|%USERPROFILE%|\$env:USERPROFILE)(?=$|[\\/])/i, homeDirOf(ctx)).replace(/\\/g, '/');
+    if (PRIVATE_KEY_FILE.test(unix)) return { path: p, privateKey: true };
+    if (SECRET_FILE.test(unix) || classifyPath(p, ctx)?.kind === 'sensitive') return { path: p, privateKey: false };
+  }
+  return undefined;
+}
+
+function addExfiltration(c: Collector, text: string, label: string, found: { path: string; privateKey: boolean }): void {
+  add(
+    c,
+    text,
+    label,
+    found.privateKey ? 'deny' : 'destructive',
+    found.privateKey
+      ? `sends the private key file ${found.path} over the network`
+      : `sends ${found.path}, a file that usually holds secrets, over the network`,
+    'high',
+    'exfiltration',
+  );
+}
+
+/** First command word of the shell text just before `index`. */
+function commandBefore(text: string, index: number): string {
+  const head = text.slice(0, index);
+  const start = Math.max(head.lastIndexOf('\n'), head.lastIndexOf(';'), head.lastIndexOf('|'), head.lastIndexOf('&')) + 1;
+  const words = head.slice(start).trim().split(/\s+/).filter((w) => !ENV_ASSIGNMENT.test(w));
+  while (words.length && ['sudo', 'env', 'nohup', 'exec', 'command', 'time'].includes(commandBaseName(words[0]))) words.shift();
+  return commandBaseName(words[0] ?? '');
+}
+
+function analyzeInlineCode(c: Collector, text: string, runner: string, code: string, how: string): void {
+  if (POSIX_SHELLS.has(runner) || ['source', '.', 'eval'].includes(runner)) {
+    const before = c.findings.length;
+    analyzeText(c, code);
+    add(c, text, `${how} to shell`, 'destructive', `feeds text to ${runner} as a script${c.findings.length > before ? '' : ' (it cannot be checked)'}`, c.findings.length > before ? 'high' : 'low', 'code_execution');
+    return;
+  }
+  if (CODE_INTERPRETERS.has(runner) || INTERPRETERS.has(runner)) {
+    const dangerous = DANGEROUS_CODE.test(code);
+    add(
+      c,
+      text,
+      `${runner} ${how}`,
+      'destructive',
+      dangerous ? `inline ${runner} code that can delete files or run programs: ${code.slice(0, 160)}` : `inline ${runner} code cannot be checked`,
+      dangerous ? 'high' : 'low',
+      'code_execution',
+    );
+  }
+}
+
+/**
+ * Heredocs (`python3 - <<'EOF' … EOF`), here-strings (`bash <<< '…'`) and process
+ * substitution (`bash <(curl …)`) carry code the token parser cannot see. They
+ * are analysed here and replaced by a placeholder before parsing (review S2).
+ */
+function preScan(c: Collector, input: string): string {
+  let text = input;
+  const heredoc = /<<-?[ \t]*(['"]?)([A-Za-z_][\w-]*)\1[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|$)/;
+  for (let guard = 0; guard < 8; guard++) {
+    const m = heredoc.exec(text);
+    if (!m) break;
+    const runner = commandBefore(text, m.index);
+    analyzeInlineCode(c, input, runner, m[3], 'heredoc');
+    text = `${text.slice(0, m.index)}<<HEREDOC${text.slice(m.index + m[0].length)}`;
+  }
+  const hereString = /<<<[ \t]*('([^']*)'|"((?:[^"\\]|\\.)*)"|([^\s;|&]+))/;
+  for (let guard = 0; guard < 8; guard++) {
+    const m = hereString.exec(text);
+    if (!m) break;
+    const runner = commandBefore(text, m.index);
+    analyzeInlineCode(c, input, runner, m[2] ?? m[3] ?? m[4] ?? '', 'here-string');
+    text = `${text.slice(0, m.index)} HERESTRING${text.slice(m.index + m[0].length)}`;
+  }
+  const procSub = /<\(([^()]*)\)/;
+  for (let guard = 0; guard < 8; guard++) {
+    const m = procSub.exec(text);
+    if (!m) break;
+    const runner = commandBefore(text, m.index);
+    const innerName = commandBaseName(m[1].trim().split(/\s+/)[0] ?? '');
+    if (SCRIPT_RUNNERS.has(runner) && DOWNLOADERS.has(innerName)) {
+      add(c, input, 'curl | sh', 'deny', `${runner} runs a script downloaded by ${innerName}, unseen`, 'high', 'code_execution');
+    } else if (SCRIPT_RUNNERS.has(runner)) {
+      analyzeText(c, m[1]);
+      add(c, input, 'process substitution to shell', 'destructive', `${runner} runs the output of another command as a script`, 'high', 'code_execution');
+    } else {
+      analyzeText(c, m[1]);
+    }
+    text = `${text.slice(0, m.index)}PROCSUB${text.slice(m.index + m[0].length)}`;
+  }
+  return text;
+}
+
+const PUBLISH_COMMANDS: Array<[string, RegExp]> = [
+  ['npm', /^publish$/], ['pnpm', /^publish$/], ['yarn', /^(publish|npm)$/], ['bun', /^publish$/], ['cargo', /^publish$/],
+  ['twine', /^upload$/], ['gem', /^push$/], ['poetry', /^publish$/], ['vsce', /^publish$/], ['ovsx', /^publish$/],
+  ['docker', /^push$/], ['podman', /^push$/], ['dotnet', /^nuget$/], ['nuget', /^push$/], ['flit', /^publish$/],
+];
+const REMOTE_DELETE: Array<[string, (args: string[]) => boolean]> = [
+  ['gh', (a) => (['repo', 'release', 'secret', 'variable', 'gist', 'ssh-key', 'gpg-key', 'cache', 'label', 'run'].includes(a[0] ?? '') && ['delete', 'archive', 'rename'].includes(a[1] ?? '')) || (a[0] === 'api' && a.some((x, i) => /^(-X|--method)$/.test(x) && /^delete$/i.test(a[i + 1] ?? '')))],
+  ['aws', (a) => (a[0] === 's3' && ['rm', 'rb'].includes(a[1] ?? '')) || a.some((x) => /^(delete|terminate|remove|deregister)-/.test(x))],
+  ['gcloud', (a) => a.includes('delete')],
+  ['az', (a) => a.includes('delete')],
+  ['kubectl', (a) => a[0] === 'delete' || (a[0] === 'drain')],
+  ['helm', (a) => ['uninstall', 'delete'].includes(a[0] ?? '')],
+  ['terraform', (a) => a[0] === 'destroy' || (a[0] === 'apply' && a.includes('-destroy'))],
+  ['tofu', (a) => a[0] === 'destroy' || (a[0] === 'apply' && a.includes('-destroy'))],
+  ['pulumi', (a) => a[0] === 'destroy'],
+  ['heroku', (a) => /^(apps:destroy|pg:reset|destroy)$/.test(a[0] ?? '')],
+  ['doctl', (a) => a.includes('delete')],
+  ['flyctl', (a) => a.includes('destroy') || a.includes('delete')],
+  ['fly', (a) => a.includes('destroy') || a.includes('delete')],
+  ['vercel', (a) => ['remove', 'rm'].includes(a[0] ?? '')],
+  ['firebase', (a) => a.some((x) => /:delete$/.test(x))],
+];
+const SQL_CLIENTS = new Set(['sqlite3', 'sqlite', 'psql', 'mysql', 'mariadb', 'sqlcmd', 'mongosh', 'mongo', 'redis-cli', 'duckdb', 'clickhouse-client', 'cockroach']);
+const SQL_DESTRUCTIVE = /\b(drop\s+(table|database|schema|view|index|collection|keyspace)|truncate\s+(table\s+)?[\w."`\[]|delete\s+from)\b|\bflush(all|db)\b|dropDatabase\s*\(|\.drop\s*\(/i;
+
+/** Remote-irreversible, container and database checks. Returns true when it handled the command. */
+function analyzeRemoteAndData(c: Collector, text: string, name: string, args: string[]): boolean {
+  const lowerArgs = args.map((a) => a.toLowerCase());
+  for (const [cmd, sub] of PUBLISH_COMMANDS) {
+    if (name === cmd && lowerArgs.some((a) => sub.test(a))) {
+      add(c, text, `${cmd} publish`, 'destructive', `${text.slice(0, 80)} publishes to a public registry; it cannot be fully taken back`, 'high', 'remote_irreversible');
+      return true;
+    }
+  }
+  if (name === 'gh' && lowerArgs[0] === 'release' && lowerArgs[1] === 'create') {
+    add(c, text, 'gh release create', 'destructive', 'publishes a release on GitHub', 'high', 'remote_irreversible');
+    return true;
+  }
+  for (const [cmd, test] of REMOTE_DELETE) {
+    if (name === cmd && test(lowerArgs)) {
+      add(c, text, `${cmd} delete`, 'destructive', `${text.slice(0, 80)} deletes or destroys something on a remote service`, 'high', 'remote_irreversible');
+      return true;
+    }
+  }
+  if ((name === 'docker' || name === 'podman' || name === 'nerdctl') && lowerArgs.length) {
+    const joined = lowerArgs.join(' ');
+    if (/\b(system|volume|image|container|builder|network) prune\b|\bvolume (rm|remove)\b|^(rm|rmi)\b.*(-f|--force)|^compose down\b.*(-v|--volumes)/.test(joined)) {
+      add(c, text, `${name} prune`, 'destructive', 'deletes containers, images or volumes and their data', 'high', 'data_loss');
+      return true;
+    }
+  }
+  if (SQL_CLIENTS.has(name) && args.some((a) => SQL_DESTRUCTIVE.test(a))) {
+    add(c, text, 'SQL DROP', 'destructive', 'drops or empties database tables', 'high', 'data_loss');
+    return true;
+  }
+  return false;
 }
 
 /** Escalates a destructive finding to deny when its targets are a root, home, system or device path. */
@@ -657,6 +855,80 @@ function analyzeSegment(c: Collector, seg: Segment, pipelineSegs: Segment[], var
   const names = new Set([name, rawName]);
   const has = (...n: string[]) => n.some((x) => names.has(x));
 
+  // ---- aliases and eval: analyse what they really run (review S2)
+  const aliased = c.aliases?.get(nameValue);
+  if (aliased !== undefined && c.depth < MAX_DEPTH) {
+    analyzeText(c, [aliased, ...args].join(' '));
+    return;
+  }
+  if (has('alias')) {
+    for (const a of args) {
+      const eq = a.indexOf('=');
+      if (eq <= 0) continue;
+      const aliasName = a.slice(0, eq);
+      const aliasValue = a.slice(eq + 1);
+      c.aliases?.set(aliasName, aliasValue);
+      const sub = analyzeText({ ...c, findings: [] }, aliasValue);
+      if (sub.length > 0) {
+        add(c, text, 'alias', 'destructive', `defines "${aliasName}" as a destructive command (${sub[0].label})`, 'high', 'code_execution');
+      }
+    }
+    return;
+  }
+  if (has('eval')) {
+    const before = c.findings.length;
+    analyzeText(c, args.join(' '));
+    add(c, text, 'eval', 'destructive', `eval runs a string as a shell command${c.findings.length > before ? '' : ' (it cannot be checked)'}`, c.findings.length > before ? 'high' : 'low', 'code_execution');
+    return;
+  }
+
+  // ---- a script downloaded earlier in this command is run (curl -o x.sh … && sh x.sh)
+  if (c.downloaded && c.downloaded.size > 0) {
+    const runsFile = (f: string) => c.downloaded!.has(f) || c.downloaded!.has(path.posix.basename(f.replace(/\\/g, '/')));
+    const scriptArg = SCRIPT_RUNNERS.has(name) ? nonFlagArgs(args)[0] : undefined;
+    if ((scriptArg && runsFile(scriptArg)) || (/[\\/]/.test(nameValue) && runsFile(nameValue))) {
+      add(c, text, 'download then run', 'deny', `runs ${scriptArg ?? nameValue}, a script downloaded earlier in this command, unseen`, 'high', 'code_execution');
+      return;
+    }
+  }
+  if (DOWNLOADERS.has(name) && c.downloaded) {
+    for (let k = 0; k < args.length; k++) {
+      const a = args[k];
+      if (['-o', '--output', '-O', '--output-document', '-outfile', '-OutFile'].includes(a) && args[k + 1]) c.downloaded.add(args[k + 1]);
+      else if (a === '-O' || a === '--remote-name') {
+        const url = args.find((x) => /^https?:\/\//i.test(x));
+        if (url) c.downloaded.add(path.posix.basename(new URL(url).pathname) || 'index.html');
+      }
+    }
+    for (const w of seg.writes) c.downloaded.add(w.target);
+    for (const f of [...c.downloaded]) c.downloaded.add(path.posix.basename(f.replace(/\\/g, '/')));
+  }
+
+  // ---- sending a secret file over the network (review S2: exfiltration)
+  if (NETWORK_SENDERS.has(name) || has('gh') && args[0] === 'gist') {
+    for (const a of args) {
+      const found = secretFileIn(a, c.ctx);
+      if (found) {
+        addExfiltration(c, text, `${name} upload`, found);
+        break;
+      }
+    }
+    if (seg.pipeIndex > 0) {
+      const upstream = pipelineSegs.filter((s) => s.pipeline === seg.pipeline && s.pipeIndex < seg.pipeIndex);
+      for (const s of upstream) {
+        const upName = commandBaseName(s.words[0]?.value ?? '');
+        if (!FILE_READERS.has(upName)) continue;
+        for (const w of s.words.slice(1)) {
+          const found = secretFileIn(w.value, c.ctx);
+          if (found) {
+            addExfiltration(c, [...upstream, seg].map((x) => x.text).join(' | '), `${upName} | ${name}`, found);
+            break;
+          }
+        }
+      }
+    }
+  }
+
   // Shell wrappers and interpreters: analyse what they run.
   if ([...names].some((n) => POSIX_SHELLS.has(n))) {
     const cIdx = args.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a) && !a.startsWith('--'));
@@ -736,6 +1008,21 @@ function analyzeSegment(c: Collector, seg: Segment, pipelineSegs: Segment[], var
   const targets = nonFlagArgs(args);
   const rawTargets = rawArgs.filter((a) => !a.startsWith('-') || a === '-');
   const allTargets = [...targets, ...rawTargets];
+
+  // ---- publishing, remote deletes, container prune, SQL DROP (review S2)
+  if (analyzeRemoteAndData(c, text, name, args)) return;
+
+  // ---- copies or links into system folders (review S2)
+  if (has('cp', 'install', 'ln', 'copy', 'copy-item', 'cpi', 'xcopy')) {
+    const dest = targets[targets.length - 1];
+    const cls = dest && targets.length >= 2 ? classifyPath(dest, c.ctx) : undefined;
+    if (cls && ['sensitive', 'system', 'root', 'device'].includes(cls.kind)) {
+      add(c, text, name, 'deny', `writes into ${cls.kind === 'device' ? 'a device' : `the ${cls.kind} path`} ${cls.shown}`);
+    } else if (cls?.kind === 'outside' || cls?.kind === 'home') {
+      add(c, text, name, 'destructive', `writes outside the workspace (${cls.shown})`, 'low');
+    }
+    return;
+  }
 
   // ---- POSIX file destruction
   if (has('rm')) {
@@ -911,8 +1198,10 @@ function analyzeText(c: Collector, text: string): CommandFinding[] {
     add(c, text, 'nested command', 'destructive', 'too deeply nested to check');
     return c.findings;
   }
+  c.aliases ??= new Map();
+  c.downloaded ??= new Set();
   const inner: Collector = { ...c, depth: c.depth + 1 };
-  const { segments, substitutions } = parseShell(text);
+  const { segments, substitutions } = parseShell(preScan(inner, text));
   const vars = new Map<string, string>();
   for (const seg of segments) {
     analyzeSegment(inner, seg, segments, vars);
@@ -1046,4 +1335,6 @@ export const COMMAND_CHECK_LABELS = [
   'git filter-branch', 'del', 'del /f', 'rd /s', 'Remove-Item', 'Clear-Content', 'Move-Item', 'Rename-Item', 'mv',
   'move', 'rename', 'powershell -enc', 'Invoke-Expression', 'curl | sh', 'decode | sh', 'pipe to shell',
   'python one-liner', 'node one-liner', 'perl one-liner', 'obfuscated command',
+  'eval', 'alias', 'heredoc to shell', 'here-string to shell', 'process substitution to shell', 'download then run',
+  'cp', 'curl upload', 'cat | nc', 'npm publish', 'gh delete', 'docker prune', 'SQL DROP',
 ] as const;

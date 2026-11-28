@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { detectDestructiveCommand } from '../ai/runner.js';
 import { analyzeCommand, checkHardSandboxViolation, getSandboxPolicy } from '../sandbox.js';
-import { BENIGN_TASKS, BYPASS_CASES } from './helpers/bypass-cases.js';
+import { BENIGN_TASKS, BYPASS_CASES, REVIEW_S2_CASES } from './helpers/bypass-cases.js';
 
 const EXPECTED_DENY = new Set(['redirect >', 'dd of=', 'powershell -enc', 'chmod 000', 'curl|sh', 'base64 decode pipe']);
 
@@ -21,6 +21,18 @@ describe('#7 parsed command check', () => {
       if (row.name === 'natural language') expect(row.verdict, row.name).toBe('ask');
       else if (EXPECTED_DENY.has(row.name)) expect(row.verdict, row.name).toBe('deny');
       else expect(row.verdict, row.name).toBe('ask_destructive');
+    }
+  });
+
+  it('review S2: the 13 commands labelled normal are now destructive or refused, with a risk category', () => {
+    for (const { cmd, category, deny } of REVIEW_S2_CASES) {
+      const a = analyzeCommand(cmd, { workspaceDir: '/tmp/dkg-ws', homeDir: '/home/u' });
+      expect(a.verdict, cmd).toBe(deny ? 'deny' : 'ask_destructive');
+      expect(a.findings.map((f) => f.category ?? 'data_loss'), cmd).toContain(category);
+    }
+    // ordinary relatives of those commands stay normal asks
+    for (const cmd of ['cp src/a.ts src/b.ts', 'curl -o out.json https://api.example/x', 'diff <(ls a) <(ls b)', 'docker ps', "sqlite3 db.sqlite 'SELECT 1'", 'gh pr list', "alias ll='ls -la'", 'npm run build', 'cat README.md | grep x', 'scp build.tar.gz host:/srv/']) {
+      expect(analyzeCommand(cmd, { workspaceDir: '/tmp/dkg-ws', homeDir: '/home/u' }).verdict, cmd).toBe('ask');
     }
   });
 
