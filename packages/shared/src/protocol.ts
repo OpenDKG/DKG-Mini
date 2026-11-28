@@ -109,11 +109,32 @@ export const OPENDKG_LINKS = {
   license: 'GPL-3.0',
 } as const;
 
+const DUE_AT_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+// A time must carry Z or a UTC offset, so the instant is never read in the machine's local zone.
+const DUE_AT_DATE_TIME =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+/**
+ * Returns the reminder instant as canonical UTC ISO-8601 (`YYYY-MM-DDTHH:mm:ss.sssZ`),
+ * or null when the text is not a readable ISO-8601 date with a zone.
+ */
+export function normalizeDueAt(raw: string): string | null {
+  const value = raw.trim();
+  if (!DUE_AT_DATE_ONLY.test(value) && !DUE_AT_DATE_TIME.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+const DueAtSchema = z.string().refine((value) => normalizeDueAt(value) !== null, {
+  message: 'dueAt must be an ISO-8601 date, with Z or a UTC offset when it has a time',
+});
+
 export const CreateItemRequestSchema = z.object({
   mode: WorkspaceModeSchema,
   title: z.string().min(1).max(200),
   body: z.string().default(''),
-  dueAt: z.string().optional(),
+  dueAt: DueAtSchema.optional(),
   recipient: RecipientRefSchema.optional(),
   recipients: z.array(RecipientRefSchema).optional(),
   targetAgent: AgentRuntimeSchema.optional(),
@@ -128,7 +149,7 @@ export type CreateItemRequest = z.infer<typeof CreateItemRequestSchema>;
 export const UpdateItemRequestSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   body: z.string().optional(),
-  dueAt: z.string().nullable().optional(),
+  dueAt: DueAtSchema.nullable().optional(),
   status: ItemStatusSchema.optional(),
   recipient: RecipientRefSchema.optional(),
   recipients: z.array(RecipientRefSchema).optional(),

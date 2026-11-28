@@ -68,7 +68,14 @@ import {
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
+  normalizeDueAt,
 } from '@dkg-mini/shared';
+
+/** Stored reminder times are canonical UTC. Unreadable values are not scheduled (stored as null). */
+function storedDueAt(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  return normalizeDueAt(value) ?? undefined;
+}
 import type { DaemonConfig } from './config.js';
 
 export type AccountConflictCode = 'HANDLE_TAKEN' | 'EMAIL_TAKEN';
@@ -586,6 +593,19 @@ export class DaemonStore {
     }
     if (!actorCols.some((c) => String(c.name) === 'blocked')) {
       this.db.exec(`ALTER TABLE actors ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;`);
+    }
+    this.canonicalizeStoredDueAts();
+  }
+
+  /** Rewrites readable reminder times to canonical UTC so text comparison in getDueReminders is valid. */
+  private canonicalizeStoredDueAts(): void {
+    const rows = this.db
+      .prepare(`SELECT id, due_at FROM items WHERE due_at IS NOT NULL`)
+      .all() as Array<{ id: string; due_at: string }>;
+    const update = this.db.prepare(`UPDATE items SET due_at = ? WHERE id = ?`);
+    for (const row of rows) {
+      const canonical = normalizeDueAt(row.due_at);
+      if (canonical && canonical !== row.due_at) update.run(canonical, row.id);
     }
   }
 
@@ -1805,7 +1825,7 @@ export class DaemonStore {
       mode: input.mode,
       title: input.title,
       body: input.body,
-      dueAt: input.dueAt,
+      dueAt: storedDueAt(input.dueAt),
       senderId: sender.actorId,
       senderHandle: sender.handle,
       senderKind: sender.kind,
@@ -2024,8 +2044,9 @@ export class DaemonStore {
 
     const input = UpdateItemRequestSchema.parse(rawInput);
     const now = nowIso();
-    const nextDueAt = input.dueAt === null ? undefined : (input.dueAt ?? existing.dueAt);
-    const dueAtChanged = input.dueAt !== undefined && input.dueAt !== existing.dueAt;
+    const nextDueAt =
+      input.dueAt === null ? undefined : storedDueAt(input.dueAt ?? existing.dueAt);
+    const dueAtChanged = input.dueAt !== undefined && nextDueAt !== existing.dueAt;
     const nextRecipient =
       input.recipient !== undefined ? this.resolveRecipient(input.recipient) : existing.recipient;
     const nextRecipients =
