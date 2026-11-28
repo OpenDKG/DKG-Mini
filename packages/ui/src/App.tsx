@@ -2994,21 +2994,18 @@ export function App() {
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      aria-label="Close application"
-                      title="Close Application"
-                      onClick={() => {
-                        if (inTauri) {
-                          void quitTauriApp();
-                        } else {
-                          collapseToPill();
-                        }
-                      }}
-                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-rose-400/50 hover:bg-rose-500/20 hover:text-rose-300"
-                    >
-                      <X size={13} />
-                    </button>
+                    {/* Desktop-only: in a browser tab the tab itself is the close control. */}
+                    {inTauri && (
+                      <button
+                        type="button"
+                        aria-label="Close application"
+                        title="Close Application"
+                        onClick={() => void quitTauriApp()}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-rose-400/50 hover:bg-rose-500/20 hover:text-rose-300"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
 
                     {/* Portaled Window Actions Dropdown */}
                     {typeof document !== 'undefined' &&
