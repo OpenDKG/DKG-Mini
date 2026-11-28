@@ -264,16 +264,28 @@ fn clamp_to_work_area(
     (x.clamp(wa_x, max_x), y.clamp(wa_y, max_y))
 }
 
-fn apply_window_geometry(
-    window: &WebviewWindow,
-    mode: &str,
-    dock_side: &str,
+/// Where the pill sits on screen: dock edge, snap state, vertical anchor and an optional free position.
+#[derive(Clone, Copy)]
+struct DockPlacement<'a> {
+    side: &'a str,
     snapped: bool,
     anchor_y_ratio: f64,
     custom_pos: Option<(i32, i32)>,
+}
+
+fn apply_window_geometry(
+    window: &WebviewWindow,
+    mode: &str,
+    dock: DockPlacement<'_>,
     pill_size: (f64, f64),
     state: Option<&AppState>,
 ) -> Result<(), String> {
+    let DockPlacement {
+        side: dock_side,
+        snapped,
+        anchor_y_ratio,
+        custom_pos,
+    } = dock;
     if mode == "hidden" {
         window
             .hide()
@@ -437,10 +449,12 @@ fn set_panel_expanded(
     apply_window_geometry(
         &window,
         &mode,
-        &side,
-        snapped,
-        anchor_y_ratio,
-        custom_pos,
+        DockPlacement {
+            side: &side,
+            snapped,
+            anchor_y_ratio,
+            custom_pos,
+        },
         pill_size,
         Some(&state),
     )
@@ -519,10 +533,12 @@ fn set_window_mode(
     apply_window_geometry(
         &window,
         &normalized_mode,
-        &active_side,
-        snapped,
-        anchor_y_ratio,
-        custom_pos,
+        DockPlacement {
+            side: &active_side,
+            snapped,
+            anchor_y_ratio,
+            custom_pos,
+        },
         pill_size,
         Some(&state),
     )
@@ -687,10 +703,12 @@ fn set_dock_side(
         apply_window_geometry(
             &window,
             &mode,
-            &normalized,
-            true,
-            anchor_y_ratio,
-            None,
+            DockPlacement {
+                side: &normalized,
+                snapped: true,
+                anchor_y_ratio,
+                custom_pos: None,
+            },
             pill_size,
             Some(&state),
         )?;
@@ -817,10 +835,12 @@ fn perform_snap_after_drag(
         apply_window_geometry(
             window,
             &mode,
-            &next_dock_side,
-            true,
-            anchor_y_ratio,
-            None,
+            DockPlacement {
+                side: &next_dock_side,
+                snapped: true,
+                anchor_y_ratio,
+                custom_pos: None,
+            },
             pill_size,
             Some(state),
         )?;
@@ -1283,10 +1303,12 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             let _ = apply_window_geometry(
                 &win,
                 &normalized,
-                &side,
-                snapped,
-                anchor_y_ratio,
-                custom_pos,
+                DockPlacement {
+                    side: &side,
+                    snapped,
+                    anchor_y_ratio,
+                    custom_pos,
+                },
                 pill_size,
                 Some(&state),
             );
@@ -1362,10 +1384,12 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
                 let _ = apply_window_geometry(
                     &win,
                     &mode,
-                    &normalized,
-                    true,
-                    anchor_y_ratio,
-                    None,
+                    DockPlacement {
+                        side: &normalized,
+                        snapped: true,
+                        anchor_y_ratio,
+                        custom_pos: None,
+                    },
                     pill_size,
                     Some(&state),
                 );
@@ -1438,10 +1462,12 @@ pub fn run() {
                 let _ = apply_window_geometry(
                     &main_win,
                     "pill",
-                    &persisted.dock_side,
-                    persisted.snapped,
-                    persisted.anchor_y_ratio,
-                    persisted.custom_pos,
+                    DockPlacement {
+                        side: &persisted.dock_side,
+                        snapped: persisted.snapped,
+                        anchor_y_ratio: persisted.anchor_y_ratio,
+                        custom_pos: persisted.custom_pos,
+                    },
                     (PILL_WIDTH, PILL_HEIGHT),
                     Some(&state),
                 );
