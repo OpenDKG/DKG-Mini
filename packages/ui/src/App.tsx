@@ -122,6 +122,7 @@ import {
   queueComposerSave,
   queueFormSave,
   readTextDraft,
+  removeDraftEntry,
   removePendingSave,
   subscribeDraft,
   usePendingSaves,
@@ -2055,6 +2056,7 @@ export function App() {
       return;
     }
     setItems((prev) => prev.filter((i) => i.id !== id));
+    removeDraftEntry('note:edits', id);
   };
 
   const handleAnchorVm = async (id: string) => {
