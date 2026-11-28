@@ -127,3 +127,62 @@ describe('#37 key account created with an email, end to end', () => {
     expect(result.self.email).toBeUndefined();
   });
 });
+
+describe('#115 handle check when the auth service cannot answer', () => {
+  const unanswered: Array<[string, typeof fetch]> = [
+    [
+      'is unreachable',
+      async () => {
+        throw new TypeError('fetch failed: ECONNREFUSED');
+      },
+    ],
+    [
+      'times out',
+      async () => {
+        throw new DOMException('The operation timed out', 'TimeoutError');
+      },
+    ],
+    ['returns an error status', async () => Response.json({ error: 'busy' }, { status: 503 })],
+    ['returns an unexpected body', async () => new Response('<html>captive portal</html>')],
+  ];
+
+  it.each(unanswered)('does not call a handle available when the service %s', async (_name, fetchFn) => {
+    const service = new OtpService({ store: newStore(), authServiceUrl: AUTH_URL, fetchFn });
+
+    const result = await service.checkHandle('zed');
+
+    expect(result).toMatchObject({ valid: true, available: false, checked: false, normalizedHandle: '@zed' });
+    expect(result.reason).toMatch(/cannot check right now/i);
+    expect(result.reason).toMatch(/needs a connection/i);
+  });
+
+  it('still reports a handle registered on this device as taken', async () => {
+    const store = newStore();
+    store.registerUserAccount({ handle: '@here', displayName: 'Here', email: 'h@example.test', emailVerified: true });
+    const service = new OtpService({ store, authServiceUrl: AUTH_URL, fetchFn: unanswered[0]![1] });
+
+    const result = await service.checkHandle('@here');
+
+    expect(result).toMatchObject({ valid: true, available: false, reason: 'Handle @here is already registered' });
+  });
+
+  it('puts a time limit on the request', async () => {
+    let signal: AbortSignal | null | undefined;
+    const service = new OtpService({
+      store: newStore(),
+      authServiceUrl: AUTH_URL,
+      fetchFn: async (_input, init) => {
+        signal = init?.signal;
+        return Response.json({ valid: true, available: true, normalizedHandle: '@zed' });
+      },
+    });
+
+    expect(await service.checkHandle('zed')).toEqual({ valid: true, available: true, normalizedHandle: '@zed' });
+    expect(signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('keeps answering from the local database when no auth service is configured', async () => {
+    const service = new OtpService({ store: newStore(), authServiceUrl: '' });
+    expect(await service.checkHandle('zed')).toEqual({ valid: true, available: true, normalizedHandle: '@zed' });
+  });
+});

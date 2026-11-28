@@ -34,6 +34,8 @@ export interface HandleCheckResult {
   available: boolean;
   normalizedHandle: string;
   reason?: string;
+  /** `false` when the auth service gave no answer, so availability is unknown. */
+  checked?: boolean;
 }
 
 export interface VerifyOtpResult {
@@ -85,6 +87,7 @@ const RemoteHandleCheckSchema = z.object({
 
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const HANDLE_CHECK_TIMEOUT_MS = 8_000;
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -448,11 +451,12 @@ export class OtpService {
       };
     }
 
+    let unanswered: string | undefined;
     if (this.authServiceUrl) {
       try {
         const res = await this.fetchFn(
           `${this.authServiceUrl}/v1/handles/check?handle=${encodeURIComponent(normalizedHandle)}`,
-          { method: 'GET' },
+          { method: 'GET', signal: AbortSignal.timeout(HANDLE_CHECK_TIMEOUT_MS) },
         );
         if (res.ok) {
           const payload = await res.json().catch(() => null);
@@ -460,13 +464,27 @@ export class OtpService {
           if (parsed.success) {
             return parsed.data;
           }
+          unanswered = 'sent an unexpected reply';
+        } else {
+          unanswered = `returned HTTP ${res.status}`;
         }
       } catch {
-        // Fall back to local DB check when auth service is unreachable
+        unanswered = 'could not be reached';
       }
     }
 
     const taken = Boolean(this.store.findRegisteredUserByHandle(normalizedHandle));
+    if (!taken && unanswered) {
+      // The local database cannot show that a handle is free. `available` stays boolean and
+      // false, so no client can read "unknown" as "available".
+      return {
+        valid: true,
+        available: false,
+        checked: false,
+        normalizedHandle,
+        reason: `Cannot check right now: the OpenDKG Auth service ${unanswered}. Creating an account needs a connection.`,
+      };
+    }
     return {
       valid: true,
       available: !taken,
