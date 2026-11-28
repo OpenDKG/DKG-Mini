@@ -8,85 +8,153 @@ import type { SandboxPolicy } from '@dkg-mini/shared';
 export const MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_CHARS = 64_000;
 
-export const ALLOWED_SANDBOX_CAPABILITIES = [
-  'read_staging',
-  'write_staging',
-  'read_workspace',
-  'run_tests',
-  'git_status',
-  'git_diff',
-] as const;
-
-export const FORBIDDEN_SANDBOX_OPERATIONS = [
-  'rm',
-  'del',
-  'erase',
-  'rmdir',
-  'rd',
-  'mv',
-  'move',
-  'ren',
-  'rename',
-  'Remove-Item',
-  'Move-Item',
-  'Rename-Item',
-  'format',
-  'mkfs',
-  'shutdown',
-  'reboot',
-  'git push --force',
-  'git reset --hard',
-] as const;
+export {
+  analyzeCommand,
+  inspectInstructionText,
+  COMMAND_CHECK_LABELS,
+  type CommandAnalysis,
+  type CommandFinding,
+  type CommandVerdict,
+} from './command-check.js';
+import { COMMAND_CHECK_LABELS, inspectInstructionText } from './command-check.js';
 
 export interface HardSandboxViolation {
   rule: string;
   reason: string;
 }
 
-const HARD_SANDBOX_PATTERNS: Array<{ rule: string; regex: RegExp }> = [
-  { rule: 'rm', regex: /\brm\b/i },
-  { rule: 'del', regex: /\bdel\b/i },
-  { rule: 'erase', regex: /\berase\b/i },
-  { rule: 'rmdir', regex: /\brmdir\b/i },
-  { rule: 'rd', regex: /(?:^|[;&|`\s])rd(?:\s+(?:\/[sq]|-|[a-z]:\\|\.|~|\/|\S+)|\s*$)/im },
-  { rule: 'mv', regex: /\bmv\b/i },
-  { rule: 'move', regex: /\bmove\b/i },
-  { rule: 'ren', regex: /\bren\b/i },
-  { rule: 'rename', regex: /\brename\b/i },
-  { rule: 'Remove-Item', regex: /\bRemove-Item\b/i },
-  { rule: 'Move-Item', regex: /\bMove-Item\b/i },
-  { rule: 'Rename-Item', regex: /\bRename-Item\b/i },
-  {
-    rule: 'format',
-    regex: /(?:^|[;&|`\s])format(?:\s+(?:[a-z]:|\/|disk|drive|volume|-)|\s*$)/im,
-  },
-  { rule: 'mkfs', regex: /\bmkfs(?:\.[a-z0-9]+)?\b/i },
-  { rule: 'shutdown', regex: /\bshutdown\b/i },
-  { rule: 'reboot', regex: /\breboot\b/i },
-  {
-    rule: 'git push --force',
-    regex: /\bgit\s+push\b[^\n;|&]*(?:--force-with-lease|--force|-f)(?=\s|$|[;&|])/i,
-  },
-  { rule: 'git reset --hard', regex: /\bgit\s+reset\b[^\n;|&]*--hard\b/i },
-];
-
 /**
- * Hard non-overridable sandbox policy check.
- * Any match fails the run immediately with SANDBOX_FORBIDDEN and cannot be approved.
+ * Kept for Blackbox Guard, which turns a hit into a non-overridable block.
+ * Before #8 this was a word list over any text ("rename", "move", "format",
+ * "del" ...). It now reports only command-shaped text that the command check
+ * would refuse even with approval (disk wipes, home/drive/system roots,
+ * downloaded or decoded scripts piped into a shell, shutdown). Ordinary words
+ * and ordinary destructive commands (`rm -rf dist`) do not hard-block; the
+ * runner asks for approval for those instead.
  */
 export function checkHardSandboxViolation(text: string): HardSandboxViolation | undefined {
   if (!text || !text.trim()) return undefined;
-  for (const pattern of HARD_SANDBOX_PATTERNS) {
-    if (pattern.regex.test(text)) {
-      return {
-        rule: pattern.rule,
-        reason: `Hard sandbox policy forbids '${pattern.rule}'`,
-      };
-    }
-  }
-  return undefined;
+  const hit = inspectInstructionText(text).find((f) => f.severity === 'deny');
+  if (!hit) return undefined;
+  return { rule: hit.label, reason: `Refused command (${hit.label}): ${hit.reason}` };
 }
 
+/**
+ * Capabilities an agent gets in a handoff run. These are enforced by the
+ * executor's permission rules that the runner sets for every OpenCode session
+ * (see `buildOpenCodePermissionRules` in `ai/opencode-driver.ts`):
+ * read-only tools run without asking, everything else asks the human.
+ */
+export const ALLOWED_SANDBOX_CAPABILITIES = [
+  'read_workspace',
+  'search_workspace',
+  'edit_workspace_with_approval',
+  'shell_with_approval',
+  'web_with_approval',
+  'read_staging',
+] as const;
+
+export class WorkspaceRootError extends Error {
+  public readonly status = 400;
+}
+
+export interface HandoffWorkspace {
+  /** Absolute, real path the agent works in. */
+  dir: string;
+  source: 'scratch' | 'root';
+  /** Human-readable note when the sender's repoPath was not used. */
+  note?: string;
+}
+
+function realDir(dir: string): string | undefined {
+  try {
+    const real = fs.realpathSync(dir);
+    return fs.statSync(real).isDirectory() ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isSameOrInside(parent: string, candidate: string): boolean {
+  const rel = path.relative(parent, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Validates one receiver-chosen workspace root. Refuses filesystem and drive
+ * roots, the home directory itself and system folders, because a root there
+ * would hand the agent the whole account again.
+ */
+export function validateWorkspaceRoot(root: string): string {
+  if (!path.isAbsolute(root)) throw new WorkspaceRootError(`Workspace root must be an absolute path: ${root}`);
+  const real = realDir(root);
+  if (!real) throw new WorkspaceRootError(`Workspace root does not exist or is not a directory: ${root}`);
+  const home = realDir(os.homedir()) ?? os.homedir();
+  const parsed = path.parse(real);
+  if (real === parsed.root) throw new WorkspaceRootError(`A filesystem or drive root cannot be a workspace root: ${root}`);
+  if (real === home) throw new WorkspaceRootError(`Your home directory itself cannot be a workspace root; pick a project folder: ${root}`);
+  const systemDirs = process.platform === 'win32'
+    ? [process.env.SystemRoot ?? 'C:\\Windows', process.env.ProgramFiles ?? 'C:\\Program Files', process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)']
+    : ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/sbin', '/sys', '/usr', '/var', '/System', '/Library'];
+  for (const dir of systemDirs) {
+    if (dir && isSameOrInside(path.resolve(dir), real) && !real.startsWith('/var/folders/') && !real.startsWith('/var/tmp/')) {
+      throw new WorkspaceRootError(`System folders cannot be workspace roots: ${root}`);
+    }
+  }
+  return real;
+}
+
+/** The per-handoff scratch directory used when no receiver workspace root applies. */
+export function getHandoffScratchDir(dataDir: string, itemId: string): string {
+  const safeId = itemId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'handoff';
+  return path.join(resolveBaseDataDir(dataDir), 'handoff-workspaces', safeId);
+}
+
+/**
+ * Chooses the agent's working directory (#7). The sender's `repoPath` is only
+ * a hint: it is used when it resolves (after following symlinks) inside one of
+ * the receiver's workspace roots. Otherwise the agent gets an empty per-handoff
+ * scratch directory under the daemon's data directory.
+ */
+export function resolveHandoffWorkspace(input: {
+  dataDir: string;
+  itemId: string;
+  repoPath?: string;
+  workspaceRoots: string[];
+}): HandoffWorkspace {
+  const roots = input.workspaceRoots
+    .map((r) => {
+      try {
+        return validateWorkspaceRoot(r);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((r): r is string => Boolean(r));
+  const requested = input.repoPath?.trim();
+  if (requested) {
+    for (const root of roots) {
+      const candidate = path.isAbsolute(requested) ? requested : path.join(root, requested);
+      const real = realDir(candidate);
+      if (real && isSameOrInside(root, real)) {
+        return { dir: real, source: 'root' };
+      }
+    }
+  }
+  const scratch = getHandoffScratchDir(input.dataDir, input.itemId);
+  fs.mkdirSync(scratch, { recursive: true });
+  const dir = realDir(scratch) ?? scratch;
+  if (requested) {
+    return {
+      dir,
+      source: 'scratch',
+      note: roots.length
+        ? `The sender asked for "${requested}", which is not inside your workspace roots; using an empty scratch folder instead.`
+        : `The sender asked for "${requested}"; it was ignored because you have not set any workspace roots. Using an empty scratch folder.`,
+    };
+  }
+  return { dir, source: 'scratch' };
+}
 function resolveBaseDataDir(dataDir: string): string {
   if (dataDir === ':memory:') {
     return path.join(os.tmpdir(), 'dkg-mini-memory');
@@ -104,11 +172,47 @@ export function ensureStagingDir(dataDir: string): string {
   return stagingDir;
 }
 
+/** The protection layers that the runner really enforces, in plain words. */
+export const HANDOFF_PROTECTION_LAYERS = [
+  {
+    id: 'receiver_policy',
+    title: 'Your approval decides',
+    guarantee:
+      'Handoffs from other machines wait for your approval before anything runs, unless you marked that contact trusted with auto-accept. The sender cannot turn approval off.',
+  },
+  {
+    id: 'workspace',
+    title: 'Working folder you chose',
+    guarantee:
+      "The agent starts in an empty scratch folder or in one of your workspace roots. A sender's path is used only inside your roots. OpenCode is told to refuse files outside that folder.",
+  },
+  {
+    id: 'executor_permissions',
+    title: 'Every shell, edit and web step asks you',
+    guarantee:
+      'OpenCode sessions get permission rules that make each shell command, file edit and web request wait for your approval in DKG Mini. Read-only tools run without asking.',
+  },
+  {
+    id: 'command_check',
+    title: 'Command check (last line)',
+    guarantee:
+      'Each real command the agent proposes is parsed and labelled. Disk wipes, home or drive roots, shutdowns and downloaded or encoded scripts piped into a shell are refused even if approved; other destructive commands are marked before you approve.',
+  },
+  {
+    id: 'limits',
+    title: 'Step limit, timeout and circuit breaker',
+    guarantee:
+      'The run is stopped and OpenCode is told to abort when the agent exceeds maxSteps, a step exceeds stepTimeoutMs, or the same error repeats 3 times.',
+  },
+] as const;
+
 export function getSandboxPolicy(dataDir: string): SandboxPolicy {
   return {
     allowedCapabilities: [...ALLOWED_SANDBOX_CAPABILITIES],
-    forbiddenOperations: [...FORBIDDEN_SANDBOX_OPERATIONS],
+    forbiddenOperations: [...COMMAND_CHECK_LABELS],
     stagingDir: getStagingDir(dataDir),
+    layers: HANDOFF_PROTECTION_LAYERS.map((l) => ({ ...l })),
+    osIsolation: false,
   };
 }
 
