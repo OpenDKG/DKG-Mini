@@ -69,7 +69,13 @@ import {
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
+import {
+  generateSwmEncryptionKeypair,
+  generateSwmSigningKeypair,
+  type SwmKeypair,
+} from '@dkg-mini/shared/crypto';
 import type { DaemonConfig } from './config.js';
+import { LocalSecretVault } from './vault.js';
 
 export type AccountConflictCode = 'HANDLE_TAKEN' | 'EMAIL_TAKEN';
 
@@ -227,6 +233,12 @@ function mapRowToActor(row: RawRow): ActorIdentity {
         : undefined,
     dkgPeerId:
       typeof row.dkg_peer_id === 'string' && row.dkg_peer_id ? row.dkg_peer_id : undefined,
+    swmPublicKey:
+      typeof row.swm_public_key === 'string' && row.swm_public_key ? row.swm_public_key : undefined,
+    swmEncPublicKey:
+      typeof row.swm_enc_public_key === 'string' && row.swm_enc_public_key
+        ? row.swm_enc_public_key
+        : undefined,
     capabilities: parseJson<string[]>(row.capabilities_json) ?? [],
     trustLevel: String(row.trust_level),
     autoAcceptHandoffs: Number(row.auto_accept_handoffs ?? 0) === 1,
@@ -316,8 +328,10 @@ function mapRowToHandoffRun(row: RawRow): HandoffRun {
 export class DaemonStore {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
+  private readonly vault: LocalSecretVault;
 
   constructor(dataDirOrMemory: string) {
+    this.vault = new LocalSecretVault(dataDirOrMemory);
     if (dataDirOrMemory === ':memory:') {
       this.dbPath = ':memory:';
     } else {
@@ -614,7 +628,43 @@ export class DaemonStore {
     if (!actorCols.some((c) => String(c.name) === 'blocked')) {
       this.db.exec(`ALTER TABLE actors ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;`);
     }
+    if (!actorCols.some((c) => String(c.name) === 'swm_public_key')) {
+      this.db.exec(`ALTER TABLE actors ADD COLUMN swm_public_key TEXT;`);
+    }
+    if (!actorCols.some((c) => String(c.name) === 'swm_enc_public_key')) {
+      this.db.exec(`ALTER TABLE actors ADD COLUMN swm_enc_public_key TEXT;`);
+    }
     this.migrateSyncQueue();
+    this.migrateSwmSecurity();
+  }
+
+  /** Creates SWM v2 actor keys, peer key pinning, and sender replay-window tables (#17, #18, #83). */
+  private migrateSwmSecurity(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS actor_keys (
+        actor_id TEXT PRIMARY KEY,
+        sign_public_key TEXT NOT NULL,
+        sign_private_key_pkcs8 TEXT NOT NULL,
+        enc_public_key TEXT NOT NULL,
+        enc_private_key_pkcs8 TEXT NOT NULL,
+        next_seq INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS swm_peer_keys (
+        actor_id TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS swm_sender_replay (
+        sender_public_key TEXT PRIMARY KEY,
+        max_seq INTEGER NOT NULL DEFAULT 0,
+        bitmap_json TEXT NOT NULL DEFAULT '[]',
+        recent_nonces_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+    `);
   }
 
   /** Adds ordering, dead-letter state, backoff and coalescing columns to `sync_queue`. */
@@ -734,6 +784,17 @@ export class DaemonStore {
   // Identity & Contacts
   // ---------------------------------------------------------------------------
 
+  private ensureAndMapSelfActor(row: RawRow): ActorIdentity {
+    if (!row.swm_public_key || !row.swm_enc_public_key) {
+      this.ensureActorSwmKeys(String(row.actor_id));
+      const refreshed = this.db
+        .prepare(`SELECT * FROM actors WHERE actor_id = ? LIMIT 1`)
+        .get(String(row.actor_id)) as RawRow;
+      return mapRowToActor(refreshed);
+    }
+    return mapRowToActor(row);
+  }
+
   public getSelfIdentity(): ActorIdentity {
     const activeUserId =
       this.getSetting('session_logged_out') !== '1'
@@ -748,7 +809,7 @@ export class DaemonStore {
           .prepare(`SELECT * FROM actors WHERE actor_id = ? LIMIT 1`)
           .get(String(userRow.actor_id)) as RawRow | undefined;
         if (actorRow) {
-          return mapRowToActor(actorRow);
+          return this.ensureAndMapSelfActor(actorRow);
         }
       }
     }
@@ -765,10 +826,12 @@ export class DaemonStore {
           `SELECT * FROM actors WHERE kind = 'human' ORDER BY is_self DESC, created_at ASC LIMIT 1`,
         )
         .get() as RawRow | undefined;
-      if (fallback) return mapRowToActor(fallback);
+      if (fallback) {
+        return this.ensureAndMapSelfActor(fallback);
+      }
       return this.getSelfIdentity();
     }
-    return mapRowToActor(row);
+    return this.ensureAndMapSelfActor(row);
   }
 
   public listLocalAgents(): ActorIdentity[] {
@@ -777,7 +840,17 @@ export class DaemonStore {
         `SELECT * FROM actors WHERE kind = 'agent' AND is_self = 1 ORDER BY created_at ASC`,
       )
       .all() as RawRow[];
-    return rows.map(mapRowToActor);
+    for (const row of rows) {
+      if (!row.swm_public_key || !row.swm_enc_public_key) {
+        this.ensureActorSwmKeys(String(row.actor_id));
+      }
+    }
+    const refreshed = this.db
+      .prepare(
+        `SELECT * FROM actors WHERE kind = 'agent' AND is_self = 1 ORDER BY created_at ASC`,
+      )
+      .all() as RawRow[];
+    return refreshed.map(mapRowToActor);
   }
 
   public updateSelfIdentity(input: {
@@ -1377,6 +1450,7 @@ export class DaemonStore {
         now,
       );
 
+    this.ensureActorSwmKeys(actorId);
     return this.getActorById(actorId)!;
   }
 
@@ -1410,9 +1484,9 @@ export class DaemonStore {
       .prepare(
         `INSERT INTO actors (
           actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
-          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          dkg_peer_id, swm_public_key, swm_enc_public_key, capabilities_json, trust_level, auto_accept_handoffs, is_self,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         actorId,
@@ -1422,6 +1496,8 @@ export class DaemonStore {
         input.email?.trim().toLowerCase() || null,
         input.agentRuntime ?? null,
         input.dkgPeerId?.trim() || null,
+        input.swmPublicKey?.trim() || null,
+        input.swmEncPublicKey?.trim() || null,
         JSON.stringify(input.capabilities),
         input.trustLevel,
         input.autoAcceptHandoffs ? 1 : 0,
@@ -1460,9 +1536,9 @@ export class DaemonStore {
       .prepare(
         `INSERT INTO actors (
           actor_id, kind, handle, display_name, email, email_verified, owner_actor_id, agent_runtime,
-          dkg_peer_id, capabilities_json, trust_level, auto_accept_handoffs, is_self,
+          dkg_peer_id, swm_public_key, swm_enc_public_key, capabilities_json, trust_level, auto_accept_handoffs, is_self,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(actor_id) DO UPDATE SET
           kind = excluded.kind,
           handle = excluded.handle,
@@ -1471,6 +1547,8 @@ export class DaemonStore {
           email_verified = excluded.email_verified,
           agent_runtime = excluded.agent_runtime,
           dkg_peer_id = excluded.dkg_peer_id,
+          swm_public_key = COALESCE(excluded.swm_public_key, actors.swm_public_key),
+          swm_enc_public_key = COALESCE(excluded.swm_enc_public_key, actors.swm_enc_public_key),
           capabilities_json = excluded.capabilities_json,
           trust_level = excluded.trust_level,
           auto_accept_handoffs = excluded.auto_accept_handoffs,
@@ -1485,6 +1563,8 @@ export class DaemonStore {
         payload.emailVerified ? 1 : 0,
         payload.agentRuntime ?? null,
         payload.dkgPeerId ?? null,
+        payload.swmPublicKey ?? null,
+        payload.swmEncPublicKey ?? null,
         JSON.stringify(payload.capabilities),
         trustLevel,
         autoAccept ? 1 : 0,
@@ -1705,6 +1785,19 @@ export class DaemonStore {
     return row ? mapRowToTeam(row) : undefined;
   }
 
+  public findTeamByIdOrHandle(idOrHandle: string): TeamGroup | undefined {
+    const trimmed = idOrHandle.trim();
+    if (!trimmed) return undefined;
+    const byId = this.getTeamById(trimmed);
+    if (byId) return byId;
+    const lower = trimmed.toLowerCase();
+    return this.listTeams().find((t) => {
+      const nameLower = t.name.trim().toLowerCase();
+      const slug = `@${nameLower.replace(/\s+/g, '-')}`;
+      return nameLower === lower || slug === lower;
+    });
+  }
+
   public createTeam(rawInput: CreateTeamRequest): TeamGroup {
     const input = CreateTeamRequestSchema.parse(rawInput);
     const id = `team_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -1873,12 +1966,49 @@ export class DaemonStore {
     return item;
   }
 
-  public upsertExternalItem(itemInput: WorkspaceItem): { item: WorkspaceItem; created: boolean } {
-    const item = WorkspaceItemSchema.parse(itemInput);
+  public upsertExternalItem(
+    itemInput: WorkspaceItem,
+    options: { role?: 'author' | 'recipient' } = {},
+  ): { item: WorkspaceItem; created: boolean; rejected?: string } {
+    const parsed = WorkspaceItemSchema.parse(itemInput);
+    // Remote items can never claim local VM confirmation or non-SWM visibility on import.
+    const item: WorkspaceItem = {
+      ...parsed,
+      visibility: 'team_swm',
+      dkgUal: undefined,
+      swmSynced: true,
+    };
     const existing = this.getItemById(item.id);
     if (!existing) {
       this.insertItemRecord(item);
       return { item, created: true };
+    }
+
+    const existingMs = Date.parse(existing.updatedAt);
+    const incomingMs = Date.parse(item.updatedAt);
+    if (!Number.isFinite(incomingMs) || (Number.isFinite(existingMs) && incomingMs <= existingMs)) {
+      return { item: existing, created: false, rejected: 'stale_or_equal_timestamp' };
+    }
+
+    const role = options.role ?? 'author';
+    const nextChecklist = this.mergeChecklistUpdates(existing.checklist, item.checklist);
+
+    if (role === 'recipient') {
+      // Addressed recipients can only advance status or merge checklist steps, never alter
+      // the author, title, body, handoff instructions, or recipient list (#83).
+      this.db
+        .prepare(
+          `UPDATE items SET
+            checklist_json = ?, status = ?, swm_synced = 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextChecklist ? JSON.stringify(nextChecklist) : null,
+          item.status,
+          item.updatedAt,
+          item.id,
+        );
+      return { item: this.getItemById(item.id)!, created: false };
     }
 
     const isStatusReplyToOriginalSender =
@@ -1888,8 +2018,6 @@ export class DaemonStore {
     const nextRecipient = isStatusReplyToOriginalSender ? existing.recipient : item.recipient;
     // Keep recipients intact: an inbound update without a recipient list must not wipe the stored one.
     const nextRecipients = item.recipients ?? existing.recipients;
-    // Preserve newly checked checklist updates from either side of the SWM sync.
-    const nextChecklist = this.mergeChecklistUpdates(existing.checklist, item.checklist);
 
     this.db
       .prepare(
@@ -1913,9 +2041,9 @@ export class DaemonStore {
         item.handoff ? JSON.stringify(item.handoff) : null,
         item.attachments ? JSON.stringify(item.attachments) : null,
         item.status,
-        item.visibility,
-        item.dkgUal ?? null,
-        item.swmSynced ? 1 : 0,
+        existing.visibility === 'verifiable_vm' ? 'verifiable_vm' : 'team_swm',
+        existing.dkgUal ?? null,
+        1,
         item.updatedAt,
         item.id,
       );
@@ -2069,7 +2197,12 @@ export class DaemonStore {
     if (!existing) return undefined;
 
     const input = UpdateItemRequestSchema.parse(rawInput);
-    const now = nowIso();
+    const existingMs = Date.parse(existing.updatedAt);
+    const nowMs = Date.now();
+    const now =
+      Number.isFinite(existingMs) && nowMs <= existingMs
+        ? new Date(existingMs + 1).toISOString()
+        : new Date(nowMs).toISOString();
     const nextDueAt = input.dueAt === null ? undefined : (input.dueAt ?? existing.dueAt);
     const dueAtChanged = input.dueAt !== undefined && input.dueAt !== existing.dueAt;
     const nextRecipient =
@@ -2562,6 +2695,178 @@ export class DaemonStore {
     this.db
       .prepare(`INSERT OR IGNORE INTO seen_swm_packets (packet_id, received_at) VALUES (?, ?)`)
       .run(packetId, nowIso());
+  }
+
+  // ---------------------------------------------------------------------------
+  // SWM v2 Identity Keys, Peer Pinning, Replay Window & Encrypted Settings
+  // ---------------------------------------------------------------------------
+
+  public ensureActorSwmKeys(actorId: string): { signPublicKey: string; encPublicKey: string } {
+    const existing = this.db
+      .prepare(`SELECT sign_public_key, enc_public_key FROM actor_keys WHERE actor_id = ?`)
+      .get(actorId) as RawRow | undefined;
+    if (existing?.sign_public_key && existing?.enc_public_key) {
+      const signPub = String(existing.sign_public_key);
+      const encPub = String(existing.enc_public_key);
+      this.db
+        .prepare(
+          `UPDATE actors SET swm_public_key = COALESCE(swm_public_key, ?), swm_enc_public_key = COALESCE(swm_enc_public_key, ?) WHERE actor_id = ?`,
+        )
+        .run(signPub, encPub, actorId);
+      return { signPublicKey: signPub, encPublicKey: encPub };
+    }
+    const signPair = generateSwmSigningKeypair();
+    const encPair = generateSwmEncryptionKeypair();
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO actor_keys (
+          actor_id, sign_public_key, sign_private_key_pkcs8, enc_public_key, enc_private_key_pkcs8, next_seq, created_at
+        ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        actorId,
+        signPair.publicKeyB64,
+        this.vault.encrypt(signPair.privateKeyPkcs8B64),
+        encPair.publicKeyB64,
+        this.vault.encrypt(encPair.privateKeyPkcs8B64),
+        now,
+      );
+    const row = this.db
+      .prepare(`SELECT sign_public_key, enc_public_key FROM actor_keys WHERE actor_id = ?`)
+      .get(actorId) as RawRow;
+    const signPub = String(row.sign_public_key);
+    const encPub = String(row.enc_public_key);
+    this.db
+      .prepare(`UPDATE actors SET swm_public_key = ?, swm_enc_public_key = ? WHERE actor_id = ?`)
+      .run(signPub, encPub, actorId);
+    return { signPublicKey: signPub, encPublicKey: encPub };
+  }
+
+  public getActorSwmSigningKey(actorId: string): SwmKeypair {
+    this.ensureActorSwmKeys(actorId);
+    const row = this.db
+      .prepare(`SELECT sign_public_key, sign_private_key_pkcs8 FROM actor_keys WHERE actor_id = ?`)
+      .get(actorId) as RawRow;
+    return {
+      publicKeyB64: String(row.sign_public_key),
+      privateKeyPkcs8B64: this.vault.decrypt(String(row.sign_private_key_pkcs8)),
+    };
+  }
+
+  public getActorSwmEncryptionPrivateKey(actorId: string): string | undefined {
+    this.ensureActorSwmKeys(actorId);
+    const row = this.db
+      .prepare(`SELECT enc_private_key_pkcs8 FROM actor_keys WHERE actor_id = ?`)
+      .get(actorId) as RawRow | undefined;
+    if (!row?.enc_private_key_pkcs8) return undefined;
+    return this.vault.decrypt(String(row.enc_private_key_pkcs8));
+  }
+
+  public nextSwmSenderSeq(actorId: string): number {
+    this.ensureActorSwmKeys(actorId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`UPDATE actor_keys SET next_seq = next_seq + 1 WHERE actor_id = ?`)
+        .run(actorId);
+      const row = this.db
+        .prepare(`SELECT next_seq FROM actor_keys WHERE actor_id = ?`)
+        .get(actorId) as RawRow;
+      this.db.exec('COMMIT');
+      return Number(row.next_seq);
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public getSwmPeerKey(actorId: string): string | undefined {
+    const row = this.db
+      .prepare(`SELECT public_key FROM swm_peer_keys WHERE actor_id = ?`)
+      .get(actorId) as RawRow | undefined;
+    return typeof row?.public_key === 'string' ? row.public_key : undefined;
+  }
+
+  public pinSwmPeerKey(actorId: string, publicKey: string): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO swm_peer_keys (actor_id, public_key, first_seen_at) VALUES (?, ?, ?)`,
+      )
+      .run(actorId, publicKey, nowIso());
+  }
+
+  /** Checks whether `(senderPublicKey, seq, nonce)` is fresh within the 256-slot sliding window. */
+  public checkSwmReplay(senderPublicKey: string, seq: number, nonce: string): boolean {
+    if (!Number.isInteger(seq) || seq < 1) return false;
+    const row = this.db
+      .prepare(`SELECT max_seq, bitmap_json, recent_nonces_json FROM swm_sender_replay WHERE sender_public_key = ?`)
+      .get(senderPublicKey) as RawRow | undefined;
+    if (!row) return true;
+    const recentNonces = parseJson<string[]>(row.recent_nonces_json) ?? [];
+    if (recentNonces.includes(nonce)) return false;
+    const maxSeq = Number(row.max_seq ?? 0);
+    if (seq > maxSeq) return true;
+    if (maxSeq - seq >= 256) return false;
+    const seenOffsets = new Set<number>(parseJson<number[]>(row.bitmap_json) ?? []);
+    return !seenOffsets.has(maxSeq - seq);
+  }
+
+  public recordSwmReplay(senderPublicKey: string, seq: number, nonce: string): void {
+    const row = this.db
+      .prepare(`SELECT max_seq, bitmap_json, recent_nonces_json FROM swm_sender_replay WHERE sender_public_key = ?`)
+      .get(senderPublicKey) as RawRow | undefined;
+    const prevMax = Number(row?.max_seq ?? 0);
+    const prevOffsets = parseJson<number[]>(row?.bitmap_json) ?? [];
+    const prevNonces = parseJson<string[]>(row?.recent_nonces_json) ?? [];
+
+    let nextMax = prevMax;
+    let nextOffsets: number[];
+    if (seq > prevMax) {
+      const shift = seq - prevMax;
+      nextMax = seq;
+      nextOffsets = [
+        0,
+        ...prevOffsets.map((off) => off + shift).filter((off) => off > 0 && off < 256),
+      ];
+    } else {
+      const set = new Set(prevOffsets);
+      const off = prevMax - seq;
+      if (off >= 0 && off < 256) set.add(off);
+      nextOffsets = Array.from(set).sort((a, b) => a - b);
+    }
+    const nextNonces = [...prevNonces.filter((n) => n !== nonce), nonce].slice(-512);
+    this.db
+      .prepare(
+        `INSERT INTO swm_sender_replay (sender_public_key, max_seq, bitmap_json, recent_nonces_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(sender_public_key) DO UPDATE SET
+           max_seq = excluded.max_seq,
+           bitmap_json = excluded.bitmap_json,
+           recent_nonces_json = excluded.recent_nonces_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        senderPublicKey,
+        nextMax,
+        JSON.stringify(nextOffsets),
+        JSON.stringify(nextNonces),
+        nowIso(),
+      );
+  }
+
+  public getEncryptedSetting(key: string): string | undefined {
+    const raw = this.getSetting(key);
+    if (!raw) return undefined;
+    try {
+      return this.vault.decrypt(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  public setEncryptedSetting(key: string, plaintext: string): void {
+    this.setSetting(key, this.vault.encrypt(plaintext));
   }
 
   // ---------------------------------------------------------------------------

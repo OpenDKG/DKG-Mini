@@ -24,7 +24,7 @@ export const SWM_PREDICATES = {
   sentAt: 'urn:dkg-mini:swm#sentAt',
   format: 'urn:dkg-mini:swm#format',
 } as const;
-export const SWM_PACKET_FORMAT_V1 = 'dkg-mini-swm/1';
+export const SWM_PACKET_FORMAT_V2 = 'dkg-mini-swm/2';
 
 /** Encodes a JS string as an N-Triples quoted literal (plain `xsd:string`). */
 export function rdfLiteral(value: string): string {
@@ -123,7 +123,7 @@ export function buildSwmPacketQuads(input: {
     q(s, SWM_PREDICATES.envelope, rdfLiteral(input.envelope)),
     q(s, SWM_PREDICATES.packetId, rdfLiteral(input.packetId)),
     q(s, SWM_PREDICATES.sentAt, rdfLiteral(input.sentAt)),
-    q(s, SWM_PREDICATES.format, rdfLiteral(SWM_PACKET_FORMAT_V1)),
+    q(s, SWM_PREDICATES.format, rdfLiteral(SWM_PACKET_FORMAT_V2)),
   ];
 }
 
