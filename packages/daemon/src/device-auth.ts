@@ -25,6 +25,8 @@ const PAIRED_DEVICES_SETTING = 'paired_devices_v1';
 const PAIRING_CODE_TTL_MS = 5 * 60_000;
 const PAIRING_CODE_MAX_FAILURES = 5;
 const PAIRING_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I/L
+const WS_TICKET_TTL_MS = 30_000;
+const WS_TICKET_MAX_OUTSTANDING = 256;
 
 function newSecret(bytes = 32): string {
   return crypto.randomBytes(bytes).toString('base64url');
@@ -195,6 +197,7 @@ export class DeviceAuth {
   private readonly installToken: string;
   private readonly now: () => number;
   private pairing: { code: string; expiresAt: number; failures: number } | null = null;
+  private readonly wsTickets = new Map<string, { expiresAt: number; principal: AuthPrincipal }>();
 
   constructor(options: DeviceAuthOptions) {
     this.store = options.store;
@@ -218,6 +221,35 @@ export class DeviceAuth {
     const header = req.headers.authorization;
     if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
     return this.authenticateToken(header.slice('Bearer '.length));
+  }
+
+  /**
+   * WebSocket tickets (#24): browsers cannot send headers on a WebSocket, so instead of a
+   * long-lived token in the URL they POST (with the bearer token) for a one-time ticket that
+   * is valid for 30 seconds and put that in `?ticket=`.
+   */
+  public issueWsTicket(principal: AuthPrincipal): { ticket: string; expiresAt: string } {
+    const t = this.now();
+    for (const [k, v] of this.wsTickets) if (v.expiresAt < t) this.wsTickets.delete(k);
+    while (this.wsTickets.size >= WS_TICKET_MAX_OUTSTANDING) {
+      const oldest = this.wsTickets.keys().next().value as string;
+      this.wsTickets.delete(oldest);
+    }
+    const ticket = newSecret(24);
+    const expiresAt = t + WS_TICKET_TTL_MS;
+    this.wsTickets.set(ticket, { expiresAt, principal });
+    return { ticket, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  /** Single use: the ticket is deleted on the first attempt, valid or not. */
+  public redeemWsTicket(ticket: string | null | undefined): AuthPrincipal | null {
+    if (!ticket) return null;
+    const entry = this.wsTickets.get(ticket);
+    if (!entry) return null;
+    this.wsTickets.delete(ticket);
+    if (entry.expiresAt < this.now()) return null;
+    if (entry.principal.kind === 'device' && !this.isDeviceActive(entry.principal.deviceId)) return null;
+    return entry.principal;
   }
 
   public isDeviceActive(deviceId: string): boolean {
@@ -295,6 +327,9 @@ export class DeviceAuth {
     const next = all.filter((d) => d.id !== id);
     if (next.length === all.length) return false;
     this.save(next);
+    for (const [k, v] of this.wsTickets) {
+      if (v.principal.kind === 'device' && v.principal.deviceId === id) this.wsTickets.delete(k);
+    }
     return true;
   }
 

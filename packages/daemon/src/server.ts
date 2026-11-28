@@ -618,6 +618,11 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/ws/ticket') {
+        sendJson(res, 201, deviceAuth.issueWsTicket(principal));
+        return;
+      }
+
       // -----------------------------------------------------------------------
       // Device pairing management (install token only)
       // -----------------------------------------------------------------------
@@ -643,6 +648,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         if (method === 'DELETE' && deviceMatch) {
           const id = decodeURIComponent(deviceMatch[1]!);
           if (!deviceAuth.revokeDevice(id)) throw new HttpError(404, `Device ${id} not found`);
+          wsHub.closeTagged(`device:${id}`);
           sendJson(res, 200, { revoked: true, id });
           return;
         }
@@ -1861,17 +1867,21 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       socket.destroy();
       return;
     }
-    // Browsers cannot set headers on a WebSocket, so the UI still passes ?token= here until
-    // #24 replaces it with a one-time ticket. Non-browser clients send Authorization.
+    // Non-browser clients send Authorization; browsers, which cannot set headers on a
+    // WebSocket, use a one-time ticket from POST /api/ws/ticket. A long-lived token is never
+    // accepted in the URL, where proxies, tunnels and browser history would keep it (#24).
     const wsPrincipal =
-      deviceAuth.authenticateRequest(req) ??
-      deviceAuth.authenticateToken(url.searchParams.get('token'));
+      deviceAuth.authenticateRequest(req) ?? deviceAuth.redeemWsTicket(url.searchParams.get('ticket'));
     if (!wsPrincipal) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
     }
-    wsHub.handleUpgrade(req, socket);
+    wsHub.handleUpgrade(
+      req,
+      socket,
+      wsPrincipal.kind === 'device' ? `device:${wsPrincipal.deviceId}` : 'install',
+    );
   });
 
   const listen = async (): Promise<{ host: string; port: number }> => {

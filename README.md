@@ -225,6 +225,8 @@ Every `/api/*` request, `/mcp` and `/ws` need `Authorization: Bearer <token>`. O
 - the per-install token: `DEVICE_BEARER_TOKEN` if set, otherwise `<data dir>/device-token`, which is created on first start with mode 0600 and also written to `<data dir>/connection.json`;
 - a device token issued by pairing.
 
+Browsers cannot send headers on a WebSocket. They call `POST /api/ws/ticket` with the bearer token and open `/ws?ticket=<ticket>`; a ticket is single-use and valid for 30 seconds. Non-browser clients send `Authorization` on the upgrade. A token in `?token=` is refused.
+
 Requests must also come from an allowed `Host` (loopback, the bound address, `DAEMON_ALLOWED_HOSTS` or a paired host) and, from a browser, an allowed `Origin` (the Tauri webview, the Vite dev server, `DAEMON_ALLOWED_ORIGINS` or a paired origin). Bodies must be `application/json`.
 
 | Group | Method & Path | Description |
@@ -265,7 +267,8 @@ Requests must also come from an allowed `Host` (loopback, the bound address, `DA
 | **DKG V10** | `GET /api/dkg/status` | Connection state, `peerId`, `contextGraphId`, and `queuedSyncCount` |
 | | `POST /api/dkg/sync` | Flush offline `sync_queue` and poll SWM subgraphs |
 | **Settings** | `GET /api/settings` / `PUT /api/settings` | Read or update daemon runtime preferences |
-| **Live Feed** | `WS /ws` | Real-time `DaemonWsEvent` JSON stream (`bot_mood`, `item_*`, `handoff_*`, `dkg_status`, `inbox_delivery`, `reminder_alert`, `identity_updated`, `history_cleared`, `staging_updated`, `clipboard_updated`, `peek_notification`) |
+| **Live Feed** | `POST /api/ws/ticket` | One-time, 30-second ticket for a browser WebSocket |
+| | `WS /ws` | Real-time `DaemonWsEvent` JSON stream (`bot_mood`, `item_*`, `handoff_*`, `dkg_status`, `inbox_delivery`, `reminder_alert`, `identity_updated`, `history_cleared`, `staging_updated`, `clipboard_updated`, `peek_notification`) |
 
 ---
 

@@ -525,7 +525,12 @@ async function bootMachineShell(spec: MachineSpec, hub: MockDkgHub): Promise<Mac
 
   const addr = await app.listen();
   const baseUrl = `http://${addr.host}:${addr.port}`;
-  const wsUrl = `ws://${addr.host}:${addr.port}/ws?token=${encodeURIComponent(spec.token)}`;
+  const ticketRes = await fetch(`${baseUrl}/api/ws/ticket`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${spec.token}` },
+  });
+  const { ticket } = (await ticketRes.json()) as { ticket: string };
+  const wsUrl = `ws://${addr.host}:${addr.port}/ws?ticket=${encodeURIComponent(ticket)}`;
 
   const wsEvents: DaemonWsEvent[] = [];
   const ws = new WebSocket(wsUrl);

@@ -353,7 +353,9 @@ async function buildUrl(path: string): Promise<{ url: string; token: string }> {
 
 export async function buildWsUrl(): Promise<string> {
   const c = await resolveDaemonConnection();
-  const query = c.token ? `?token=${encodeURIComponent(c.token)}` : '';
+  // A one-time, 30-second ticket instead of the long-lived token in the URL (#24).
+  const { ticket } = await apiFetch<{ ticket: string }>('/api/ws/ticket', { method: 'POST', body: '{}' });
+  const query = `?ticket=${encodeURIComponent(ticket)}`;
 
   if (c.base) {
     const wsBase = c.base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
