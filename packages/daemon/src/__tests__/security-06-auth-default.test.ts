@@ -120,6 +120,17 @@ describe('#6 authentication by default', () => {
     apps.push(weakApp);
     await expect(weakApp.listen()).rejects.toThrow(/at least 32 characters/);
 
+    // Length alone is not enough (review note on #198): 32 x "a" and short repeats are refused.
+    for (const lowEntropy of ['a'.repeat(32), 'abcd'.repeat(10), '01'.repeat(40)]) {
+      const lowApp = createDaemonApp({
+        config: loadConfig({ DKG_MINI_DATA_DIR: tmp(), DAEMON_PORT: '0', DAEMON_HOST: '0.0.0.0', DEVICE_BEARER_TOKEN: lowEntropy }),
+        startSchedulers: false,
+        uiDir: null,
+      });
+      apps.push(lowApp);
+      await expect(lowApp.listen(), lowEntropy).rejects.toThrow(/random-looking/);
+    }
+
     const strong = loadConfig({
       DKG_MINI_DATA_DIR: tmp(),
       DAEMON_PORT: '0',

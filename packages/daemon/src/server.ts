@@ -43,6 +43,7 @@ import {
   isHttpsOrLoopbackUrl,
   isJsonContentType,
   isLoopbackHostname,
+  bindTokenWeakness,
 } from './access-control.js';
 import { DeviceAuth, PairingError, resolveInstallToken, type AuthPrincipal } from './device-auth.js';
 import { isStaticUiPath, resolveUiDir, serveStaticUi } from './static-ui.js';
@@ -2013,12 +2014,12 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     // Binding elsewhere is an explicit operator decision and needs an explicit token.
     const bindHost = config.host.replace(/^\[|\]$/g, '');
     if (!isLoopbackHostname(bindHost)) {
-      const explicit = config.deviceBearerToken.trim();
-      if (explicit.length < 32) {
+      const weakness = bindTokenWeakness(config.deviceBearerToken);
+      if (weakness) {
         throw new Error(
           `Refusing to listen on non-loopback DAEMON_HOST=${config.host} without an explicit ` +
-            'DEVICE_BEARER_TOKEN of at least 32 characters. Keep DAEMON_HOST=127.0.0.1 and use ' +
-            'Tailscale Serve or a tunnel, or set a strong DEVICE_BEARER_TOKEN.',
+            `DEVICE_BEARER_TOKEN with ${weakness} (for example \`openssl rand -base64 32\`). ` +
+            'Keep DAEMON_HOST=127.0.0.1 and use Tailscale Serve or a tunnel, or set a strong DEVICE_BEARER_TOKEN.',
         );
       }
     }

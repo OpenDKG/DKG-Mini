@@ -186,3 +186,26 @@ export function isHttpsOrLoopbackUrl(raw: string): boolean {
     return false;
   }
 }
+
+/** Minimum estimated entropy of an explicit token for a non-loopback bind (#6). */
+export const MIN_BIND_TOKEN_BITS = 100;
+
+/**
+ * Why an operator-chosen DEVICE_BEARER_TOKEN is too weak for a non-loopback bind, or null.
+ * Length alone let 32 x "a" pass; this also needs an empirical (Shannon) estimate of at least
+ * MIN_BIND_TOKEN_BITS, which random base64url or hex of 32+ characters clears and repeated or
+ * low-variety strings do not. `openssl rand -base64 32` or `node -e "..randomBytes(32).."` work.
+ */
+export function bindTokenWeakness(token: string): string | null {
+  const t = token.trim();
+  if (t.length < 32) return 'at least 32 characters';
+  const counts = new Map<string, number>();
+  for (const ch of t) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bitsPerChar = 0;
+  for (const n of counts.values()) {
+    const p = n / t.length;
+    bitsPerChar -= p * Math.log2(p);
+  }
+  if (bitsPerChar * t.length < MIN_BIND_TOKEN_BITS) return `random-looking content (about ${MIN_BIND_TOKEN_BITS} bits or more)`;
+  return null;
+}
