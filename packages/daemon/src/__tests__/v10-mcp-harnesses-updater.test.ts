@@ -12,6 +12,8 @@ import { extractFramedMessages, startStdioBridge } from '../mcp/stdio.js';
 import { SwmAntiSpamGuard } from '../security/antispam.js';
 import { BlackboxGuard } from '../security/blackbox.js';
 import {
+  ALLOWED_RELEASE_URL_PREFIX,
+  DEFAULT_GITHUB_RELEASE_ENDPOINT,
   UpdateChecker,
   formatReleaseNotes,
   isNewerVersion,
@@ -487,6 +489,11 @@ describe('v1.0 AI coding harness auto-detector', () => {
 
 describe('v1.0 Axiom-style GitHub release updater', () => {
   it('parses stable SemVer, filters prereleases, and formats Axiom-style summaries', () => {
+    expect(DEFAULT_GITHUB_RELEASE_ENDPOINT).toBe(
+      'https://api.github.com/repos/OpenDKG/DKG-Mini/releases/latest',
+    );
+    expect(ALLOWED_RELEASE_URL_PREFIX).toBe('https://github.com/OpenDKG/DKG-Mini/');
+
     expect(tryParseStableVersion('v1.2.3')).toEqual({
       major: 1,
       minor: 2,
@@ -501,7 +508,7 @@ describe('v1.0 Axiom-style GitHub release updater', () => {
 
     const body = [
       '## Highlights',
-      '- Added **ToS-safe MCP server** ([docs](https://github.com/a-51-50/DKG-Mini))',
+      '- Added **ToS-safe MCP server** ([docs](https://github.com/OpenDKG/DKG-Mini))',
       '- Added `dkg-mini-mcp` stdio bridge',
       '- Added Harness auto-detector',
       '- Added GitHub updater',
@@ -542,7 +549,7 @@ describe('v1.0 Axiom-style GitHub release updater', () => {
               tag_name: 'v9.9.9-rc.1',
               prerelease: true,
               draft: false,
-              html_url: 'https://github.com/a-51-50/DKG-Mini/releases/tag/v9.9.9-rc.1',
+              html_url: 'https://github.com/OpenDKG/DKG-Mini/releases/tag/v9.9.9-rc.1',
               body: '- RC release',
             }),
             { status: 200, headers: { etag: '"etag-rc"' } },
@@ -566,7 +573,7 @@ describe('v1.0 Axiom-style GitHub release updater', () => {
             tag_name: 'v1.1.0',
             prerelease: false,
             draft: false,
-            html_url: 'https://github.com/a-51-50/DKG-Mini/releases/tag/v1.1.0',
+            html_url: 'https://github.com/OpenDKG/DKG-Mini/releases/tag/v1.1.0',
             published_at: '2026-11-27T12:00:00Z',
             body: '- Faster MCP bridge\n- Improved updater',
           }),
@@ -584,7 +591,7 @@ describe('v1.0 Axiom-style GitHub release updater', () => {
       const first = await checker.checkForUpdates();
       expect(first.updateAvailable).toBe(true);
       expect(first.latestVersion).toBe('1.1.0');
-      expect(first.releaseUrl).toBe('https://github.com/a-51-50/DKG-Mini/releases/tag/v1.1.0');
+      expect(first.releaseUrl).toBe('https://github.com/OpenDKG/DKG-Mini/releases/tag/v1.1.0');
       expect(callCount).toBe(1);
 
       // Cooldown blocks unforced repeat call
@@ -608,7 +615,7 @@ describe('v1.0 Axiom-style GitHub release updater', () => {
       nextMode = 'bad_url';
       const afterBadUrl = await checker.checkForUpdates(true);
       expect(afterBadUrl.latestVersion).toBe('1.2.0');
-      expect(afterBadUrl.releaseUrl).toBe('https://github.com/a-51-50/DKG-Mini/releases');
+      expect(afterBadUrl.releaseUrl).toBe('https://github.com/OpenDKG/DKG-Mini/releases');
 
       // Dismiss and disable
       const dismissed = checker.dismissVersion('1.2.0');
