@@ -343,6 +343,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
+const RecoveryBackupConfirmSchema = z
+  .object({
+    words: z.record(z.string().regex(/^\d{1,2}$/), z.string().max(32)).optional(),
+    recoveryPhrase: z.string().max(400).optional(),
+  })
+  .refine((v) => Boolean(v.words) !== Boolean(v.recoveryPhrase), { message: 'Send either words or recoveryPhrase' });
+
 /** Error contract for other lanes: `status` 400-499 or 503 plus a stable string `code`. */
 export function isTypedClientError(err: unknown): err is Error & { status: number; code: string } {
   if (!(err instanceof Error)) return false;
@@ -357,6 +364,9 @@ export function isTypedClientError(err: unknown): err is Error & { status: numbe
 
 /** Routes that change where secrets go or how content is guarded: install token only (#6). */
 const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  // The recovery phrase backup (#219) happens in the desktop app only.
+  ['POST', '/api/auth/key/legacy-backup/reveal'],
+  ['POST', '/api/auth/key/backup/confirm'],
   ['PUT', '/api/settings'],
   ['PATCH', '/api/wiki/settings'],
   ['PATCH', '/api/updates/settings'],
@@ -914,6 +924,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'GET' && pathname === '/api/auth/key/recovery-status') {
         sendJson(res, 200, keyAuthService.recoveryPhraseStatus());
+        return;
+      }
+
+      // #219 scrub migration: the one read of a phrase an older build stored, for its backup.
+      if (method === 'POST' && pathname === '/api/auth/key/legacy-backup/reveal') {
+        sendJson(res, 200, keyAuthService.revealLegacyPhraseForBackup());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/key/backup/confirm') {
+        const input = RecoveryBackupConfirmSchema.parse(await readJsonBody(req, 8192));
+        sendJson(res, 200, keyAuthService.confirmRecoveryBackup(input));
         return;
       }
 

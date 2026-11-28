@@ -101,36 +101,91 @@ describe('#19 recovery phrase is shown once, never stored or served', () => {
     expect((await fetch(`${base}/api/auth/key/recovery-phrase`)).status).toBe(410);
   });
 
-  it('an upgraded install is told the truth: no reveal, but an older copy is still on the device', async () => {
+  it('account creation is a mandatory backup: pending until three words are re-entered', async () => {
     const { app, base } = await start();
-    const phrase = 'able acid aged also alto amid arch area army atom aunt auto';
-    const login = await fetch(`${base}/api/auth/key/login`, {
+    const reg = await fetch(`${base}/api/auth/key/register`, {
       method: 'POST',
       headers: json,
-      body: JSON.stringify({ recoveryPhrase: phrase }),
+      body: JSON.stringify({ handle: '@alice', displayName: 'Alice' }),
     });
+    const { recoveryPhrase, backupChallenge } = (await reg.json()) as { recoveryPhrase: string; backupChallenge: { indices: number[] } };
+    expect(backupChallenge.indices).toHaveLength(3);
+    const status = (await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>;
+    expect(status).toMatchObject({ backupPending: true, legacyCopyOnDevice: false, challenge: { indices: backupChallenge.indices } });
+    expect(JSON.stringify(status)).not.toContain(recoveryPhrase.split(' ')[0]! + ' ');
+
+    const words = recoveryPhrase.split(' ');
+    const wrong = Object.fromEntries(backupChallenge.indices.map((i) => [String(i), 'wrong']));
+    const bad = await fetch(`${base}/api/auth/key/backup/confirm`, { method: 'POST', headers: json, body: JSON.stringify({ words: wrong }) });
+    expect(bad.status).toBe(400);
+    const right = Object.fromEntries(backupChallenge.indices.map((i) => [String(i), words[i - 1]!.toUpperCase()]));
+    const ok = await fetch(`${base}/api/auth/key/backup/confirm`, { method: 'POST', headers: json, body: JSON.stringify({ words: right }) });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ confirmed: true, legacyCopyErased: false });
+    const after = (await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>;
+    expect(after).toMatchObject({ backupPending: false, challenge: null });
+    void app;
+  });
+
+  it('after a restart the backup can still be confirmed with the full phrase (checked against the public key)', async () => {
+    const { app, base } = await start();
+    const reg = await fetch(`${base}/api/auth/key/register`, { method: 'POST', headers: json, body: JSON.stringify({ handle: '@alice' }) });
+    const { recoveryPhrase } = (await reg.json()) as { recoveryPhrase: string };
+    // Simulate a restart: the in-memory challenge is gone, the pending flag is not.
+    (app.keyAuthService as unknown as { backupChallenges: Map<string, unknown> }).backupChallenges.clear();
+    const status = (await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>;
+    expect(status).toMatchObject({ backupPending: true, challenge: null });
+    const other = 'able acid aged also alto amid arch area army atom aunt auto';
+    expect((await fetch(`${base}/api/auth/key/backup/confirm`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: other }) })).status).toBe(400);
+    const ok = await fetch(`${base}/api/auth/key/backup/confirm`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase }) });
+    expect(ok.status).toBe(200);
+  });
+
+  it('scrub migration: an upgraded account backs up its stored phrase once, then the copy is erased', async () => {
+    const { app, dir, base } = await start();
+    const phrase = 'able acid aged also alto amid arch area army atom aunt auto';
+    const login = await fetch(`${base}/api/auth/key/login`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: phrase }) });
     expect(login.status).toBe(200);
-    const fresh = (await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>;
-    expect(fresh).toMatchObject({ shownOnlyAtCreation: true, legacyCopyOnDevice: false });
-    expect(String(fresh.message)).not.toMatch(/not stored/);
+    expect(((await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>).backupPending).toBe(false);
 
     // What a pre-#19 build wrote: the phrase itself, encrypted with the vault key beside it.
     const vault = new LocalSecretVault(app.config.dataDir);
+    const { publicKey } = (await login.clone().json().catch(() => ({}))) as { publicKey?: string };
     app.store.setSetting(
       'keypair_enc:dkgm_u_0123456789abcdef',
-      vault.encrypt(JSON.stringify({ recoveryPhrase: phrase, publicKeyHex: 'ab'.repeat(32) })),
+      vault.encrypt(JSON.stringify({ recoveryPhrase: phrase, publicKeyHex: publicKey ?? 'ab'.repeat(32) })),
     );
-    const status = await fetch(`${base}/api/auth/key/recovery-status`);
-    const statusText = await status.text();
-    expect(JSON.parse(statusText)).toMatchObject({ legacyCopyOnDevice: true });
-    expect(statusText).toMatch(/older DKG Mini version saved a copy/);
+    const statusText = await (await fetch(`${base}/api/auth/key/recovery-status`)).text();
+    expect(JSON.parse(statusText)).toMatchObject({ legacyCopyOnDevice: true, backupPending: true });
+    expect(statusText).toMatch(/older DKG Mini version saved/);
     expect(statusText).not.toContain('able acid');
-
     const gone = await fetch(`${base}/api/auth/key/recovery-phrase`);
     expect(gone.status).toBe(410);
-    const goneText = await gone.text();
-    expect(JSON.parse(goneText)).toMatchObject({ code: 'RECOVERY_PHRASE_NOT_SHOWN', legacyCopyOnDevice: true });
-    expect(goneText).not.toMatch(/not stored on this device/);
-    expect(goneText).not.toContain('able acid');
+    expect(await gone.text()).not.toContain('able acid');
+
+    const reveal = await fetch(`${base}/api/auth/key/legacy-backup/reveal`, { method: 'POST', headers: json, body: '{}' });
+    expect(reveal.status).toBe(200);
+    const { recoveryPhrase, challenge } = (await reveal.json()) as { recoveryPhrase: string; challenge: { indices: number[] } };
+    expect(recoveryPhrase).toBe(phrase);
+    const words = phrase.split(' ');
+    const confirm = await fetch(`${base}/api/auth/key/backup/confirm`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ words: Object.fromEntries(challenge.indices.map((i) => [String(i), words[i - 1]])) }),
+    });
+    expect(await confirm.json()).toEqual({ confirmed: true, legacyCopyErased: true });
+    expect(everythingStored(app, dir)).not.toContain(phrase);
+    expect((await fetch(`${base}/api/auth/key/legacy-backup/reveal`, { method: 'POST', headers: json, body: '{}' })).status).toBe(410);
+    expect(((await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>)).toMatchObject({ legacyCopyOnDevice: false, backupPending: false });
+  });
+
+  it('a paired device cannot read the legacy phrase or confirm the backup', async () => {
+    const { app, base } = await start();
+    const { code } = app.deviceAuth.startPairing();
+    const { token } = app.deviceAuth.completePairing({ code });
+    for (const p of ['/api/auth/key/legacy-backup/reveal', '/api/auth/key/backup/confirm']) {
+      const res = await fetch(`${base}${p}`, { method: 'POST', headers: { ...json, Authorization: `Bearer ${token}` }, body: '{}' });
+      expect(res.status, p).toBe(403);
+    }
   });
 });

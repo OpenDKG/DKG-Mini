@@ -45,6 +45,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { ApiError, daemonApi, type HandleCheckResult, type RecoveryPhraseStatus } from '../../lib/api';
+import { RECOVERY_BACKUP_EVENT, type RecoveryBackupEventDetail } from './RecoveryBackupGate';
 import { usePersistedDraft } from '../../lib/drafts';
 import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
@@ -383,7 +384,16 @@ export function IdentityDrawer({
         recoveryPhrase: res.recoveryPhrase,
         publicKey: res.publicKey,
       });
-      setRecoveryVisible(true);
+      // #219: the mandatory backup step (show once, re-enter words) runs in RecoveryBackupGate.
+      if (res.backupChallenge?.indices?.length) {
+        window.dispatchEvent(
+          new CustomEvent<RecoveryBackupEventDetail>(RECOVERY_BACKUP_EVENT, {
+            detail: { actorId: res.self.actorId, recoveryPhrase: res.recoveryPhrase, indices: res.backupChallenge.indices },
+          }),
+        );
+      } else {
+        setRecoveryVisible(true);
+      }
       setKeyHandle('');
       setKeyDisplayName('');
       setKeyPanelOpen(false);
@@ -1001,7 +1011,7 @@ export function IdentityDrawer({
                   <KeyRound size={12} className="mt-0.5 shrink-0 text-slate-400" />
                   <span>
                     {recoveryStatus?.message ??
-                      'This version of DKG Mini shows the recovery phrase only once, when the account is created, and does not show it again.'}
+                      'DKG Mini shows the recovery phrase only once, when the account is created, and does not store it.'}
                   </span>
                 </div>
               )}

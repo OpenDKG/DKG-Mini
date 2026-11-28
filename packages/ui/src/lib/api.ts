@@ -151,6 +151,8 @@ export interface RegisterKeyAccountResult extends AuthSessionResult {
   inviteCard: string;
   recoveryPhrase: string;
   publicKey: string;
+  /** #219: 1-based positions the user must re-enter to confirm the backup. */
+  backupChallenge?: { indices: number[] };
 }
 
 export interface KeyLoginResult extends AuthSessionResult {
@@ -159,11 +161,13 @@ export interface KeyLoginResult extends AuthSessionResult {
   publicKey: string;
 }
 
-/** #19: the phrase is shown only once; this says whether an older build left a copy on disk. */
+/** #19 / #219: the one-time recovery backup state of the active account (never the phrase). */
 export interface RecoveryPhraseStatus {
   actorId: string | null;
   shownOnlyAtCreation: true;
   legacyCopyOnDevice: boolean;
+  backupPending: boolean;
+  challenge: { indices: number[] } | null;
   message: string;
 }
 
@@ -827,6 +831,20 @@ export const daemonApi = {
     }),
 
   getRecoveryStatus: () => apiFetch<RecoveryPhraseStatus>('/api/auth/key/recovery-status'),
+
+  /** Scrub migration (#219), desktop app only: read an older build's stored phrase once to back it up. */
+  revealLegacyRecoveryPhrase: () =>
+    apiFetch<{ actorId: string; recoveryPhrase: string; challenge: { indices: number[] } }>(
+      '/api/auth/key/legacy-backup/reveal',
+      { method: 'POST', body: '{}' },
+    ),
+
+  /** Confirm the backup with the challenge words or the full phrase; erases a legacy stored copy. */
+  confirmRecoveryBackup: (payload: { words: Record<string, string> } | { recoveryPhrase: string }) =>
+    apiFetch<{ confirmed: true; legacyCopyErased: boolean }>('/api/auth/key/backup/confirm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Device pairing (#6). start/list/revoke need the desktop app's install token.
   startDevicePairing: () =>
