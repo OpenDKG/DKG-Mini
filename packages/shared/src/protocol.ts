@@ -489,9 +489,33 @@ export const DkgStatusSchema = z.object({
   queuedSyncCount: z.number().int().min(0).default(0),
   lastError: z.string().optional(),
   healthState: ServiceHealthStateSchema.optional(),
+  /** One-line, user-facing description of `healthState`. */
+  summary: z.string().optional(),
+  /** Offline-queue entries the node rejected; they wait for retry or removal by the user. */
+  deadLetterCount: z.number().int().min(0).optional(),
+  /** True once the team context graph exists on the node (created or joined). */
+  contextGraphReady: z.boolean().optional(),
+  /** `curator` created the team graph on this node; `member` joined by invite; `pending` awaits approval. */
+  teamRole: z.enum(['curator', 'member', 'pending']).optional(),
+  nodeVersion: z.string().optional(),
+  lastWriteOkAt: z.string().optional(),
+  lastPollOkAt: z.string().optional(),
   checkedAt: z.string(),
 });
 export type DkgStatus = z.infer<typeof DkgStatusSchema>;
+
+/** A Verifiable Memory anchor request and its on-chain job, as tracked by the daemon. */
+export const VmAnchorStateSchema = z.object({
+  itemId: z.string(),
+  state: z.enum(['pending', 'confirmed', 'failed']),
+  jobId: z.string().optional(),
+  /** UAL reserved by the node for this asset; only authoritative once `state` is `confirmed`. */
+  kaUal: z.string().optional(),
+  error: z.string().optional(),
+  requestedAt: z.string(),
+  updatedAt: z.string(),
+});
+export type VmAnchorState = z.infer<typeof VmAnchorStateSchema>;
 
 export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('bot_mood'), mood: BotMoodSchema, reason: z.string().optional() }),
