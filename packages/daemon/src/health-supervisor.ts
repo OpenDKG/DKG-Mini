@@ -179,7 +179,11 @@ export class ServiceHealthSupervisor {
       if (dkgResult.status === 'fulfilled') {
         const status = dkgResult.value;
         const queued = status?.queuedSyncCount ?? 0;
-        if (status?.connected) {
+        if (status?.healthState) {
+          // The bridge derives the state from the last probe, write and poll results (#86).
+          dkgState = status.healthState;
+          dkgSummary = status.summary ?? (status.connected ? 'DKG node reachable' : 'DKG node unreachable');
+        } else if (status?.connected) {
           dkgState = 'running';
           dkgSummary = 'DKG node reachable';
         } else if (queued > 0) {
