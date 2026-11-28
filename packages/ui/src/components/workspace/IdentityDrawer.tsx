@@ -30,6 +30,8 @@ import {
 import {
   decodeInviteCard,
   encodeInviteCard,
+  friendlyAccountError,
+  friendlyInviteCardError,
   normalizeHandle,
   parseRawDkgActorId,
   validateHandle,
@@ -401,7 +403,10 @@ export function IdentityDrawer({
       if (err instanceof ApiError && err.status === 409) {
         setErrorMsg(err.message || 'That @handle is already taken. Choose a different @handle.');
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to create permanent account');
+        // The raw message goes to the console for support; the screen gets the plain text.
+        const raw = err instanceof Error ? err.message : '';
+        console.warn('[identity] permanent account failed:', raw);
+        setErrorMsg(friendlyAccountError(raw));
       }
     } finally {
       setKeyBusy(false);
@@ -1789,15 +1794,23 @@ export function IdentityDrawer({
               )}
 
               {decodedPreview && (
-                <p
+                <div
                   className={`mt-1 text-[10px] ${
                     decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
-                  {decodedPreview.ok
-                    ? `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
-                    : decodedPreview.error}
-                </p>
+                  {decodedPreview.ok ? (
+                    `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
+                  ) : (
+                    <>
+                      <p>{friendlyInviteCardError(decodedPreview.error)}</p>
+                      <details className="mt-0.5 text-[9px] text-[var(--text-muted)]">
+                        <summary className="cursor-pointer">Details</summary>
+                        <span className="break-all font-mono-axiom">{decodedPreview.error}</span>
+                      </details>
+                    </>
+                  )}
+                </div>
               )}
             </div>
           )}
