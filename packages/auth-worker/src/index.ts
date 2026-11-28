@@ -145,6 +145,7 @@ class HttpError extends Error {
 
 const SERVICE_NAME = 'opendkg-auth';
 const SERVICE_VERSION = '1.2.0';
+const PRODUCTION_HOSTNAME = 'auth.opendkg.org';
 const DEFAULT_MAIL_FROM = 'DKG Mini <noreply@opendkg.org>';
 const DEFAULT_CF_MAIL_FROM = 'noreply@auth.opendkg.org';
 const HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
@@ -182,11 +183,16 @@ function errorResponse(status: number, error: string, code?: string): Response {
   return jsonResponse(code ? { error, code } : { error }, status);
 }
 
-export function resolveMailProvider(env: AuthWorkerEnv): MailProvider {
+function isProductionHost(hostname: string): boolean {
+  return hostname.toLowerCase().replace(/\.+$/, '') === PRODUCTION_HOSTNAME;
+}
+
+/** `hostname` is the request host; the `local_dev` mode is never available on production. */
+export function resolveMailProvider(env: AuthWorkerEnv, hostname = ''): MailProvider {
   if (env.SMTP2GO_API_KEY?.trim()) return 'smtp2go';
   if (env.RESEND_API_KEY?.trim()) return 'resend';
   if (env.EMAIL && typeof env.EMAIL.send === 'function') return 'cloudflare';
-  if (env.DEV_RETURN_OTP === '1') return 'local_dev';
+  if (env.DEV_RETURN_OTP === '1' && !isProductionHost(hostname)) return 'local_dev';
   return 'unconfigured';
 }
 
@@ -618,7 +624,7 @@ async function handleOtpRequest(
     throw new HttpError(400, 'Valid email address is required', 'INVALID_EMAIL');
   }
 
-  const mailProvider = resolveMailProvider(env);
+  const mailProvider = resolveMailProvider(env, new URL(request.url).hostname);
   if (mailProvider === 'unconfigured') {
     throw new HttpError(
       503,
@@ -725,7 +731,7 @@ async function handleOtpRequest(
       expiresAt,
       delivery,
       message,
-      ...(env.DEV_RETURN_OTP === '1' ? { devCode: code } : {}),
+      ...(mailProvider === 'local_dev' ? { devCode: code } : {}),
     },
     200
   );
@@ -1157,7 +1163,7 @@ export async function handleRequest(
           service: SERVICE_NAME,
           version: SERVICE_VERSION,
           authMethods: ['ed25519', 'otp'],
-          mailProvider: resolveMailProvider(env),
+          mailProvider: resolveMailProvider(env, url.hostname),
           zeroTelemetry: true,
         },
         200

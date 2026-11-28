@@ -6,7 +6,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const BASE_URL = 'https://auth.opendkg.org';
+const BASE_URL = 'https://auth.dev.test';
 
 function post(path: string, body: unknown, ip = '203.0.113.5', headers: Record<string, string> = {}): Request {
   return new Request(`${BASE_URL}${path}`, {
@@ -134,5 +134,57 @@ describe('#31 rate limiter is atomic', () => {
 
     vi.advanceTimersByTime(24 * 60 * 60 * 1000);
     expect((await call(post('/v1/otp/request', { email: 'next-day@example.com' }))).status).toBe(200);
+  });
+});
+
+describe('#33 DEV_RETURN_OTP never leaks a code', () => {
+  async function requestCode(env: AuthWorkerEnv, url: string, fetchFn?: typeof fetch) {
+    const response = await handleRequest(
+      new Request(`${url}/v1/otp/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.5' },
+        body: JSON.stringify({ email: 'target@example.com' }),
+      }),
+      env,
+      { fetchFn }
+    );
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  }
+
+  it.each([
+    ['SMTP2GO', { SMTP2GO_API_KEY: 'k' }],
+    ['Resend', { RESEND_API_KEY: 'k' }],
+    ['Cloudflare Email', { EMAIL: { send: async () => ({}) } }],
+  ])('omits devCode when %s is configured', async (_name, provider) => {
+    const fetchFn = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    const { status, body } = await requestCode(
+      { DB: new SqliteD1(), DEV_RETURN_OTP: '1', ...provider },
+      BASE_URL,
+      fetchFn
+    );
+    expect(status).toBe(200);
+    expect(body.delivery).toBe('opendkg_auth');
+    expect(body).not.toHaveProperty('devCode');
+  });
+
+  it.each(['https://auth.opendkg.org', 'https://AUTH.OpenDKG.org', 'https://auth.opendkg.org.'])(
+    'refuses local_dev mode on the production host %s',
+    async (url) => {
+      const db = new SqliteD1();
+      const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
+      const { status, body } = await requestCode(env, url);
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ code: 'MAIL_UNCONFIGURED' });
+      expect(body).not.toHaveProperty('devCode');
+      expect(db.count('otp_challenges')).toBe(0);
+      const health = await handleRequest(new Request(`${url}/health`), env);
+      expect(await health.json()).toMatchObject({ mailProvider: 'unconfigured' });
+    }
+  );
+
+  it('still returns devCode in local_dev mode on a development host', async () => {
+    const { status, body } = await requestCode({ DB: new SqliteD1(), DEV_RETURN_OTP: '1' }, 'http://127.0.0.1:8787');
+    expect(status).toBe(200);
+    expect(body.devCode).toMatch(/^\d{6}$/);
   });
 });

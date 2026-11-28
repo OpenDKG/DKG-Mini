@@ -24,7 +24,8 @@ function makeRequest(
     headers['Content-Type'] = 'application/json';
     body = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
   }
-  return new Request(`https://auth.opendkg.org${path}`, {
+  // Not the production host: local_dev mail mode is refused there (#33).
+  return new Request(`https://auth.dev.test${path}`, {
     method: init.method ?? 'GET',
     headers,
     body,
