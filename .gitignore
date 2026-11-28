@@ -42,3 +42,9 @@ Thumbs.db
 
 # Local planning / handoff notes (kept locally only)
 engineering_handoff_plan_*.md
+
+# Bundled daemon staged by scripts/prepare-sidecar.mjs
+src-tauri/binaries/
+src-tauri/resources/daemon/
+src-tauri/.sidecar-cache/
+packages/daemon/bundle/

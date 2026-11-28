@@ -4,9 +4,9 @@
   "version": "1.2.0",
   "identifier": "org.origintrail.dkgmini",
   "build": {
-    "beforeDevCommand": "pnpm --filter @dkg-mini/ui dev",
+    "beforeDevCommand": "pnpm sidecar && pnpm --filter @dkg-mini/ui dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm --filter @dkg-mini/ui build",
+    "beforeBuildCommand": "pnpm --filter @dkg-mini/ui build && pnpm sidecar",
     "frontendDist": "../packages/ui/dist"
   },
   "app": {
@@ -23,7 +23,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
@@ -38,6 +38,15 @@
       "icons/128x128.png",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "externalBin": [
+      "binaries/dkg-mini-daemon"
+    ],
+    "resources": {
+      "resources/daemon/dist/index.js": "daemon/dist/index.js",
+      "resources/daemon/package.json": "daemon/package.json",
+      "resources/daemon/NODE_LICENSE": "daemon/NODE_LICENSE",
+      "resources/daemon/exit-with-parent.cjs": "daemon/exit-with-parent.cjs"
+    }
   }
 }

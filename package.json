@@ -13,8 +13,9 @@
     "build": "pnpm --filter @dkg-mini/shared build && pnpm --filter @dkg-mini/daemon build && pnpm --filter @dkg-mini/ui build",
     "test": "pnpm --filter @dkg-mini/shared test && pnpm --filter @dkg-mini/daemon test && pnpm --filter @dkg-mini/auth-worker test",
     "typecheck": "pnpm -r typecheck",
-    "tauri:check": "cargo check --manifest-path src-tauri/Cargo.toml",
-    "tauri:build": "tauri build"
+    "tauri:check": "pnpm sidecar && cargo check --manifest-path src-tauri/Cargo.toml",
+    "tauri:build": "tauri build",
+    "sidecar": "node scripts/prepare-sidecar.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0",
