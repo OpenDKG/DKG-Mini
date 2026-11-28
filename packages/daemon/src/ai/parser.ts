@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   AgentRuntimeSchema,
+  normalizeDueAt,
   ParseIntentResultSchema,
   StickyColorSchema,
   type AgentRuntime,
@@ -494,7 +495,34 @@ export function inferApiProviderFromKey(apiKey: string): 'openrouter' | 'anthrop
   return 'openrouter';
 }
 
+const DUE_AT_NOT_UNDERSTOOD =
+  'The reminder time was not understood, so the item was saved without a due time.';
+
+/**
+ * Applies the one reading rule (normalizeDueAt) to whatever time a provider returned.
+ * An unreadable time is dropped with a warning; the save itself never fails (#113 review, B1).
+ */
+function finalizeParsedDueAt(
+  result: ParseIntentResult,
+  request: ParseIntentRequest,
+): ParseIntentResult {
+  if (!result.dueAt) return result;
+  const normalized = normalizeDueAt(result.dueAt, {
+    utcOffsetMinutes: request.utcOffsetMinutes,
+  });
+  if (normalized) return normalized === result.dueAt ? result : { ...result, dueAt: normalized };
+  const { dueAt: _unreadable, ...rest } = result;
+  return { ...rest, dueAtWarning: DUE_AT_NOT_UNDERSTOOD };
+}
+
 export async function parseIntent(
+  request: ParseIntentRequest,
+  options: ParseIntentOptions,
+): Promise<ParseIntentResult> {
+  return finalizeParsedDueAt(await parseIntentWithProvider(request, options), request);
+}
+
+async function parseIntentWithProvider(
   request: ParseIntentRequest,
   options: ParseIntentOptions,
 ): Promise<ParseIntentResult> {

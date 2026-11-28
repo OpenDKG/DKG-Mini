@@ -597,15 +597,39 @@ export class DaemonStore {
     this.canonicalizeStoredDueAts();
   }
 
-  /** Rewrites readable reminder times to canonical UTC so text comparison in getDueReminders is valid. */
+  /**
+   * Rewrites every readable reminder time to canonical UTC, in one transaction (#113 review, S1).
+   * A value that cannot be read keeps its original text; it never fires (see getDueReminders).
+   */
   private canonicalizeStoredDueAts(): void {
-    const rows = this.db
-      .prepare(`SELECT id, due_at FROM items WHERE due_at IS NOT NULL`)
+    const candidates = this.db
+      .prepare(
+        `SELECT id, due_at FROM items
+         WHERE due_at IS NOT NULL AND due_at NOT GLOB '????-??-??T??:??:??.???Z'`,
+      )
       .all() as Array<{ id: string; due_at: string }>;
+    if (candidates.length === 0) return;
     const update = this.db.prepare(`UPDATE items SET due_at = ? WHERE id = ?`);
-    for (const row of rows) {
-      const canonical = normalizeDueAt(row.due_at);
-      if (canonical && canonical !== row.due_at) update.run(canonical, row.id);
+    let unreadable = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of candidates) {
+        const canonical = normalizeDueAt(row.due_at);
+        if (!canonical) {
+          unreadable += 1;
+          continue;
+        }
+        update.run(canonical, row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    if (unreadable > 0) {
+      console.warn(
+        `[dkg-mini] ${unreadable} reminder(s) have a due time that cannot be read. They will not fire; their text is kept.`,
+      );
     }
   }
 
@@ -1848,7 +1872,11 @@ export class DaemonStore {
   }
 
   public upsertExternalItem(itemInput: WorkspaceItem): { item: WorkspaceItem; created: boolean } {
-    const item = WorkspaceItemSchema.parse(itemInput);
+    const incoming = WorkspaceItemSchema.parse(itemInput);
+    // Synced items follow the same time rule; unreadable text is kept as it came.
+    const item = incoming.dueAt
+      ? { ...incoming, dueAt: normalizeDueAt(incoming.dueAt) ?? incoming.dueAt }
+      : incoming;
     const existing = this.getItemById(item.id);
     if (!existing) {
       this.insertItemRecord(item);
@@ -2044,8 +2072,13 @@ export class DaemonStore {
 
     const input = UpdateItemRequestSchema.parse(rawInput);
     const now = nowIso();
+    // An edit that does not touch the date keeps the stored text, even if it cannot be read (#113 review, S3).
     const nextDueAt =
-      input.dueAt === null ? undefined : storedDueAt(input.dueAt ?? existing.dueAt);
+      input.dueAt === undefined
+        ? existing.dueAt
+        : input.dueAt === null
+          ? undefined
+          : storedDueAt(input.dueAt);
     const dueAtChanged = input.dueAt !== undefined && nextDueAt !== existing.dueAt;
     const nextRecipient =
       input.recipient !== undefined ? this.resolveRecipient(input.recipient) : existing.recipient;
@@ -2128,6 +2161,7 @@ export class DaemonStore {
          WHERE mode = 'reminder'
            AND status = 'active'
            AND due_at IS NOT NULL
+           AND due_at GLOB '????-??-??T??:??:??.???Z'
            AND reminder_notified_at IS NULL
            AND due_at <= ?
          ORDER BY due_at ASC`,

@@ -1865,6 +1865,7 @@ export function App() {
             recipients: effectiveRecipients,
             visibility: effectiveVisibility,
             autoSave: false,
+            utcOffsetMinutes: -new Date().getTimezoneOffset(),
           });
           const createdItem = await daemonApi.createItem({
             mode: parsedRes.parsed.mode,
@@ -1886,6 +1887,7 @@ export function App() {
           setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
           setActiveMode(createdItem.mode);
           setAttachedIds([]);
+          if (parsedRes.parsed.dueAtWarning) showBanner(parsedRes.parsed.dueAtWarning);
         } else {
           const res = await daemonApi.parseIntent({
             text,
@@ -1894,7 +1896,9 @@ export function App() {
             recipients: effectiveRecipients,
             visibility: effectiveVisibility,
             autoSave: true,
+            utcOffsetMinutes: -new Date().getTimezoneOffset(),
           });
+          if (res.parsed.dueAtWarning) showBanner(res.parsed.dueAtWarning);
           setBotMood('sending');
           playChimeIfAllowed(playSendChime);
           if (res.item) {

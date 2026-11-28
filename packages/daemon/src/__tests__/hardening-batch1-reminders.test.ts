@@ -36,9 +36,10 @@ describe('normalizeDueAt (#113)', () => {
     expect(normalizeDueAt('2026-11-28')).toBe('2026-11-28T00:00:00.000Z');
   });
 
-  it('rejects unreadable text and times without a zone', () => {
+  it('reads a time without a zone in the machine zone, and rejects unreadable text', () => {
+    // Zone-less times are read in the local zone (see the review rule in protocol.ts).
+    expect(normalizeDueAt('2026-11-28T10:00')).toBe(new Date(2026, 10, 28, 10, 0).toISOString());
     expect(normalizeDueAt('tomorrow at 5pm')).toBeNull();
-    expect(normalizeDueAt('2026-11-28T10:00')).toBeNull();
     expect(normalizeDueAt('2026-13-45T10:00Z')).toBeNull();
     expect(normalizeDueAt('')).toBeNull();
   });
