@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import type { ManagedDkgNodeState, ManagedDkgNodeStatus } from '@dkg-mini/shared';
 
 /** The exact node package the bootstrapper installs into `<dataDir>/dkg-node`. */
@@ -37,7 +37,7 @@ export interface DkgNodeSupervisorOptions {
   installFn?: (nodeDir: string, onProgress: (phase: string, pct: number) => void) => Promise<void>;
   backoffMs?: number[];
   maxLogBytes?: number;
-  /** Overrides the installed node entrypoint (default `<nodeDir>/node_modules/@origintrail-official/dkg/build/main.js`). */
+  /** Overrides the installed node entrypoint (default `<nodeDir>/node_modules/@origintrail-official/dkg/dist/cli.js`). */
   entrypointPath?: string;
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
 }
@@ -105,7 +105,65 @@ export class DkgNodeSupervisor {
   }
 
   private defaultEntrypoint(): string {
-    return path.join(this.nodeDir, 'node_modules', '@origintrail-official', 'dkg', 'build', 'main.js');
+    return path.join(this.nodeDir, 'node_modules', '@origintrail-official', 'dkg', 'dist', 'cli.js');
+  }
+
+  private prepareRuntimeShimEnv(nodeDir: string): NodeJS.ProcessEnv {
+    const shimDir = path.join(nodeDir, '.runtime-bin');
+    fs.mkdirSync(shimDir, { recursive: true });
+    if (process.platform === 'win32') {
+      fs.writeFileSync(path.join(shimDir, 'node.cmd'), `@echo off\r\n"${process.execPath}" %*\r\n`);
+    } else {
+      const target = path.join(shimDir, 'node');
+      try {
+        fs.rmSync(target, { force: true });
+        fs.symlinkSync(process.execPath, target, 'file');
+      } catch {
+        try {
+          fs.writeFileSync(target, `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+          fs.chmodSync(target, 0o755);
+        } catch {
+          // best effort: PATH prepending is still harmless without a working shim
+        }
+      }
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    env.PATH = shimDir + path.delimiter + (process.env.PATH ?? '');
+    if (process.platform === 'win32' && process.env.Path !== undefined) {
+      env.Path = shimDir + path.delimiter + process.env.Path;
+    }
+    return env;
+  }
+
+  private resolveNpmCliPath(): string | undefined {
+    const execDir = path.dirname(process.execPath);
+    const candidates = [
+      path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      path.join(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ];
+    const isFile = (candidate: string): boolean => {
+      try {
+        return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+      } catch {
+        return false;
+      }
+    };
+    for (const candidate of candidates) {
+      if (isFile(candidate)) return candidate;
+    }
+
+    const pathValue = process.env.PATH ?? process.env.Path ?? '';
+    for (const dir of pathValue.split(path.delimiter).filter((entry) => entry.length > 0)) {
+      const fromPath = [
+        path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        path.join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      ];
+      for (const candidate of fromPath) {
+        if (isFile(candidate)) return candidate;
+      }
+    }
+    return undefined;
   }
 
   // ---------------------------------------------------------------------------
@@ -246,10 +304,11 @@ export class DkgNodeSupervisor {
     this.lastError = undefined;
     this.touch();
     try {
+      const pkgSpec = tarball ?? DKG_NODE_PACKAGE;
       const install =
         this.installFn ??
         ((nodeDir: string, onProgress: (phase: string, pct: number) => void) =>
-          this.defaultInstall(nodeDir, onProgress));
+          this.defaultInstall(nodeDir, onProgress, pkgSpec));
       await install(this.nodeDir, (phase, pct) => {
         this.phase = phase;
         this.progressPct = pct;
@@ -309,67 +368,104 @@ export class DkgNodeSupervisor {
   private defaultInstall(
     nodeDir: string,
     onProgress: (phase: string, pct: number) => void,
+    pkgSpec = DKG_NODE_PACKAGE,
   ): Promise<void> {
+    fs.mkdirSync(nodeDir, { recursive: true });
+    const packageJsonPath = path.join(nodeDir, 'package.json');
+    if (!fs.existsSync(packageJsonPath)) {
+      try {
+        fs.writeFileSync(packageJsonPath, `${JSON.stringify({ private: true }, null, 2)}\n`);
+      } catch {
+        // best effort: npm can still install without a package.json
+      }
+    }
+    if (!fs.existsSync(this.entrypoint) && fs.existsSync(path.join(nodeDir, 'node_modules'))) {
+      try {
+        fs.rmSync(path.join(nodeDir, 'node_modules'), { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+
     return new Promise<void>((resolve, reject) => {
       onProgress('downloading-packages', 10);
-      const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-      const args = [
-        '--prefix',
-        nodeDir,
-        'install',
-        '--omit=dev',
-        '--no-audit',
-        '--no-fund',
-        DKG_NODE_PACKAGE,
-      ];
-      const spawnArgs: string[] = args;
-      const run = (cmd: string, argv: string[], useShell: boolean): ChildProcess => {
-        const child = this.spawnFn(cmd, argv, {
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          ...(useShell ? { shell: true } : {}),
-        });
-        child.stdout?.on('data', (chunk) => this.appendLog(String(chunk)));
-        child.stderr?.on('data', (chunk) => this.appendLog(String(chunk)));
-        return child;
-      };
-
-      const child = run(npmCmd, spawnArgs, process.platform === 'win32');
+      const installEnv = this.prepareRuntimeShimEnv(nodeDir);
+      const args = ['--prefix', nodeDir, 'install', '--omit=dev', '--no-audit', '--no-fund', pkgSpec];
+      const stderrTail: string[] = [];
       let settled = false;
+
+      const tail = (): string => (stderrTail.length > 0 ? stderrTail[stderrTail.length - 1]! : '');
       const finish = (err?: Error): void => {
         if (settled) return;
         settled = true;
-        if (err) reject(err);
-        else {
+        if (err) {
+          reject(err);
+        } else {
           onProgress('packages-installed', 90);
           resolve();
         }
       };
 
-      child.on('error', (err) => {
+      const run = (cmd: string, argv: string[], extra: SpawnOptions = {}): ChildProcess => {
+        const child = this.spawnFn(cmd, argv, {
+          cwd: nodeDir,
+          env: installEnv,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          ...extra,
+        });
+        child.stdout?.on('data', (chunk) => this.appendLog(String(chunk)));
+        child.stderr?.on('data', (chunk) => {
+          const text = String(chunk);
+          this.appendLog(text);
+          for (const line of text.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            stderrTail.push(trimmed);
+            if (stderrTail.length > 20) stderrTail.shift();
+          }
+        });
+        return child;
+      };
+
+      const npmCli = this.resolveNpmCliPath();
+      const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+      const primary = npmCli
+        ? run(process.execPath, [npmCli, ...args])
+        : run(npmCmd, args, process.platform === 'win32' ? { shell: true } : {});
+
+      primary.on('error', (err) => {
         // npm missing from PATH: fall back to the npm-cli.js shipped with this runtime.
-        const npmCli = path.join(
+        const npmCliFallbackPath = path.join(
           path.dirname(process.execPath),
           'node_modules',
           'npm',
           'bin',
           'npm-cli.js',
         );
-        if (!settled && fs.existsSync(npmCli)) {
-          const retry = run(process.execPath, [npmCli, ...spawnArgs], false);
+        if (!settled && fs.existsSync(npmCliFallbackPath)) {
+          const retry = run(process.execPath, [npmCliFallbackPath, ...args]);
           retry.on('error', (e2) => finish(new Error(`npm install failed to start: ${e2.message}`)));
-          retry.on('exit', (code) =>
-            code === 0
-              ? finish()
-              : finish(new Error(`npm install exited with code ${code ?? 'null'}`)),
-          );
+          retry.on('exit', (code) => {
+            if (code === 0) {
+              finish();
+              return;
+            }
+            const tailLine = tail();
+            finish(new Error(`npm install exited with code ${code ?? 'null'}${tailLine ? `: ${tailLine}` : ''}`));
+          });
           return;
         }
         finish(new Error(`npm install failed to start: ${err.message}`));
       });
-      child.on('exit', (code) =>
-        code === 0 ? finish() : finish(new Error(`npm install exited with code ${code ?? 'null'}`)),
-      );
+      primary.on('exit', (code) => {
+        if (code === 0) {
+          finish();
+          return;
+        }
+        const tailLine = tail();
+        finish(new Error(`npm install exited with code ${code ?? 'null'}${tailLine ? `: ${tailLine}` : ''}`));
+      });
     });
   }
 
@@ -397,8 +493,9 @@ export class DkgNodeSupervisor {
     this.progressPct = undefined;
     this.touch();
 
+    this.ensureNodeConfig();
     const child = this.spawnFn(process.execPath, [this.entrypoint, 'start', '--foreground'], {
-      env: { ...process.env, DKG_HOME: this.nodeHomeDir },
+      env: { ...this.prepareRuntimeShimEnv(this.nodeDir), DKG_HOME: this.nodeHomeDir },
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -464,6 +561,25 @@ export class DkgNodeSupervisor {
     }
   }
 
+  private ensureNodeConfig(): void {
+    fs.mkdirSync(this.nodeHomeDir, { recursive: true });
+    const configJson = path.join(this.nodeHomeDir, 'config.json');
+    const configYaml = path.join(this.nodeHomeDir, 'config.yaml');
+    if (fs.existsSync(configJson) || fs.existsSync(configYaml)) return;
+    try {
+      fs.writeFileSync(
+        configJson,
+        `${JSON.stringify(
+          { name: 'dkg-mini-local', apiPort: 9200, listenPort: 0, nodeRole: 'edge' },
+          null,
+          2,
+        )}\n`,
+      );
+    } catch (err) {
+      this.logger?.warn('managed DKG node config write failed', err);
+    }
+  }
+
   /** Base API URL: explicit option, else the port the node wrote into its own home dir. */
   private resolveApiUrl(): string {
     if (this.apiUrl) return this.apiUrl;
@@ -476,7 +592,7 @@ export class DkgNodeSupervisor {
     } catch {
       // no port file yet
     }
-    return 'http://127.0.0.1:8900';
+    return 'http://127.0.0.1:9200';
   }
 
   /** Default readiness probe: `GET <apiUrl>/api/status`, capturing the node version when present. */
@@ -484,8 +600,23 @@ export class DkgNodeSupervisor {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2_500);
     timer.unref();
+    let authorization: string | undefined;
     try {
-      const res = await fetch(`${url.replace(/\/+$/, '')}/api/status`, { signal: controller.signal });
+      const raw = fs.readFileSync(path.join(this.nodeHomeDir, 'auth.token'), 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        authorization = `Bearer ${trimmed}`;
+        break;
+      }
+    } catch {
+      // no auth token file
+    }
+    try {
+      const res = await fetch(`${url.replace(/\/+$/, '')}/api/status`, {
+        signal: controller.signal,
+        ...(authorization ? { headers: { Authorization: authorization } } : {}),
+      });
       if (!res.ok) return false;
       const body = (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined;
       if (body && typeof body.version === 'string') this.version = body.version;

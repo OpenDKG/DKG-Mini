@@ -280,7 +280,7 @@ export class DkgBridge {
   private readonly fetchFn: FetchLike;
   private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
   private readonly passphraseResolver?: () => string;
-  private readonly nodeHomeDir: string | null;
+  private readonly explicitNodeHomeDir: string | null | undefined;
   private pollTimer: NodeJS.Timeout | undefined;
   private lastStatus: DkgStatus;
   /** A rediscovered URL lives in memory only and is never written over the user's setting (#87). */
@@ -318,16 +318,7 @@ export class DkgBridge {
     this.fetchFn = options.fetchFn ?? fetch;
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.passphraseResolver = options.passphraseResolver;
-    const envNodeHome = process.env.DKG_HOME?.trim();
-    const managedNodeHome = path.join(this.config.dataDir, 'dkg-node-home');
-    this.nodeHomeDir =
-      options.nodeHomeDir !== undefined
-        ? options.nodeHomeDir
-        : envNodeHome
-          ? envNodeHome
-          : fs.existsSync(path.join(managedNodeHome, 'api.port'))
-            ? managedNodeHome
-            : path.join(os.homedir(), '.dkg');
+    this.explicitNodeHomeDir = options.nodeHomeDir;
     this.lastStatus = DkgStatusSchema.parse({
       connected: false,
       url: this.getApiUrl(),
@@ -596,6 +587,19 @@ export class DkgBridge {
   }
 
   /**
+   * Resolves the local node home at call time so the managed `dkg-node-home` created after
+   * startup is discovered without a restart.
+   */
+  private resolveNodeHomeDir(): string | null {
+    if (this.explicitNodeHomeDir !== undefined) return this.explicitNodeHomeDir;
+    const envNodeHome = process.env.DKG_HOME?.trim();
+    if (envNodeHome) return envNodeHome;
+    const managedNodeHome = path.join(this.config.dataDir, 'dkg-node-home');
+    if (fs.existsSync(path.join(managedNodeHome, 'api.port'))) return managedNodeHome;
+    return path.join(os.homedir(), '.dkg');
+  }
+
+  /**
    * Looks for the local node through its own home directory (`api.port`). A candidate is accepted
    * only if its public identity matches the pinned peer id (or, before any pin exists, because the
    * node itself wrote that port). Nothing else on the machine is probed and no token is sent before
@@ -609,7 +613,7 @@ export class DkgBridge {
       return false;
     }
     if (!isLoopbackHost(baseUrl.hostname)) return false;
-    const home = readLocalNodeHome(this.nodeHomeDir);
+    const home = readLocalNodeHome(this.resolveNodeHomeDir());
     if (!home.port) return false;
     const candidate = `http://127.0.0.1:${home.port}`;
     if (normalizeOrigin(candidate) === normalizeOrigin(this.getApiUrl())) return false;
@@ -640,7 +644,7 @@ export class DkgBridge {
       configuredLoopback = false;
     }
     if (configuredLoopback) {
-      const home = readLocalNodeHome(this.nodeHomeDir);
+      const home = readLocalNodeHome(this.resolveNodeHomeDir());
       if (home.token && home.port && origin === normalizeOrigin(`http://127.0.0.1:${home.port}`)) {
         return home.token;
       }

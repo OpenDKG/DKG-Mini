@@ -97,7 +97,12 @@ interface SpawnCall {
 
 /** npm-style installer spawn vs. the managed node process itself. */
 function isInstallSpawn(args: string[]): boolean {
-  return args.includes('--prefix') || args.includes('install') || args.includes('--omit=dev');
+  return (
+    args.includes('--prefix') ||
+    args.includes('install') ||
+    args.includes('--omit=dev') ||
+    (typeof args[0] === 'string' && args[0].endsWith('npm-cli.js'))
+  );
 }
 
 function makeSpawnFn(hooks: { onInstallSpawn?: () => void } = {}) {
@@ -129,7 +134,7 @@ function entrypointPathFor(dataDir: string): string {
     '@origintrail-official',
     'dkg',
     'dist',
-    'index.js',
+    'cli.js',
   );
 }
 
@@ -165,6 +170,18 @@ function pickNodeStatus(raw: unknown): Record<string, any> {
   return raw as Record<string, any>;
 }
 
+function getHeaderValue(init: any, name: string): string | undefined {
+  const headers = init?.headers;
+  if (!headers) return undefined;
+  if (typeof headers.get === 'function') {
+    return headers.get(name) ?? headers.get(name.toLowerCase()) ?? undefined;
+  }
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === name.toLowerCase()) return String(value);
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -186,6 +203,7 @@ describe('DkgNodeSupervisor', () => {
       }
     }
     fs.rmSync(dataDir, { recursive: true, force: true });
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -322,6 +340,10 @@ describe('DkgNodeSupervisor', () => {
 
     const installs = installCalls();
     expect(installs.length).toBeGreaterThanOrEqual(1);
+    for (const call of installs) {
+      expect(call.options.cwd).toBe(path.join(dataDir, 'dkg-node'));
+      expect(call.options.windowsHide).toBe(true);
+    }
     for (const call of calls) {
       expect(call.options.windowsHide).toBe(true);
     }
@@ -333,7 +355,7 @@ describe('DkgNodeSupervisor', () => {
     const env = (nodeCall.options.env ?? {}) as Record<string, string>;
     expect(env.DKG_HOME).toBe(path.join(dataDir, 'dkg-node-home'));
     expect(nodeCall.args).toContain('start');
-    expect(nodeCall.args.join(' ')).toContain('--foreground');
+    expect(nodeCall.args).toContain('--foreground');
   });
 
   it('caps and rotates the managed node log file', async () => {
@@ -486,6 +508,110 @@ describe('DkgNodeSupervisor', () => {
 
     expect(spawnFn).not.toHaveBeenCalled();
     expect((sup.getStatus() as any).state).toBe('not_installed');
+  });
+
+  it('.runtime-bin shim is created and prepended to PATH for install and node spawns', async () => {
+    const store = new MemoryStore();
+    const entrypointPath = entrypointPathFor(dataDir);
+    const { spawnFn, calls, installCalls } = makeSpawnFn({
+      onInstallSpawn: () => writeEntrypoint(entrypointPath),
+    });
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    await sup.installAndStart();
+
+    const shimDir = path.join(dataDir, 'dkg-node', '.runtime-bin');
+    if (process.platform === 'win32') {
+      const shimFile = path.join(shimDir, 'node.cmd');
+      expect(fs.existsSync(shimFile)).toBe(true);
+      expect(fs.readFileSync(shimFile, 'utf8')).toContain(process.execPath);
+    } else {
+      expect(fs.existsSync(path.join(shimDir, 'node'))).toBe(true);
+    }
+
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    const expectedPrefix = `${shimDir}${path.delimiter}`;
+    for (const call of calls) {
+      const env = (call.options.env ?? {}) as Record<string, string | undefined>;
+      expect(env.PATH).toBeDefined();
+      expect(env.PATH!.startsWith(expectedPrefix)).toBe(true);
+      if (process.platform === 'win32' && process.env.Path !== undefined) {
+        expect(env.Path).toBeDefined();
+        expect(env.Path!.startsWith(expectedPrefix)).toBe(true);
+      }
+    }
+
+    const installs = installCalls();
+    expect(installs.length).toBeGreaterThan(0);
+    for (const call of installs) {
+      expect(call.options.cwd).toBe(path.join(dataDir, 'dkg-node'));
+      expect(call.options.windowsHide).toBe(true);
+    }
+  });
+
+  it('launchAndProbe writes a default config.json with apiPort 9200 when missing, and preserves an existing one', async () => {
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const configPath = path.join(dataDir, 'dkg-node-home', 'config.json');
+
+    const supA = makeSupervisor({
+      store: new MemoryStore(),
+      spawnFn: makeSpawnFn().spawnFn,
+      probeFn: vi.fn(async () => true),
+      entrypointPath,
+    });
+    await supA.start();
+    expect(fs.existsSync(configPath)).toBe(true);
+    const freshConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    expect(freshConfig).toMatchObject({
+      name: 'dkg-mini-local',
+      apiPort: 9200,
+      listenPort: 0,
+      nodeRole: 'edge',
+    });
+    await supA.close();
+
+    const customConfig = { name: 'custom', apiPort: 9999 };
+    fs.writeFileSync(configPath, JSON.stringify(customConfig));
+    const supB = makeSupervisor({
+      store: new MemoryStore(),
+      spawnFn: makeSpawnFn().spawnFn,
+      probeFn: vi.fn(async () => true),
+      entrypointPath,
+    });
+    await supB.start();
+
+    const preservedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    expect(preservedConfig.name).toBe('custom');
+    expect(preservedConfig.apiPort).toBe(9999);
+  });
+
+  it('defaultProbe falls back to port 9200 and sends the node auth.token as a Bearer header', async () => {
+    const store = new MemoryStore();
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const tokenPath = path.join(dataDir, 'dkg-node-home', 'auth.token');
+    fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+    fs.writeFileSync(tokenPath, 'test-token-abc\n# comment\n\n');
+
+    const { spawnFn } = makeSpawnFn();
+    const fetchMock = vi.fn(async (_url: string, _init?: any) =>
+      new Response(JSON.stringify({ version: '10.1.3' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn: undefined, entrypointPath });
+    const started = await sup.start();
+
+    expect(started).toBe(true);
+    expect((sup.getStatus() as any).state).toBe('running');
+    expect(fetchMock).toHaveBeenCalled();
+    const [calledUrl, init] = fetchMock.mock.calls[0]!;
+    expect(String(calledUrl).startsWith('http://127.0.0.1:9200/api/status')).toBe(true);
+    expect(getHeaderValue(init, 'authorization')).toBe('Bearer test-token-abc');
+    expect((sup.getStatus() as any).version).toBe('10.1.3');
   });
 });
 
