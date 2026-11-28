@@ -39,6 +39,29 @@ import { isTauriRuntime } from './tauri';
 const DAEMON_URL_KEY = 'dkg-mini-daemon-url';
 const BEARER_TOKEN_KEY = 'dkg-mini-bearer-token';
 
+export type ManagedDkgNodeState =
+  | 'not_installed'
+  | 'installing'
+  | 'starting'
+  | 'running'
+  | 'stopped'
+  | 'error';
+
+export interface ManagedDkgNodeStatus {
+  state: ManagedDkgNodeState;
+  phase?: string | null;
+  percent?: number | null;
+  pid?: number | null;
+  lastError?: string | null;
+  version?: string | null;
+  available?: boolean;
+  enabled: boolean;
+  installed: boolean;
+  nodeDir: string;
+  nodeHomeDir: string;
+  updatedAt: string;
+}
+
 export interface DaemonSettings {
   aiProvider?: string;
   opencodeUrl?: string;
@@ -673,6 +696,27 @@ export const daemonApi = {
   getDkgStatus: () => apiFetch<DkgStatus>('/api/dkg/status'),
 
   syncDkg: () => apiFetch<{ synced?: number; status?: DkgStatus }>('/api/dkg/sync', { method: 'POST' }),
+
+  getManagedDkgNodeStatus: () =>
+    apiFetch<ManagedDkgNodeStatus>('/api/dkg/node/status'),
+
+  installManagedDkgNode: () =>
+    apiFetch<ManagedDkgNodeStatus>('/api/dkg/node/install', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  startManagedDkgNode: () =>
+    apiFetch<ManagedDkgNodeStatus>('/api/dkg/node/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  stopManagedDkgNode: () =>
+    apiFetch<ManagedDkgNodeStatus>('/api/dkg/node/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 
   getSettings: (): Promise<DaemonSettings> =>
     apiFetch<{ settings?: DaemonSettings } & DaemonSettings>('/api/settings').then(

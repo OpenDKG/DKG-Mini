@@ -40,6 +40,7 @@ import {
   getConfiguredDaemonUrl,
   setConfiguredDaemonConfig,
   type DetectedApiKeyProvider,
+  type ManagedDkgNodeStatus,
 } from '../../lib/api';
 import type { DockSide } from '../../lib/tauri';
 import {
@@ -146,6 +147,9 @@ export function SettingsModal({
   const [syncing, setSyncing] = useState(false);
   const [repairingAll, setRepairingAll] = useState(false);
   const [repairingDkg, setRepairingDkg] = useState(false);
+  const [managedNode, setManagedNode] = useState<ManagedDkgNodeStatus | null>(null);
+  const [nodeBusy, setNodeBusy] = useState<string | null>(null);
+  const [nodeActionError, setNodeActionError] = useState<string | null>(null);
 
   const [accentScope, setAccentScope] = useState<'mode' | 'global'>('mode');
   const [clearTarget, setClearTarget] = useState<string>('all');
@@ -202,6 +206,73 @@ export function SettingsModal({
       cancelled = true;
     };
   }, [open, daemonOnline]);
+
+  // Local on-demand DKG node (#219). Never fetched on initial app load; only while the modal is open.
+  useEffect(() => {
+    if (!open || !daemonOnline) return;
+    let cancelled = false;
+    void daemonApi
+      .getManagedDkgNodeStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setManagedNode(status);
+        setNodeActionError(null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, daemonOnline]);
+
+  // Poll install/start progress, then let the existing WS-driven status props take over.
+  useEffect(() => {
+    if (!open || !daemonOnline) return;
+    const state = managedNode?.state;
+    if (state !== 'installing' && state !== 'starting') return;
+
+    let cancelled = false;
+    const interval = setInterval(() => {
+      void daemonApi
+        .getManagedDkgNodeStatus()
+        .then((status) => {
+          if (cancelled) return;
+          setManagedNode(status);
+          if (status.state === 'running') {
+            void onRepairServices?.('dkg');
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [open, daemonOnline, managedNode?.state, onRepairServices]);
+
+  const handleManagedNodeAction = async (action: 'install' | 'start' | 'stop') => {
+    if (nodeBusy !== null || !daemonOnline) return;
+    setNodeBusy(action);
+    setNodeActionError(null);
+    try {
+      const next =
+        action === 'install'
+          ? await daemonApi.installManagedDkgNode()
+          : action === 'start'
+            ? await daemonApi.startManagedDkgNode()
+            : await daemonApi.stopManagedDkgNode();
+      setManagedNode(next);
+      if (next.state === 'running') {
+        void onRepairServices?.('dkg');
+      }
+    } catch (err) {
+      setNodeActionError(
+        err instanceof Error ? err.message : 'Local DKG node action failed',
+      );
+    } finally {
+      setNodeBusy(null);
+    }
+  };
 
   const handleSaveAiSettings = async (clearKey = false) => {
     setSavingAi(true);
@@ -379,6 +450,59 @@ export function SettingsModal({
       summary: servicesHealth?.dkg.summary ?? 'Awaiting health check',
     },
   ];
+
+  const managedNodeState = managedNode?.state ?? null;
+  const managedNodeBadge =
+    managedNodeState === 'not_installed'
+      ? {
+          label: 'Standby — not installed',
+          pill: 'border-slate-400/30 bg-slate-500/15 text-slate-300',
+          dot: 'bg-slate-400',
+        }
+      : managedNodeState === 'installing'
+        ? {
+            label: 'Installing…',
+            pill: 'border-amber-400/35 bg-amber-500/15 text-amber-300',
+            dot: 'bg-amber-400',
+          }
+        : managedNodeState === 'starting'
+          ? {
+              label: 'Starting…',
+              pill: 'border-amber-400/35 bg-amber-500/15 text-amber-300',
+              dot: 'bg-amber-400',
+            }
+          : managedNodeState === 'running'
+            ? {
+                label:
+                  managedNode?.pid !== undefined && managedNode?.pid !== null
+                    ? `Running (PID ${managedNode.pid})`
+                    : 'Running',
+                pill: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300',
+                dot: 'bg-emerald-400',
+              }
+            : managedNodeState === 'stopped'
+              ? {
+                  label: 'Stopped',
+                  pill: 'border-slate-400/30 bg-slate-500/15 text-slate-300',
+                  dot: 'bg-slate-400',
+                }
+              : managedNodeState === 'error'
+                ? {
+                    label: 'Error',
+                    pill: 'border-rose-400/35 bg-rose-500/15 text-rose-300',
+                    dot: 'bg-rose-400',
+                  }
+                : {
+                    label: 'Checking…',
+                    pill: 'border-slate-400/30 bg-slate-500/15 text-slate-300',
+                    dot: 'bg-slate-400',
+                  };
+  const managedNodeActive =
+    managedNodeState === 'installing' || managedNodeState === 'starting';
+  const managedNodePercent =
+    typeof managedNode?.percent === 'number'
+      ? Math.max(0, Math.min(100, managedNode.percent))
+      : null;
 
   return (
     <motion.div
@@ -898,6 +1022,93 @@ export function SettingsModal({
                 <p className="text-amber-300">Last error: {dkgStatus.lastError}</p>
               )}
               <p className="text-slate-500">{dkgAutoRepairLine}</p>
+            </div>
+            <div className='mt-2.5 border-t border-[var(--border-subtle)] pt-2.5'>
+              <div className='flex items-center justify-between gap-2'>
+                <span className='font-mono-axiom text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--text-secondary)]'>
+                  Local DKG Node (On-Demand)
+                </span>
+                <span
+                  className={`font-mono-axiom inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${managedNodeBadge.pill}`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${managedNodeBadge.dot}`} />
+                  <span>{managedNodeBadge.label}</span>
+                </span>
+              </div>
+
+              {managedNodeActive && (
+                <div className='mt-1.5'>
+                  {managedNode?.phase && (
+                    <p className='font-mono-axiom truncate text-[9px] text-[var(--text-muted)]'>
+                      {managedNode.phase}
+                    </p>
+                  )}
+                  {managedNodePercent !== null && (
+                    <div className='mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-input)]'>
+                      <div
+                        className='h-full rounded-full transition-all duration-500'
+                        style={{
+                          width: `${managedNodePercent}%`,
+                          background: modeTheme.accentHex,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {managedNodeState === 'error' && (
+                <p className='font-mono-axiom mt-1.5 text-[10px] text-rose-400'>
+                  {managedNode?.lastError ?? 'Local DKG node reported an error.'}
+                </p>
+              )}
+              {nodeActionError && (
+                <p className='font-mono-axiom mt-1.5 text-[10px] text-rose-400'>
+                  {nodeActionError}
+                </p>
+              )}
+
+              <div className='mt-2 flex flex-wrap items-center gap-1.5'>
+                {(managedNodeState === 'not_installed' || managedNodeState === 'error') && (
+                  <button
+                    type='button'
+                    disabled={nodeBusy !== null || !daemonOnline}
+                    onClick={() => void handleManagedNodeAction('install')}
+                    className='inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45'
+                  >
+                    <RefreshCw size={11} className={nodeBusy === 'install' ? 'animate-spin' : ''} />
+                    <span>{nodeBusy === 'install' ? 'Installing…' : 'Install Local Node'}</span>
+                  </button>
+                )}
+                {managedNodeState === 'stopped' && (
+                  <button
+                    type='button'
+                    disabled={nodeBusy !== null || !daemonOnline}
+                    onClick={() => void handleManagedNodeAction('start')}
+                    className='inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45'
+                  >
+                    <RefreshCw size={11} className={nodeBusy === 'start' ? 'animate-spin' : ''} />
+                    <span>{nodeBusy === 'start' ? 'Starting…' : 'Start Node'}</span>
+                  </button>
+                )}
+                {(managedNodeState === 'running' || managedNodeState === 'starting') && (
+                  <button
+                    type='button'
+                    disabled={nodeBusy !== null || !daemonOnline}
+                    onClick={() => void handleManagedNodeAction('stop')}
+                    className='inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45'
+                  >
+                    <RefreshCw size={11} className={nodeBusy === 'stop' ? 'animate-spin' : ''} />
+                    <span>{nodeBusy === 'stop' ? 'Stopping…' : 'Stop Node'}</span>
+                  </button>
+                )}
+              </div>
+
+              {!daemonOnline && (
+                <p className='font-mono-axiom mt-1.5 text-[10px] text-amber-300'>
+                  Daemon offline — local node controls unavailable.
+                </p>
+              )}
             </div>
           </div>
 
