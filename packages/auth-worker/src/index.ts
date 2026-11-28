@@ -151,6 +151,12 @@ const DEFAULT_CF_MAIL_FROM = 'noreply@auth.opendkg.org';
 const HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const HEX_REGEX = /^[0-9a-f]+$/i;
+// Address-list, display-name and quoting syntax, plus control and invisible format characters.
+// A mail provider may read these as a different recipient than the string we rate-limit.
+const EMAIL_FORBIDDEN_CHARS = /[<>",;:()[\]\\\p{C}]/u;
+// Dot-separated non-empty labels of letters, digits and hyphens (including non-ASCII letters).
+const EMAIL_DOMAIN_REGEX = /^[\p{L}\p{M}\p{N}-]+(\.[\p{L}\p{M}\p{N}-]+)+$/u;
+const DOTLESS_MAILBOX_DOMAINS = new Set(['gmail.com', 'googlemail.com']);
 const OTP_TTL_MS = 10 * 60 * 1000;
 const KEY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -218,10 +224,60 @@ function normalizeAndValidateEmail(raw: unknown): { valid: boolean; email: strin
   }
   const email = raw.trim();
   const emailNormalized = email.toLowerCase();
-  if (!email || email.length > 254 || !EMAIL_REGEX.test(emailNormalized)) {
+  if (
+    !email ||
+    email.length > 254 ||
+    !EMAIL_REGEX.test(emailNormalized) ||
+    EMAIL_FORBIDDEN_CHARS.test(email) ||
+    !EMAIL_DOMAIN_REGEX.test(emailNormalized.slice(emailNormalized.indexOf('@') + 1))
+  ) {
     return { valid: false, email, emailNormalized };
   }
   return { valid: true, email, emailNormalized };
+}
+
+/**
+ * The mailbox an address most likely reaches, used only as a rate-limit key (never as
+ * account identity): `+tag` removed, Gmail dots removed, domain in its IDNA form.
+ */
+function mailboxRateLimitKey(emailNormalized: string): string {
+  const at = emailNormalized.indexOf('@');
+  let local = emailNormalized.slice(0, at).normalize('NFKC').toLowerCase();
+  let domain = emailNormalized.slice(at + 1);
+  try {
+    domain = new URL(`http://${domain}`).hostname.replace(/\.+$/, '');
+  } catch {
+    // Not a resolvable host name: keep the validated spelling.
+  }
+  local = local.split('+')[0] || local;
+  if (DOTLESS_MAILBOX_DOMAINS.has(domain)) {
+    local = local.replace(/\./g, '') || local;
+    domain = 'gmail.com';
+  }
+  return `${local}@${domain}`;
+}
+
+/** One IPv6 subscriber normally holds a whole /64, so that prefix is the client. */
+function ipRateLimitKey(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  let canonical: string;
+  try {
+    // The URL parser validates, lowercases, strips leading zeros and turns a dotted tail into hex.
+    canonical = new URL(`http://[${ip.split('%')[0]}]/`).hostname.slice(1, -1);
+  } catch {
+    return ip;
+  }
+  const [head = '', tail] = canonical.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail ? tail.split(':') : [];
+  const zeros = tail === undefined ? 0 : 8 - headGroups.length - tailGroups.length;
+  const groups = [...headGroups, ...Array<string>(zeros).fill('0'), ...tailGroups];
+  if (groups.slice(0, 5).every((g) => g === '0') && groups[5] === 'ffff') {
+    const high = parseInt(groups[6]!, 16);
+    const low = parseInt(groups[7]!, 16);
+    return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+  }
+  return `${groups.slice(0, 4).join(':')}::/64`;
 }
 
 function randomHex(length: number): string {
@@ -639,8 +695,8 @@ async function handleOtpRequest(
   await enforceRateLimits(
     env.DB,
     [
-      { bucket: `ip:${clientIp}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
-      { bucket: `email:${emailNormalized}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
+      { bucket: `ip:${ipRateLimitKey(clientIp)}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
+      { bucket: `email:${mailboxRateLimitKey(emailNormalized)}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
     ],
     nowMs
   );
@@ -972,7 +1028,7 @@ async function handleKeyChallenge(request: Request, env: AuthWorkerEnv): Promise
   const nowMs = Date.now();
   await enforceRateLimits(
     env.DB,
-    [{ bucket: `key_ip:${getClientIp(request)}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
+    [{ bucket: `key_ip:${ipRateLimitKey(getClientIp(request))}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
     nowMs
   );
 

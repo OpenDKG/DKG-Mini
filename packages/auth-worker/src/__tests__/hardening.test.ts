@@ -188,3 +188,72 @@ describe('#33 DEV_RETURN_OTP never leaks a code', () => {
     expect(body.devCode).toMatch(/^\d{6}$/);
   });
 });
+
+describe('#42 bucket rotation', () => {
+  it.each([
+    'xN<victim@gmail.com>',
+    '<victim@gmail.com>',
+    '"v"@example.com',
+    'a,victim@example.com',
+    'victim;x@example.com',
+    'mailto:victim@example.com',
+    'victim(x)@example.com',
+    'victim@[203.0.113.1]',
+    'vic\\tim@example.com',
+    'vic\u200btim@example.com',
+    'victim@example.com.',
+    'victim@.example.com',
+    'victim@exa%6dple.com',
+    'victim@example.com/x.yz',
+  ])('rejects the address form %j', async (email) => {
+    const { sent, call } = mailEnv(new SqliteD1());
+    const response = await call(post('/v1/otp/request', { email }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'INVALID_EMAIL' });
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each([
+    ['plus-tags', (i: number) => `victim+${i}@example.com`],
+    ['Gmail dots, tags and googlemail', (i: number) =>
+      ['victim@gmail.com', 'v.ictim@gmail.com', 'vi.c.tim+a@gmail.com', 'VICTIM@googlemail.com', 'v.i.c.t.i.m@googlemail.com', 'victim+z@GMail.com'][i % 6]!],
+    ['full-width domain spellings', (i: number) =>
+      i % 2 === 0 ? 'victim@example.com' : 'victim@\uff45xample.com'],
+  ])('counts %s against one mailbox bucket', async (_name, emailFor) => {
+    const { sent, call } = mailEnv(new SqliteD1());
+    const statuses: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      statuses.push((await call(post('/v1/otp/request', { email: emailFor(i) }, `203.0.113.${i + 1}`))).status);
+    }
+    expect(tally(statuses)).toEqual({ 200: 5, 429: 7 });
+    expect(sent).toHaveLength(5);
+  });
+
+  it('keeps dots significant outside Gmail', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    for (let i = 0; i < 5; i++) {
+      expect((await call(post('/v1/otp/request', { email: 'first.last@example.com' }))).status).toBe(200);
+    }
+    expect((await call(post('/v1/otp/request', { email: 'firstlast@example.com' }))).status).toBe(200);
+  });
+
+  it('counts a whole IPv6 /64 as one client, and a different /64 separately', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    const statuses: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const ip = i % 2 === 0 ? `2001:db8:1:2::${(i + 1).toString(16)}` : `2001:0DB8:0001:0002:aaaa:bbbb:cccc:${(i + 1).toString(16)}`;
+      statuses.push((await call(post('/v1/otp/request', { email: `u${i}@example.com` }, ip))).status);
+    }
+    expect(tally(statuses)).toEqual({ 200: 15, 429: 5 });
+    expect((await call(post('/v1/otp/request', { email: 'other@example.com' }, '2001:db8:1:3::1'))).status).toBe(200);
+  });
+
+  it('treats an IPv4-mapped IPv6 address as that IPv4 address, not as part of one shared /64', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    for (let i = 0; i < 15; i++) {
+      expect((await call(post('/v1/otp/request', { email: `m${i}@example.com` }, '198.51.100.1'))).status).toBe(200);
+    }
+    expect((await call(post('/v1/otp/request', { email: 'm15@example.com' }, '::ffff:198.51.100.1'))).status).toBe(429);
+    expect((await call(post('/v1/otp/request', { email: 'm16@example.com' }, '::ffff:198.51.100.2'))).status).toBe(200);
+  });
+});
