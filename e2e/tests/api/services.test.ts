@@ -141,9 +141,15 @@ describe('api: uploads, clipboard, history, tools', () => {
   row('api.tools.capture-safe-path', 'captures stay inside the Captures folder and bad data is 400', {}, async (r) => {
     const reply = await capture('../../../escape.png', b64('PNG'));
     const bad = await capture('bad', '!!!');
+    // #199: the JSON reply carries { fileName, sizeBytes } and never the host absolute path.
+    const folder = await s.daemon.ok('POST', '/api/tools/open-captures', { open: false });
     await r.expect('inside the folder', () => {
-      expect(path.basename(reply.data.path)).toMatch(/^escape.*\.png$/);
-      expect(path.basename(path.dirname(reply.data.path))).toBe('Captures');
+      expect(reply.data).not.toHaveProperty('path');
+      expect(reply.data.fileName).toMatch(/^escape.*\.png$/);
+      expect(reply.data.sizeBytes).toBeGreaterThan(0);
+      const saved = path.join(folder.path, reply.data.fileName);
+      expect(path.basename(path.dirname(saved))).toBe('Captures');
+      expect(fs.readFileSync(saved, 'utf8')).toBe('PNG');
       expect(bad.status).toBe(400);
     });
   });
@@ -151,9 +157,17 @@ describe('api: uploads, clipboard, history, tools', () => {
     const first = await capture('meeting.png', b64('FIRST-CAPTURE'));
     expect(first.status).toBe(201);
     const second = await capture('meeting.png', b64('SECOND'));
+    // #199: replies expose { fileName, sizeBytes }; resolve the file inside Captures instead.
+    const folder = await s.daemon.ok('POST', '/api/tools/open-captures', { open: false });
     await r.expect('the first file is intact', () => {
-      expect(fs.readFileSync(first.data.path, 'utf8')).toBe('FIRST-CAPTURE');
-      if (second.status === 201) expect(second.data.path).not.toBe(first.data.path);
+      expect(first.data).not.toHaveProperty('path');
+      expect(first.data.fileName).toMatch(/^meeting.*\.png$/);
+      expect(fs.readFileSync(path.join(folder.path, first.data.fileName), 'utf8')).toBe('FIRST-CAPTURE');
+      if (second.status === 201) {
+        expect(second.data).not.toHaveProperty('path');
+        expect(second.data.fileName).not.toBe(first.data.fileName);
+        expect(fs.existsSync(path.join(folder.path, second.data.fileName))).toBe(true);
+      }
     });
   });
   row('api.tools.sandbox-policy-and-captures', 'the sandbox policy is listed and the captures folder is created', {}, async (r) => {

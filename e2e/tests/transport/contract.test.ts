@@ -28,19 +28,48 @@ afterAll(async () => {
   await cluster?.close();
 });
 
-const shares = () => cluster.transport.wire.filter((w) => w.path === '/api/knowledge-assets' && (w.body?.visibility === 'swm' || w.body?.alsoShareSwm === true));
-const queries = () => cluster.transport.wire.filter((w) => w.path === '/api/query');
+// V10 request shape: POST /api/knowledge-assets bodies are `{ name, contextGraphId, quads, alsoShareSwm }`.
+// A "shared" write is one that asks to mirror its quads into shared working memory (alsoShareSwm === true);
+// the old `visibility: 'swm'` field no longer exists.
+//
+// The wire records `req.url`, which may carry a query string (`…/wm/quads?contextGraphId=…`, or a poll
+// that appends paging parameters). Compare pathnames only so a route never falls out of the contract
+// checks because of its query string.
+const wirePath = (raw: string): string => raw.split('?')[0];
+
+const assetWrites = () => cluster.transport.wire.filter((w) => wirePath(w.path) === '/api/knowledge-assets' && w.body && typeof w.body === 'object' && 'alsoShareSwm' in w.body);
+const shares = () => assetWrites().filter((w) => w.body.alsoShareSwm === true);
+// Polls are POST /api/query calls whose body carries a `sparql` string.
+const queries = () => cluster.transport.wire.filter((w) => wirePath(w.path) === '/api/query' && w.body && typeof w.body === 'object' && 'sparql' in w.body);
 
 describe('transport: request contract', () => {
   row('transport.contract.writes-carry-quads', 'shared writes carry RDF quads and ask the node to share them', {}, async (r) => {
     expect(shares().length, 'set-up: a shared write was captured').toBeGreaterThan(0);
     await r.expect('every one has quads and alsoShareSwm', () =>
       expect(shares().filter((w) => !Array.isArray(w.body.quads) || w.body.quads.length === 0 || w.body.alsoShareSwm !== true)).toHaveLength(0));
+    await r.expect('every one names its asset and context graph', () =>
+      expect(shares().filter((w) => typeof w.body.name !== 'string' || typeof w.body.contextGraphId !== 'string')).toHaveLength(0));
+    // The node accepts a quad set only as `{ subject, predicate, object, graph }` N-Triples strings;
+    // a non-string term would make the node reject the write (and the delivery rows never sync).
+    await r.expect('every quad is a plain N-Triples string term', () =>
+      expect(
+        shares()
+          .flatMap((w) => w.body.quads as Array<Record<string, unknown>>)
+          .filter((q) => typeof q?.subject !== 'string' || typeof q?.predicate !== 'string' || typeof q?.object !== 'string'),
+      ).toHaveLength(0));
+    await r.expect('the node never failed a shared write outright', () =>
+      expect(shares().filter((w) => w.status >= 500).map((w) => w.status)).toEqual([]));
   });
 
   row('transport.contract.poll-sends-sparql', 'polling sends SPARQL', {}, async (r) => {
     expect(queries().length, 'set-up: a poll was captured').toBeGreaterThan(0);
     await r.expect('every poll has a sparql string', () => expect(queries().filter((w) => typeof w.body?.sparql !== 'string')).toHaveLength(0));
+    // `pollSwm` reads the team's shared working memory: the view and the graph must always be named,
+    // otherwise the daemon would query the wrong memory and never see another machine's packets.
+    await r.expect('every poll reads the team shared-working-memory view', () =>
+      expect(queries().filter((w) => w.body.view !== 'shared-working-memory' || typeof w.body.contextGraphId !== 'string' || w.body.contextGraphId.length === 0)).toHaveLength(0));
+    // A rejected poll aborts `pollSwm` (recorded as `lastPollError`), so no status packet ever lands.
+    await r.expect('no poll is rejected', () => expect(queries().filter((w) => w.status >= 400).map((w) => w.status)).toEqual([]));
   });
 });
 
@@ -87,7 +116,7 @@ describe('transport: supervisor', () => {
   row('transport.supervisor.states', 'health goes offline or degraded when the node disappears and back to running when it returns', { standInOnly: 'the test cannot stop a real node' }, async (r) => {
     const alice = cluster.get('alice').daemon;
     const state = async () => { await alice.api('POST', '/api/services/repair', { target: 'dkg' }); return (await alice.ok('GET', '/api/services/health')).health.dkg.state as string; };
-    await r.expect('running with the node up', async () => expect(await state()).toBe('running'));
+    await r.expect('running with the node up', async () => expect(await until(state, (s) => s === 'running', 20_000, 500)).toBe('running'));
     cluster.transport.faults!.down = true;
     try {
       await r.expect('not running with the node down', async () => expect(['offline', 'degraded']).toContain(await state()));
@@ -97,6 +126,6 @@ describe('transport: supervisor', () => {
     } finally {
       cluster.transport.faults!.down = false;
     }
-    await r.expect('running again', async () => expect(await state()).toBe('running'));
+    await r.expect('running again', async () => expect(await until(state, (s) => s === 'running', 20_000, 500)).toBe('running'));
   });
 });

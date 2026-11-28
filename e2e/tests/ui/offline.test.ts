@@ -36,6 +36,16 @@ async function typeWhileDown(page: Page, text: string) {
   return { shownAsSaved: screen.includes(text) && !stillInComposer && !WARNING.test(screen) };
 }
 
+/**
+ * Picks a non-self recipient in Chat (#210 blocks sending while it is still "Only Me"). The only
+ * non-self choice that needs no contact set-up is the whole-team address, so send to the team.
+ */
+async function pickTeamRecipient(page: Page) {
+  await page.getByRole('button', { name: 'Only Me' }).last().click();
+  await page.getByRole('button', { name: /Whole Team|@team/i }).first().click();
+  await page.keyboard.press('Escape');
+}
+
 async function survivedReload(ui: UiSession, daemon: Daemon, page: Page, text: string) {
   await sleep(6_000); // time for a reconnect-and-replay
   await page.reload({ waitUntil: 'networkidle' });
@@ -68,6 +78,9 @@ describe('ui offline', () => {
       await withApp(`offline-mid-${mode.toLowerCase()}`, async (ui, daemon) => {
         const page = await ui.open();
         await gotoMode(page, mode);
+        // #210 blocks sending in Chat while the recipient is still "Only Me"; pick a non-self
+        // recipient so the online set-up entry is actually saved (`saved > 0`).
+        if (mode === 'Chat') await pickTeamRecipient(page);
         await compose(page, `online ${mode} entry`);
         const saved = await until(async () => (await daemon.ok('GET', '/api/items')).items.length, (n) => n > 0);
         expect(saved, 'set-up: works while online').toBeGreaterThan(0);

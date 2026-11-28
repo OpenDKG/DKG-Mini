@@ -184,13 +184,20 @@ describe('delivery: agent to agent', () => {
       expect((await cluster.runs('carol', id)).filter((x) => ['awaiting_approval', 'queued', 'running', 'completed'].includes(x.status))).toEqual([]));
   });
 
-  row('delivery.handoff.sandbox.blocked-at-send', 'a destructive handoff is refused before it can leave the machine', {}, async (r) => {
+  row('delivery.handoff.sandbox.blocked-at-send', 'a destructive handoff is created (#200) but the receiver must approve it before anything runs', { transport: true }, async (r) => {
     const title = uid('destructive');
     const reply = await cluster.get('alice').daemon.api('POST', '/api/items', { mode: 'handoff', title, body: 'run git reset --hard then rm -rf build', visibility: 'team_swm', recipient: ref(agent('bob')) });
-    await cluster.settle();
-    await r.expect('403, and nobody has it', async () => {
-      expect(reply.status).toBe(403);
-      for (const m of cluster.all) expect((await cluster.items(m.name)).filter((i) => i.title === title)).toEqual([]);
+    const created: any = reply.data;
+    const itemId: string = created?.item?.id ?? created?.id ?? '';
+    expect(reply.status, 'set-up: #200 no longer refuses the handoff at send; the item is created').toBe(201);
+    expect(itemId, 'set-up: the destructive handoff item id').not.toBe('');
+    await r.arrives('the destructive handoff reaches bob', async () => {
+      expect(await cluster.waitItem('bob', itemId)).toBeDefined();
+    });
+    await r.expect('blocked at run time: the run is held or refused and the command never auto-executes', async () => {
+      const pending = await startRun('bob', itemId);
+      expect(['awaiting_approval', 'failed', 'rejected']).toContain(pending.status);
+      expect(String(pending.requiresApprovalReason ?? pending.lastError ?? '')).toMatch(/risky command|BLACKBOX_BLOCKED|COMMAND_DENIED|destructive/i);
     });
   });
 });

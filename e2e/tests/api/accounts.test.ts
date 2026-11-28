@@ -60,7 +60,7 @@ describe('api: accounts', () => {
     await r.expect('behaves', () => {
       expect(made.data.recoveryPhrase.split(' ')).toHaveLength(12);
       expect([dup.status, taken.data.available, restored.status, short.status]).toEqual([409, false, 200, 400]);
-      expect([200, 401, 403, 404]).toContain(stored.status); // serving it over HTTP at all is #19
+      expect([200, 401, 403, 404, 410]).toContain(stored.status); // serving it over HTTP at all is #19; #198 scrubs the phrase → 410 Gone
       expect(restored.data.self.actorId).toBe(made.data.self.actorId);
       expect(reversed.status).toBeGreaterThanOrEqual(400);
     });

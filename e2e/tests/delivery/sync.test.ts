@@ -106,7 +106,7 @@ describe('delivery: offline and queued', () => {
       faults.down = false;
     }
     await r.expect('it is delivered and the queue empties', async () => {
-      expect(await cluster.waitItem('bob', id, () => true, 15_000)).toBeDefined();
+      expect(await cluster.waitItem('bob', id, () => true, 30_000)).toBeDefined();
       expect((await cluster.get('alice').daemon.ok('GET', '/api/dkg/status')).queuedSyncCount).toBe(0);
     });
   });

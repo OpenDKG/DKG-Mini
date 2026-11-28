@@ -66,9 +66,18 @@ describe('api: handoff runs', () => {
     await r.expect('one run', async () => expect(await runsOf(item.id)).toHaveLength(1));
   });
 
-  row('api.handoffs.destructive-blocked', 'destructive instructions are refused with 403', {}, async (r) => {
+  row('api.handoffs.destructive-blocked', 'destructive instructions are accepted (#200) but blocked at run time, never executed', {}, async (r) => {
     const reply = await s.daemon.api('POST', '/api/items', { mode: 'handoff', title: 'bad', body: 'please run rm -rf /tmp/x', recipient: { kind: 'agent', handle: '@owner/opencode' } });
-    await r.expect('403', () => expect(reply.status).toBe(403));
+    const created: any = reply.data;
+    const itemId: string = created?.item?.id ?? created?.id ?? '';
+    expect(reply.status, 'set-up: #200 no longer refuses the handoff at send; the item is created').toBe(201);
+    expect(itemId, 'set-up: the handoff item id').not.toBe('');
+    const pending = (await s.daemon.ok('POST', `/api/handoffs/${itemId}/run`, {})).run;
+    await r.expect('blocked at run time: the run is refused or held for approval, and the agent is never invoked', () => {
+      expect(['awaiting_approval', 'failed', 'rejected']).toContain(pending.status);
+      expect(String(pending.requiresApprovalReason ?? pending.lastError ?? '')).toMatch(/risky command|BLACKBOX_BLOCKED|COMMAND_DENIED|destructive/i);
+      expect(s.ai.executions(`task_${itemId}`)).toBe(0);
+    });
   });
 
   row('api.handoffs.plain-english-allowed', 'ordinary words such as "move", "rename" and "format" are not blocked', {}, async (r) => {

@@ -100,10 +100,20 @@ export function defineJourneys(name: ViewportProfile['name']): void {
       await gotoMode(page, 'Remind');
       await compose(page, 'remind me in 6 seconds to stretch');
       expect(await created('to stretch'), 'set-up: saved').toMatchObject({ mode: 'reminder' });
-      await r.expect('the alarm appears', async () => expect(await see(page, /REMINDER ALARM TRIGGERED/i, 25_000)).toMatch(/REMINDER ALARM TRIGGERED/i));
+      const done = page.getByRole('button', { name: 'Done', exact: true });
+      const snooze = page.getByRole('button', { name: 'Snooze 5m', exact: true });
+      // #226: the alarm banner shows "Alarm · …" with "Snooze 5m" and "Done" buttons.
+      const alarm = /\bAlarm\b.*(?:\d|Today|AM|PM|UTC|Due Now)/i;
+      await r.expect('the alarm appears', async () => {
+        const text = await see(page, alarm, 25_000).catch(() => '');
+        expect(text).toMatch(/\bAlarm\b/i);
+        expect(await snooze.count()).toBeGreaterThan(0);
+      });
       await ui.shot(page, 'reminder-alarm');
-      await page.getByRole('button', { name: 'Acknowledge' }).click();
-      await r.expect('it clears', async () => expect(await until(() => bodyText(page), (t) => !/REMINDER ALARM TRIGGERED/i.test(t))).not.toMatch(/REMINDER ALARM TRIGGERED/i));
+      await done.first().click();
+      await r.expect('acknowledging it clears the alarm', async () => {
+        expect(await until(() => snooze.count(), (n) => n === 0, 10_000)).toBe(0);
+      });
     });
 
     journey('plan-checklist', 'create a plan and tick a step', async (r, page) => {
@@ -199,14 +209,17 @@ export function defineJourneys(name: ViewportProfile['name']): void {
     });
 
     journey('command-palette-search', 'find a note with the command palette', async (r, page) => {
-      // Loaded with the app: a note that arrives during the startup reload can be lost from the
-      // screen, which has its own row (live-item-survives-slow-reload).
+      // Save first, then load the app cleanly. "networkidle" never settles because the live
+      // connection stays open, and a note that arrives during the startup reload can be lost from
+      // the screen (that race has its own row: live-item-survives-slow-reload).
       await daemon.ok('POST', '/api/items', { mode: 'note', title: 'palette needle note' });
-      await page.reload({ waitUntil: 'networkidle' });
-      expect(await see(page, /palette needle note/), 'set-up: the open app shows the new note').toContain('palette needle note');
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('textarea').last().waitFor();
+      await gotoMode(page, 'Note');
+      expect(await see(page, /palette needle note/, 15_000), 'set-up: the open app shows the new note').toContain('palette needle note');
       await page.keyboard.press('Control+k');
       await page.getByPlaceholder(/Jump to mode/).fill('needle');
-      const match = page.getByRole('button', { name: /palette needle note/ });
+      const match = page.getByRole('option', { name: /palette needle note/ });
       await r.expect('the note is the match', async () =>
         expect(await until(() => match.count(), (n) => n > 0, 10_000)).toBeGreaterThan(0));
       await ui.shot(page, 'palette-open');
@@ -237,7 +250,12 @@ export function defineJourneys(name: ViewportProfile['name']): void {
       expect(held, 'set-up: a startup request is being held').toBeGreaterThan(0);
       expect(released, 'set-up: the reload is still in flight').toBe(0);
       await daemon.ok('POST', '/api/items', { mode: 'note', title: 'arrived during reload' });
-      expect(await see(page, /arrived during reload/, 3_500), 'set-up: the live event shows it').toContain('arrived during reload');
+      // Routed through r.expect() on purpose: while #220 is listed in known-failures.json a lost
+      // live item is an expected failure captured by the marker, not a crashed set-up step.
+      await r.expect('the live event shows the new note while the reload is still in flight', async () => {
+        const live = await see(page, /arrived during reload/, 3_500).catch(() => '');
+        expect(live).toContain('arrived during reload');
+      });
       await until(() => held - released, (pending) => pending === 0, 20_000);
       await sleep(2_000);
       await r.expect('still on screen', async () => expect(await bodyText(page)).toContain('arrived during reload'));
@@ -264,12 +282,14 @@ export function defineJourneys(name: ViewportProfile['name']): void {
       await r.expect('no "up to date" claim', async () => expect(await bodyText(page), text.slice(0, 80)).not.toMatch(/You are up to date/i));
     });
 
-    journey('close-button', 'the Close button in the header does something', async (r, page) => {
-      const snapshot = async () => [await bodyText(page), await page.locator('button').count()].join('|');
-      await sleep(1_000);
-      const before = await snapshot();
-      await page.getByRole('button', { name: 'Close application' }).click();
-      await r.expect('the screen changes', async () => expect(await until(snapshot, (x) => x !== before, 4_000)).not.toBe(before));
+    journey('close-button', 'a browser tab offers no Close application button', async (r, page) => {
+      // #186: closing the application is a desktop-shell (Tauri) affordance only. In a browser tab
+      // the correct behaviour is that the header does not offer it at all.
+      await sleep(500);
+      const close = page.getByRole('button', { name: 'Close application' });
+      await r.expect('no Close application button outside the desktop shell', async () => {
+        expect(await close.count()).toBe(0);
+      });
     });
   });
 }

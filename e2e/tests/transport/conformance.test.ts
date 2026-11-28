@@ -54,11 +54,11 @@ async function script(call: Call): Promise<Record<string, unknown>> {
 const hello = '"hello \\"q\\" \\n line"';
 const RECORDED: Record<string, unknown> = {
   'write-unknown-graph': { status: 400, code: 'CONTEXT_GRAPH_NOT_FOUND' },
-  'create-graph': { status: 200 },
+  'create-graph': { status: 201, state: 'created' },
   'create-graph-again': { status: 409 },
   'write-wm-only': { status: 201, state: 'wm-sealed', written: 1 },
   'write-shared': { status: 201, state: 'swm-shared', written: 2 },
-  'write-same-name': { status: 409, code: 'KA_WM_LIFECYCLE_REQUIRED' },
+  'write-same-name': { status: 409, code: 'KA_ASSERTION_ALREADY_FINALIZED' },
   'write-unregistered-subgraph': { status: 400, code: 'SUB_GRAPH_NOT_FOUND' },
   'create-subgraph': { status: 200 },
   'write-subgraph': { status: 201, state: 'swm-shared', written: 1 },
