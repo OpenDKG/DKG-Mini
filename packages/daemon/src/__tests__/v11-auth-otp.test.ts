@@ -244,16 +244,17 @@ function createMockOpenDkgAuthServer(options?: {
 }
 
 describe('v1.1 OpenDKG Auth OTP, permanent dkgm_u_ IDs, LocalSecretVault, and legacy mail removal', () => {
-  it('encrypts secrets at rest in LocalSecretVault with local-vault.key and :memory: fallback', () => {
+  it('encrypts secrets at rest in LocalSecretVault with the key outside the data dir and :memory: fallback', () => {
     const dir = createTempDir();
     const vault1 = new LocalSecretVault(dir);
     const cipher = vault1.encrypt('super-secret-token-123');
     expect(cipher).toMatch(/^v1:/);
     expect(cipher).not.toContain('super-secret-token-123');
 
-    const keyPath = path.join(dir, 'local-vault.key');
-    expect(fs.existsSync(keyPath)).toBe(true);
-    expect(fs.readFileSync(keyPath).length).toBe(32);
+    // #20: no key beside the data (the test config selects the file store in a separate key dir).
+    expect(fs.existsSync(path.join(dir, 'local-vault.key'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'key-store.json'))).toBe(true);
+    expect(vault1.status.outsideDataDir).toBe(true);
 
     const vault2 = new LocalSecretVault(dir);
     expect(vault2.decrypt(cipher)).toBe('super-secret-token-123');
