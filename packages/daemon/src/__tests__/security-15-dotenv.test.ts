@@ -68,7 +68,9 @@ describe('#15 .env loading', () => {
         '',
       ].join('\n'),
     );
-    const d = spawnDaemon({ cwd, home });
+    // DAEMON_PORT=0 is also set in the real environment (which wins over .env), so even if
+    // .env loading regressed the child could never fall back to the reserved default port.
+    const d = spawnDaemon({ cwd, home, env: { DAEMON_PORT: '0' } });
     daemons.push(d);
     const base = await d.ready;
 

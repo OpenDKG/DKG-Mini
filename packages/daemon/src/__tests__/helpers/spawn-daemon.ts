@@ -38,6 +38,8 @@ export function spawnDaemon(options: {
     DKG_AUTH_SERVICE_URL: 'http://127.0.0.1:9',
     OPENCODE_URL: 'http://127.0.0.1:9',
     OLLAMA_HOST: 'http://127.0.0.1:9',
+    // Never the reserved default port 43110, whatever the test or a regression does.
+    DAEMON_PORT: '0',
     ...options.env,
   };
   const child = spawn(process.execPath, ['--import', tsxLoader, entry], {
