@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   evaluateMicroTool,
+  isComposerSendBlocked,
   type ActorIdentity,
   type MicroToolResult,
   type RecipientRef,
@@ -105,6 +106,8 @@ interface MagicInputProps {
   onPopoverOpenChange?: (open: boolean) => void;
   onTypingChange: (isTyping: boolean) => void;
   onSubmit: (text: string) => Promise<void>;
+  /** When set, plain sends are blocked and this text is shown as the reason (#142). */
+  sendBlockedHint?: string;
 }
 
 const VISIBILITY_OPTIONS: Array<{
@@ -153,6 +156,7 @@ export function MagicInput({
   onPopoverOpenChange,
   onTypingChange,
   onSubmit,
+  sendBlockedHint,
 }: MagicInputProps) {
   const [text, setText] = usePersistedDraft('magic-input:text', '');
   const [focused, setFocused] = useState(false);
@@ -390,6 +394,8 @@ export function MagicInput({
   const handleSend = async () => {
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
+    // A plain message needs a recipient (#142). Only slash commands are not blocked.
+    if (isComposerSendBlocked(sendBlockedHint, microToolResult)) return;
 
     if (microToolResult?.kind === 'command') {
       setText('');
@@ -651,7 +657,8 @@ export function MagicInput({
 
   const recipientOptions: Array<{ ref: RecipientRef; badge: string }> = [];
 
-  const canSend = text.trim().length > 0 && !submitting;
+  const sendBlocked = isComposerSendBlocked(sendBlockedHint, microToolResult);
+  const canSend = text.trim().length > 0 && !submitting && !sendBlocked;
 
   return (
     <div
@@ -868,6 +875,13 @@ export function MagicInput({
           className="w-full resize-none bg-transparent text-[13px] leading-snug text-white placeholder:text-slate-500 focus:outline-none"
         />
       </div>
+
+      {/* Why Send is off (#142). On its own line so it never pushes Send out of the card. */}
+      {sendBlocked && (
+        <p role="status" className="font-mono-axiom mt-1.5 text-right text-[10px] text-amber-300">
+          {sendBlockedHint}
+        </p>
+      )}
 
       {/* Bottom toolbar: + DropShelf + Recipient + DKG Layer + Voice + Crisp White Send */}
       <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/[0.08] pt-2">
@@ -1496,6 +1510,8 @@ export function MagicInput({
             title={
               submitting
                 ? 'Thinking…'
+                : sendBlocked
+                  ? sendBlockedHint
                 : microToolResult?.kind === 'command'
                   ? 'Execute command'
                   : 'Send (Enter)'

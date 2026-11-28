@@ -606,11 +606,11 @@ export function SettingsModal({
             <div className="mt-2 flex items-center gap-1.5">
               <select
                 value={clearTarget}
+                className="font-mono-axiom min-w-0 flex-1 cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
                 onChange={(e) => {
                   setClearTarget(e.target.value);
                   setClearConfirming(false);
                 }}
-                className="font-mono-axiom flex-1 cursor-pointer rounded-xl bg-[var(--surface-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:outline-none"
                 style={{ border: '1px solid var(--border-subtle)' }}
               >
                 {historyTargets.map((t) => (

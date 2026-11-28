@@ -154,8 +154,11 @@ export function ClipboardChip({
     }
   }, [expanded, checkClipboard]);
 
-  const latest = history[0];
-  if (!latest && !filteredNotice) return null;
+  // Text the filter flags is never rendered, including entries stored before a rule existed (#23).
+  const safeHistory = history.filter((e) => !isSensitiveClipboardText(e.text));
+  const hidden = filteredNotice || (history.length > 0 && safeHistory[0] !== history[0]);
+  const latest = hidden ? undefined : safeHistory[0];
+  if (!latest && !hidden) return null;
 
   return (
     <div
@@ -174,10 +177,10 @@ export function ClipboardChip({
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <Clipboard size={12} style={{ color: modeTheme.accentHex }} className="shrink-0" />
-          {filteredNotice && !latest ? (
+          {hidden ? (
             <span className="font-mono-axiom flex items-center gap-1 truncate text-[10px] text-amber-300">
               <ShieldCheck size={11} />
-              <span>Secret-pattern clipboard masked</span>
+              <span>Hidden: looks like a secret</span>
             </span>
           ) : (
             <span className="truncate text-[11px] text-[var(--text-secondary)]" title={latest?.text}>
@@ -189,56 +192,57 @@ export function ClipboardChip({
         <div className="flex shrink-0 items-center gap-1">
           {latest && (
             <>
+              {/* Icon-only actions (#154): the clipboard text keeps the room. Labels stay in title and aria-label. */}
               <button
                 type="button"
                 title="Summarize clipboard"
+                aria-label="Summarize clipboard"
                 onClick={() => onQuickAction('summarize', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Sparkles size={10} style={{ color: modeTheme.accentHex }} />
-                <span>Summarize</span>
               </button>
               <button
                 type="button"
                 title="Translate clipboard"
+                aria-label="Translate clipboard"
                 onClick={() => onQuickAction('translate', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Languages size={10} />
-                <span>Translate</span>
               </button>
               <button
                 type="button"
                 title="Save as Sticky"
+                aria-label="Save as Sticky"
                 onClick={() => onQuickAction('sticky', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <StickyNote size={10} />
-                <span>Sticky</span>
               </button>
               <button
                 type="button"
                 title="Insert into Magic Input"
+                aria-label="Insert into Magic Input"
                 onClick={() => onQuickAction('send', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg px-1.5 py-0.5 text-[10px] font-bold text-slate-950"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg text-slate-950"
                 style={{
                   background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
                 }}
               >
                 <Send size={9} />
-                <span>Send</span>
               </button>
             </>
           )}
 
           <button
             type="button"
-            title={`Clipboard History (${history.length}/20)`}
+            title={`Clipboard History (${safeHistory.length}/20)`}
             onClick={() => setPopoverOpen((o) => !o)}
             className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             <History size={11} />
-            <span className="font-mono-axiom text-[9px]">{history.length}</span>
+            <span className="font-mono-axiom text-[9px]">{safeHistory.length}</span>
           </button>
         </div>
       </div>
@@ -268,7 +272,7 @@ export function ClipboardChip({
               >
             <div className="mb-1.5 flex items-center justify-between px-1">
               <span className="font-mono-axiom text-[9px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                Smart Clipboard History ({history.length}/20 · secrets filtered)
+                Smart Clipboard History ({safeHistory.length}/20 · secrets filtered)
               </span>
               {history.length > 0 && (
                 <button
@@ -286,13 +290,13 @@ export function ClipboardChip({
               )}
             </div>
 
-            {history.length === 0 ? (
+            {safeHistory.length === 0 ? (
               <p className="px-2 py-3 text-center text-[11px] text-[var(--text-muted)]">
                 No safe clipboard entries recorded yet.
               </p>
             ) : (
               <div className="space-y-1">
-                {history.map((entry) => (
+                {safeHistory.map((entry) => (
                   <button
                     key={entry.id}
                     type="button"

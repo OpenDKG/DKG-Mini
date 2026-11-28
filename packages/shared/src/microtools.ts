@@ -1,3 +1,5 @@
+import { matchesExtraSecretRules } from './secret-patterns.js';
+
 export type MicroToolKind = 'math' | 'conversion' | 'timezone' | 'command';
 
 export type MicroToolCommand = 'open_captures' | 'clear_history' | 'hide_tray' | 'mini_dot' | 'toggle_focus';
@@ -28,6 +30,7 @@ export function isSensitiveClipboardText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
   if (SENSITIVE_PATTERNS.some((re) => re.test(trimmed))) return true;
+  if (matchesExtraSecretRules(trimmed)) return true;
   // Single long unbroken high-entropy token (e.g. 40+ chars without whitespace or path/url cues)
   if (
     trimmed.length >= 40 &&
@@ -293,7 +296,7 @@ export function evaluateMicroTool(input: string): MicroToolResult | null {
         kind: 'command',
         title: 'Open Captures Folder',
         value: 'Open Captures',
-        detail: 'Opens dedicated Captures directory on H: / data dir',
+        detail: 'Opens your Captures folder',
         command: 'open_captures',
       };
     }

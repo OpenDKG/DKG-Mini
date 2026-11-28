@@ -30,6 +30,8 @@ import {
 import {
   decodeInviteCard,
   encodeInviteCard,
+  friendlyAccountError,
+  friendlyInviteCardError,
   normalizeHandle,
   parseRawDkgActorId,
   validateHandle,
@@ -257,6 +259,8 @@ export function IdentityDrawer({
   const [manualKind, setManualKind] = useState<ActorKind>('human');
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Raw text behind a plain message; shown only while that same message is on screen (#176).
+  const [errorDetail, setErrorDetail] = useState<{ shown: string; raw: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -405,7 +409,11 @@ export function IdentityDrawer({
       if (err instanceof ApiError && err.status === 409) {
         setErrorMsg(err.message || 'That @handle is already taken. Choose a different @handle.');
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to create permanent account');
+        // The screen gets the plain text; the raw message stays under Details.
+        const raw = err instanceof Error ? err.message : String(err);
+        const shown = friendlyAccountError(raw, err instanceof ApiError ? err.code : undefined);
+        setErrorDetail({ shown, raw });
+        setErrorMsg(shown);
       }
     } finally {
       setKeyBusy(false);
@@ -828,7 +836,13 @@ export function IdentityDrawer({
       <div className="cozy-scroll flex-1 space-y-3 overflow-y-auto p-3.5">
         {errorMsg && (
           <div className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
-            {errorMsg}
+            <p>{errorMsg}</p>
+            {errorDetail && errorDetail.shown === errorMsg && errorDetail.raw !== errorMsg && (
+              <details className="mt-1 text-[10px] text-[var(--text-muted)]">
+                <summary className="cursor-pointer">Details</summary>
+                <span className="break-all font-mono-axiom">{errorDetail.raw}</span>
+              </details>
+            )}
           </div>
         )}
 
@@ -1804,15 +1818,23 @@ export function IdentityDrawer({
               )}
 
               {decodedPreview && (
-                <p
+                <div
                   className={`mt-1 text-[10px] ${
                     decodedPreview.ok ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
-                  {decodedPreview.ok
-                    ? `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
-                    : decodedPreview.error}
-                </p>
+                  {decodedPreview.ok ? (
+                    `Valid ${decodedPreview.payload.kind}: ${decodedPreview.payload.handle} (${decodedPreview.payload.displayName})`
+                  ) : (
+                    <>
+                      <p>{friendlyInviteCardError(decodedPreview.error)}</p>
+                      <details className="mt-0.5 text-[9px] text-[var(--text-muted)]">
+                        <summary className="cursor-pointer">Details</summary>
+                        <span className="break-all font-mono-axiom">{decodedPreview.error}</span>
+                      </details>
+                    </>
+                  )}
+                </div>
               )}
             </div>
           )}
