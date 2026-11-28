@@ -349,6 +349,8 @@ export const AddContactRequestSchema = z.object({
   email: z.string().email().optional(),
   agentRuntime: AgentRuntimeSchema.optional(),
   dkgPeerId: z.string().optional(),
+  swmPublicKey: z.string().min(32).optional(),
+  swmEncPublicKey: z.string().min(32).optional(),
   capabilities: z.array(z.string()).default([]),
   trustLevel: z.enum(['trusted', 'known', 'external']).default('known'),
   autoAcceptHandoffs: z.boolean().default(false),
@@ -500,6 +502,12 @@ export const DkgStatusSchema = z.object({
   nodeVersion: z.string().optional(),
   lastWriteOkAt: z.string().optional(),
   lastPollOkAt: z.string().optional(),
+  /** Active SWM team key identifier (`kid_...`) for key-mismatch comparison (#112). */
+  swmKeyFingerprint: z.string().optional(),
+  /** Count of recent inbound v2 packets addressed to the team that failed decryption (#112). */
+  undecryptableCount: z.number().int().min(0).optional(),
+  /** Count of legacy v1 packets rejected without decryption. */
+  rejectedLegacyCount: z.number().int().min(0).optional(),
   checkedAt: z.string(),
 });
 export type DkgStatus = z.infer<typeof DkgStatusSchema>;
