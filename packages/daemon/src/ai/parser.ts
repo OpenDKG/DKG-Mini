@@ -123,11 +123,65 @@ export function parseRelativeDueAt(text: string, now: Date): string | undefined 
   return undefined;
 }
 
-function extractChecklist(text: string): ChecklistStep[] | undefined {
+interface ExtractedChecklist {
+  steps: ChecklistStep[];
+  /** Set when the list was written on one line after a heading: the plan's title. */
+  title?: string;
+}
+
+const PLAN_PREFIX_RE = /\b(?:plan|checklist|steps|to-?do)\s*:/i;
+
+function newStep(text: string, done = false): ChecklistStep {
+  return { id: `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`, text, done };
+}
+
+/** Drops list punctuation and the "..." that ends an example such as the composer's placeholder. */
+function cleanStep(raw: string): string {
+  return raw.trim().replace(/(?:\s*(?:\u2026|\.{2,}|[;,.]))+$/, '').trim();
+}
+
+function listTitle(heading: string): string {
+  const cleaned = heading
+    .replace(/^\/plan\b/i, '')
+    .replace(/[\s:\-\u2013\u2014]+$/, '')
+    .trim();
+  if (!cleaned) return 'Checklist';
+  const capitalized = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  return capitalized.length <= 96 ? capitalized : `${capitalized.slice(0, 93).trim()}...`;
+}
+
+/** "1. A 2. B 3. C" on one line. Only markers that count up from 1 split the text. */
+function splitInlineNumbered(line: string): { heading: string; parts: string[] } | undefined {
+  const marker = /(^|\s)(\d{1,2})[.)]\s+(?=\S)/g;
+  const found: Array<{ start: number; end: number }> = [];
+  for (let match = marker.exec(line); match; match = marker.exec(line)) {
+    if (Number(match[2]) === found.length + 1) {
+      found.push({ start: match.index + match[1].length, end: match.index + match[0].length });
+    }
+  }
+  if (found.length < 2) return undefined;
+  const parts = found
+    .map((m, i) => cleanStep(line.slice(m.end, found[i + 1]?.start ?? line.length)))
+    .filter(Boolean);
+  return parts.length >= 2 ? { heading: line.slice(0, found[0].start).trim(), parts } : undefined;
+}
+
+function extractChecklist(text: string, preferredMode?: WorkspaceMode): ExtractedChecklist | undefined {
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+  // One-line lists are read only when a plan is being written, so that ordinary notes
+  // such as "Meeting: agreed; ship Friday" stay notes.
+  const planIntent =
+    preferredMode === 'plan' || /^\/plan\b/i.test(text) || PLAN_PREFIX_RE.test(text);
+
+  if (lines.length === 1) {
+    const numbered = splitInlineNumbered(lines[0]);
+    if (numbered && (planIntent || numbered.heading === '')) {
+      return { steps: numbered.parts.map((p) => newStep(p)), title: listTitle(numbered.heading) };
+    }
+  }
 
   const steps: ChecklistStep[] = [];
   for (const line of lines) {
@@ -135,30 +189,33 @@ function extractChecklist(text: string): ChecklistStep[] | undefined {
     if (bulletMatch) {
       const done = (bulletMatch[1] ?? '').toLowerCase() === 'x';
       const stepText = bulletMatch[3].trim();
-      if (stepText) {
-        steps.push({
-          id: `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
-          text: stepText,
-          done,
-        });
-      }
+      if (stepText) steps.push(newStep(stepText, done));
     }
   }
 
-  if (steps.length > 0) return steps;
+  if (steps.length > 0) return { steps };
 
-  const afterColon = text.match(/(?:plan|checklist|steps)\s*:\s*(.+)$/i);
-  if (afterColon) {
-    const parts = afterColon[1]
+  const afterPrefix = text.match(/^(.*?(?:plan|checklist|steps))\s*:\s*(.+)$/i);
+  if (afterPrefix) {
+    const parts = afterPrefix[2]
       .split(/[;,]/)
-      .map((s) => s.trim())
+      .map(cleanStep)
       .filter((s) => s.length > 1);
     if (parts.length >= 2) {
-      return parts.map((part) => ({
-        id: `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
-        text: part,
-        done: false,
-      }));
+      return {
+        steps: parts.map((p) => newStep(p)),
+        ...(lines.length === 1 ? { title: listTitle(afterPrefix[1]) } : {}),
+      };
+    }
+  }
+
+  if (planIntent && lines.length === 1) {
+    // "Release: tag; build; publish", or just "tag; build; publish". Commas stay inside steps.
+    const titled = lines[0].match(/^([^;]*?):\s+(.+)$/);
+    const list = titled ? titled[2] : lines[0].replace(/^\/plan\b/i, '');
+    const parts = list.split(';').map(cleanStep).filter(Boolean);
+    if (parts.length >= 2) {
+      return { steps: parts.map((p) => newStep(p)), title: listTitle(titled ? titled[1] : '') };
     }
   }
 
@@ -214,7 +271,8 @@ export function parseIntentHeuristic(
   }
 
   const dueAt = parseRelativeDueAt(text, now);
-  const checklist = extractChecklist(text);
+  const extracted = extractChecklist(text, request.preferredMode);
+  const checklist = extracted?.steps;
   const colorMatch = text.match(STICKY_COLOR_TAG_RE);
   const stickyColor: StickyColor | undefined = colorMatch
     ? StickyColorSchema.parse(colorMatch[1].toLowerCase())
@@ -269,7 +327,7 @@ export function parseIntentHeuristic(
 
   return ParseIntentResultSchema.parse({
     mode,
-    title: deriveTitle(text),
+    title: (mode === 'plan' ? extracted?.title : undefined) ?? deriveTitle(text),
     body: text,
     ...(dueAt ? { dueAt } : {}),
     ...(recipientHandle ? { recipientHandle } : {}),
