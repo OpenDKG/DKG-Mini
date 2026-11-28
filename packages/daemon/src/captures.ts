@@ -627,6 +627,52 @@ function publicResult(
   };
 }
 
+/**
+ * Drains a rejected request body up to `maxBytes` / `timeoutMs` so Windows loopback
+ * clients (e.g. undici `fetch`) can finish reading an HTTP 413/400 response instead
+ * of hitting `ECONNRESET` on an aborted keep-alive upload.
+ */
+function drainRequest(
+  req: IncomingMessage,
+  maxBytes = 64 * 1024 * 1024,
+  timeoutMs = 2000,
+): Promise<boolean> {
+  if (req.readableEnded || req.destroyed) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let drained = 0;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('close', onClose);
+      req.off('error', onError);
+      resolve(ok);
+    };
+    const onData = (chunk: Buffer | string) => {
+      drained += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      if (drained > maxBytes) {
+        req.pause();
+        finish(false);
+      }
+    };
+    const onEnd = () => finish(true);
+    const onClose = () => finish(Boolean(req.readableEnded));
+    const onError = () => finish(false);
+    const timer = setTimeout(() => {
+      req.pause();
+      finish(false);
+    }, timeoutMs);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('close', onClose);
+    req.on('error', onError);
+    req.resume();
+  });
+}
+
 /** Handles `/api/captures*` and the legacy `/api/tools/save-capture`. Returns false when the route is not ours. */
 export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<boolean> {
   const { req, res, method, pathname, captures, sendJson } = ctx;
@@ -700,12 +746,11 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
     return true;
   } catch (err) {
     if (err instanceof CaptureError || err instanceof z.ZodError) {
-      // A rejected body may be unread (e.g. 413 before reading). Drain it and
-      // close the connection after the response, so the client reads the
-      // error instead of a reset and the next request gets a fresh socket.
-      if (!req.readableEnded && !req.destroyed) {
+      // A rejected body may still be streaming (e.g. 413 before reading all bytes).
+      // Drain bounded leftovers first so clients read the JSON error instead of ECONNRESET.
+      const drained = await drainRequest(req);
+      if (!drained && !req.destroyed) {
         res.setHeader('Connection', 'close');
-        req.resume();
       }
       if (err instanceof CaptureError) {
         sendJson(res, err.status, { error: err.message, ...(err.details ?? {}) });
