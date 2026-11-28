@@ -1,18 +1,21 @@
 mod daemon;
 mod paths;
 mod platform;
+mod session;
+mod shortcut;
+mod window_sync;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_notification::NotificationExt;
 
 const PILL_WIDTH: f64 = 76.0;
@@ -40,6 +43,9 @@ struct PersistedWindowState {
     snapped: bool,
     anchor_y_ratio: f64,
     custom_pos: Option<(i32, i32)>,
+    /// Name of the monitor the window was last placed on, so a dock on a secondary
+    /// monitor is restored there (#68). Older files have none.
+    monitor: Option<String>,
 }
 
 impl Default for PersistedWindowState {
@@ -49,6 +55,7 @@ impl Default for PersistedWindowState {
             snapped: true,
             anchor_y_ratio: 0.5,
             custom_pos: None,
+            monitor: None,
         }
     }
 }
@@ -80,9 +87,11 @@ struct AppState {
     snapped: Mutex<bool>,
     anchor_y_ratio: Mutex<f64>,
     custom_pos: Mutex<Option<(i32, i32)>>,
+    monitor: Mutex<Option<String>>,
     pill_size: Mutex<(f64, f64)>,
     pre_overlay_mode: Mutex<String>,
-    move_seq: AtomicU64,
+    /// Wakes the one long-lived worker that snaps after a user drag (#68).
+    moved_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     last_programmatic_move_ms: AtomicU64,
 }
 
@@ -94,9 +103,10 @@ impl Default for AppState {
             snapped: Mutex::new(true),
             anchor_y_ratio: Mutex::new(0.5),
             custom_pos: Mutex::new(None),
+            monitor: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
             pre_overlay_mode: Mutex::new("pill".to_string()),
-            move_seq: AtomicU64::new(0),
+            moved_tx: Mutex::new(None),
             last_programmatic_move_ms: AtomicU64::new(0),
         }
     }
@@ -171,12 +181,14 @@ fn snapshot_persisted_state(state: &AppState) -> PersistedWindowState {
         .map(|g| sanitize_anchor_y_ratio(*g))
         .unwrap_or(0.5);
     let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+    let monitor = state.monitor.lock().ok().and_then(|g| g.clone());
 
     PersistedWindowState {
         dock_side,
         snapped,
         anchor_y_ratio,
         custom_pos,
+        monitor,
     }
 }
 
@@ -227,6 +239,72 @@ fn active_monitor(window: &WebviewWindow) -> Result<Option<tauri::Monitor>, Stri
         None => window
             .primary_monitor()
             .map_err(|e| format!("Failed to query primary monitor: {e}")),
+    }
+}
+
+/// A monitor's name and work area `(x, y, width, height)` in physical pixels.
+type MonitorArea = (Option<String>, (i32, i32, i32, i32));
+
+/// Index of the monitor a window should be placed on: the one whose work area holds the
+/// free position, else the saved monitor by name, else `None` (current or primary).
+/// A free position on a monitor that is gone falls through to the primary, clamped.
+fn pick_monitor(
+    monitors: &[MonitorArea],
+    custom_pos: Option<(i32, i32)>,
+    saved_name: Option<&str>,
+) -> Option<usize> {
+    if let Some((x, y)) = custom_pos {
+        return monitors
+            .iter()
+            .position(|(_, (mx, my, mw, mh))| x >= *mx && x < mx + mw && y >= *my && y < my + mh);
+    }
+    let name = saved_name?;
+    monitors.iter().position(|(n, _)| n.as_deref() == Some(name))
+}
+
+/// The monitor to place the window on for `custom_pos` and the saved monitor name.
+fn placement_monitor(
+    window: &WebviewWindow,
+    custom_pos: Option<(i32, i32)>,
+    state: Option<&AppState>,
+) -> Result<Option<tauri::Monitor>, String> {
+    let saved = state.and_then(|s| s.monitor.lock().ok().and_then(|g| g.clone()));
+    if custom_pos.is_some() || saved.is_some() {
+        let monitors = window
+            .available_monitors()
+            .map_err(|e| format!("Failed to list monitors: {e}"))?;
+        let rects: Vec<MonitorArea> = monitors
+            .iter()
+            .map(|m| {
+                let wa = m.work_area();
+                (
+                    m.name().cloned(),
+                    (wa.position.x, wa.position.y, wa.size.width as i32, wa.size.height as i32),
+                )
+            })
+            .collect();
+        if let Some(i) = pick_monitor(&rects, custom_pos, saved.as_deref()) {
+            return Ok(monitors.into_iter().nth(i));
+        }
+        if custom_pos.is_some() {
+            // Its monitor is gone: use the primary, never wherever the window happens to be.
+            if let Some(primary) = window
+                .primary_monitor()
+                .map_err(|e| format!("Failed to query primary monitor: {e}"))?
+            {
+                return Ok(Some(primary));
+            }
+        }
+    }
+    active_monitor(window)
+}
+
+/// Remembers which monitor the window is on now, for the next start.
+fn remember_monitor(window: &WebviewWindow, state: &AppState) {
+    if let Ok(Some(m)) = window.current_monitor() {
+        if let Ok(mut g) = state.monitor.lock() {
+            *g = m.name().cloned();
+        }
     }
 }
 
@@ -342,7 +420,8 @@ fn apply_window_geometry(
         .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
         .map_err(|e| format!("Failed to resize window: {e}"))?;
 
-    if let Some(monitor) = active_monitor(window)? {
+    let free_pos = if snapped { None } else { custom_pos };
+    if let Some(monitor) = placement_monitor(window, free_pos, state)? {
         let scale = monitor.scale_factor();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
@@ -446,13 +525,16 @@ fn set_panel_expanded(
 }
 
 /// Switches window display mode between "expanded", "pill", "micro", "hidden", "capture_overlay", and "capture_picker".
+/// Size and position are applied here, on the main thread, in call order. The returned
+/// ticket goes to `wait_window_geometry`, which resolves once the window really has the new
+/// size (#69).
 #[tauri::command]
 fn set_window_mode(
     window: WebviewWindow,
     state: tauri::State<'_, AppState>,
     mode: String,
     dock_side: Option<String>,
-) -> Result<(), String> {
+) -> Result<window_sync::ModeTicket, String> {
     let normalized_mode = normalize_window_mode(&mode)?;
     let normalized_side = match dock_side {
         Some(s) => Some(normalize_dock_side(&s)?),
@@ -515,18 +597,20 @@ fn set_window_mode(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
 
-    apply_window_geometry(
-        &window,
-        &normalized_mode,
-        DockPlacement {
-            side: &active_side,
-            snapped,
-            anchor_y_ratio,
-            custom_pos,
-        },
-        pill_size,
-        Some(&state),
-    )
+    window_sync::begin(&window, &normalized_mode, pill_size, || {
+        apply_window_geometry(
+            &window,
+            &normalized_mode,
+            DockPlacement {
+                side: &active_side,
+                snapped,
+                anchor_y_ratio,
+                custom_pos,
+            },
+            pill_size,
+            Some(&state),
+        )
+    })
 }
 
 /// Updates compact Pill dimensions (for capture / screen-recording controls) and applies immediately if in pill mode.
@@ -807,6 +891,7 @@ fn perform_snap_after_drag(
         *pos_guard = next_custom_pos;
     }
 
+    remember_monitor(window, state);
     save_persisted_window_state(&snapshot_persisted_state(state));
 
     if next_dock_side != prev_dock_side {
@@ -938,6 +1023,7 @@ fn set_window_position(
         *ratio_guard = ratio;
     }
 
+    remember_monitor(&window, &state);
     save_persisted_window_state(&snapshot_persisted_state(&state));
 
     Ok(())
@@ -949,6 +1035,11 @@ fn is_cursor_inside_window(
     window: WebviewWindow,
     padding_logical: Option<f64>,
 ) -> Result<bool, String> {
+    // Wayland has no global cursor position (tao returns (0,0), so this always said
+    // "outside"); the compositor's pointer focus is the truth there (#62).
+    if let Some(inside) = session::wayland_pointer_inside(&window) {
+        return Ok(inside);
+    }
     let cursor = window
         .cursor_position()
         .map_err(|e| format!("Failed to get cursor position: {e}"))?;
@@ -1128,12 +1219,6 @@ fn write_clipboard_text(app: tauri::AppHandle, text: String) -> Result<(), Strin
         .map_err(|e| format!("Failed to write clipboard text: {e}"))
 }
 
-/// Captures folder shared with the daemon (`<data dir>/Captures`).
-/// Bridge until `crate::paths::captures_dir` lands with the bundled-daemon work (#54/#55).
-fn captures_dir(_app: &tauri::AppHandle) -> PathBuf {
-    resolve_captures_dir(None)
-}
-
 /// Reserves a fresh `screenshot-<ms>[-n].png` in `dir` without replacing an existing file.
 fn reserve_capture_file(dir: &std::path::Path) -> Result<(String, PathBuf), String> {
     let ts = now_epoch_ms();
@@ -1185,7 +1270,7 @@ async fn capture_screen(
     };
     let rect = region_to_rect(region.as_ref(), mon_rect);
 
-    let dir = captures_dir(window.app_handle());
+    let dir = paths::captures_dir(window.app_handle());
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to prepare Captures directory: {e}"))?;
     let (file_name, out_path) = reserve_capture_file(&dir)?;
@@ -1228,35 +1313,29 @@ async fn capture_screen(
     }
 }
 
-fn resolve_captures_dir(path: Option<String>) -> PathBuf {
-    if let Some(custom) = path {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-
-    resolve_data_dir().join("Captures")
-}
-
-/// Ensures the Captures directory exists (or selects an existing capture file), opens it via the OS abstraction module, and returns its path.
+/// Opens the Captures folder, or reveals (selects, never opens) one entry inside it.
+/// `path` is a name in Captures or an absolute path under it; anything else is refused.
+/// Only the Captures folder itself is ever created.
 #[tauri::command]
-fn open_captures_folder(path: Option<String>) -> Result<String, String> {
-    if let Some(ref raw) = path {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                platform::open_folder(&candidate)?;
-                return Ok(candidate.to_string_lossy().to_string());
+fn open_captures_folder(app: tauri::AppHandle, path: Option<String>) -> Result<String, String> {
+    let captures = paths::captures_dir(&app);
+    std::fs::create_dir_all(&captures)
+        .map_err(|e| format!("Failed to create Captures directory: {e}"))?;
+    match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        None => {
+            platform::open_folder(&captures)?;
+            Ok(captures.to_string_lossy().into_owned())
+        }
+        Some(raw) => {
+            let target = paths::capture_target(&captures, raw)?;
+            if target == captures {
+                platform::open_folder(&target)?;
+            } else {
+                platform::reveal_item(&target)?;
             }
+            Ok(target.to_string_lossy().into_owned())
         }
     }
-    let target_dir = resolve_captures_dir(path);
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create Captures directory: {e}"))?;
-    platform::open_folder(&target_dir)?;
-    Ok(target_dir.to_string_lossy().to_string())
 }
 
 /// Displays a native desktop notification and emits a `notify-user` event to the webview.
@@ -1304,23 +1383,27 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
 
         if let Some(win) = app.get_webview_window("main") {
-            let _ = apply_window_geometry(
-                &win,
-                &normalized,
-                DockPlacement {
-                    side: &side,
-                    snapped,
-                    anchor_y_ratio,
-                    custom_pos,
-                },
-                pill_size,
-                Some(&state),
-            );
+            // window-mode-changed goes out once the resize is applied, not before (#69).
+            window_sync::shell_change(&win, &normalized, pill_size, || {
+                apply_window_geometry(
+                    &win,
+                    &normalized,
+                    DockPlacement {
+                        side: &side,
+                        snapped,
+                        anchor_y_ratio,
+                        custom_pos,
+                    },
+                    pill_size,
+                    Some(&state),
+                )
+            });
             if normalized != "hidden" {
                 let _ = win.set_focus();
             }
+        } else {
+            let _ = app.emit("window-mode-changed", normalized);
         }
-        let _ = app.emit("window-mode-changed", normalized);
     }
 }
 
@@ -1403,11 +1486,50 @@ fn dock_from_tray(app: &tauri::AppHandle, side: &str) {
     }
 }
 
+/// Snaps after a user drag: waits until Moved events stop for 180 ms (and, on Windows,
+/// the mouse button is up), then runs `perform_snap_after_drag` once. One thread for the
+/// app's lifetime instead of one per Moved event (#68).
+fn snap_worker(app: tauri::AppHandle, rx: std::sync::mpsc::Receiver<()>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    while rx.recv().is_ok() {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(180)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            #[cfg(target_os = "windows")]
+            {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetAsyncKeyState(vKey: i32) -> i16;
+                }
+                // Still dragging with the left button down: wait (up to 15 s) for release.
+                let mut waited = 0;
+                while unsafe { GetAsyncKeyState(0x01) } < 0 && waited < 300 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    waited += 1;
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while rx.try_recv().is_ok() {}
+        let state = app.state::<AppState>();
+        if let Some(win) = app.get_webview_window("main") {
+            if let Err(err) = perform_snap_after_drag(&win, &state) {
+                eprintln!("[dkg-mini] snap after drag failed: {err}");
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let primary_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
-    let fallback_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-
     tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this instance and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -1418,14 +1540,15 @@ pub fn run() {
         }))
         .manage(AppState::default())
         .manage(daemon::Supervisor::default())
+        .manage(shortcut::State::default())
+        .manage(window_sync::ModeSeq::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, shortcut, event| {
-                    if event.state() == ShortcutState::Pressed
-                        && (*shortcut == primary_shortcut || *shortcut == fallback_shortcut)
-                    {
+                // Only the one shortcut from `shortcut::apply` is ever registered.
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
                         toggle_from_shell(app);
                     }
                 })
@@ -1434,6 +1557,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_connection,
             daemon_status,
+            shortcut::global_shortcut_status,
+            shortcut::set_global_shortcut,
+            window_sync::wait_window_geometry,
             open_external_url,
             set_panel_expanded,
             set_window_mode,
@@ -1475,6 +1601,18 @@ pub fn run() {
                 if let Ok(mut pos_guard) = state.custom_pos.lock() {
                     *pos_guard = persisted.custom_pos;
                 };
+                if let Ok(mut monitor_guard) = state.monitor.lock() {
+                    *monitor_guard = persisted.monitor.clone();
+                }
+                // One worker snaps after user drags; Moved events only wake it.
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Ok(mut g) = state.moved_tx.lock() {
+                    *g = Some(tx);
+                }
+                let handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("dkg-mini-snap".into())
+                    .spawn(move || snap_worker(handle, rx))?;
             }
             // Show the pill once the daemon is healthy (or after 15 s, so a broken daemon
             // still gets a visible app that can report it).
@@ -1504,12 +1642,8 @@ pub fn run() {
                 }
             });
 
-            // Register global shortcut: Alt+Space, falling back to Ctrl+Shift+Space.
-            if app.global_shortcut().register(primary_shortcut).is_err() {
-                if let Err(err) = app.global_shortcut().register(fallback_shortcut) {
-                    eprintln!("[dkg-mini] failed to register fallback global shortcut: {err}");
-                }
-            }
+            // Saved or default (Ctrl+Shift+Space) global shortcut, with fallback and a message.
+            shortcut::init(app.handle());
 
             // Build system tray menu.
             let toggle_item = MenuItem::with_id(
@@ -1541,6 +1675,40 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let shortcut_label = MenuItem::with_id(
+                app,
+                "shortcut_label",
+                shortcut::label(shortcut::current(app.handle()).as_ref()),
+                false,
+                None::<&str>,
+            )?;
+            let shortcut_choices = shortcut::CHOICES
+                .iter()
+                .map(|choice| {
+                    CheckMenuItem::with_id(
+                        app,
+                        format!("shortcut:{choice}"),
+                        *choice,
+                        true,
+                        false,
+                        None::<&str>,
+                    )
+                    .map(|item| (choice.to_string(), item))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let shortcut_menu = Submenu::with_id(app, "shortcut", "Shortcut", true)?;
+            shortcut_menu.append(&shortcut_label)?;
+            shortcut_menu.append(&PredefinedMenuItem::separator(app)?)?;
+            for (_, item) in &shortcut_choices {
+                shortcut_menu.append(item)?;
+            }
+            shortcut::attach_tray(
+                app.handle(),
+                shortcut::TrayItems {
+                    label: shortcut_label,
+                    choices: shortcut_choices,
+                },
+            );
             let sep_quit = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
@@ -1555,6 +1723,7 @@ pub fn run() {
                     &dock_left_item,
                     &sep_tools,
                     &captures_item,
+                    &shortcut_menu,
                     &sep_quit,
                     &quit_item,
                 ],
@@ -1570,9 +1739,7 @@ pub fn run() {
                     "hide" => set_mode_from_shell(app, "hidden"),
                     "dock_right" => dock_from_tray(app, "right"),
                     "dock_left" => dock_from_tray(app, "left"),
-                    "open_captures" => match open_captures_folder(Some(
-                        paths::captures_dir(app).to_string_lossy().into_owned(),
-                    )) {
+                    "open_captures" => match open_captures_folder(app.clone(), None) {
                         Ok(path) => {
                             let _ = app.emit("open-captures", path);
                         }
@@ -1582,6 +1749,13 @@ pub fn run() {
                     },
                     "quit" => {
                         app.exit(0);
+                    }
+                    id if id.starts_with("shortcut:") => {
+                        if let Err(err) =
+                            shortcut::set_global_shortcut(app.clone(), id["shortcut:".len()..].to_string())
+                        {
+                            eprintln!("[dkg-mini] {err}");
+                        }
                     }
                     _ => {}
                 })
@@ -1629,38 +1803,11 @@ pub fn run() {
                     return;
                 }
 
-                let seq = state.move_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let app_handle = app.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
-                    if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq {
-                        return;
+                if let Ok(guard) = state.moved_tx.lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.send(());
                     }
-                    #[cfg(target_os = "windows")]
-                    {
-                        #[link(name = "user32")]
-                        extern "system" {
-                            fn GetAsyncKeyState(vKey: i32) -> i16;
-                        }
-                        for _ in 0..300 {
-                            if app_handle.state::<AppState>().move_seq.load(Ordering::SeqCst) != seq
-                            {
-                                return;
-                            }
-                            if unsafe { GetAsyncKeyState(0x01) } >= 0 {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                    let state = app_handle.state::<AppState>();
-                    if state.move_seq.load(Ordering::SeqCst) == seq {
-                        if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = perform_snap_after_drag(&win, &state);
-                        }
-                    }
-                });
+                };
             }
         })
         .build(tauri::generate_context!())
@@ -1675,7 +1822,23 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_external_url;
+    use super::{is_allowed_external_url, pick_monitor};
+
+    #[test]
+    fn picks_the_monitor_that_holds_a_free_position() {
+        let mons = [
+            (Some("primary".to_string()), (0, 0, 1920, 1040)),
+            (Some("right".to_string()), (1920, -200, 2560, 1400)),
+        ];
+        assert_eq!(pick_monitor(&mons, Some((2500, 300)), Some("primary")), Some(1));
+        assert_eq!(pick_monitor(&mons, Some((100, 100)), None), Some(0));
+        // Monitor 2 unplugged: no match, caller falls back to the primary and clamps.
+        assert_eq!(pick_monitor(&mons[..1], Some((2500, 300)), None), None);
+        // Docked (no free position): restore on the saved monitor by name.
+        assert_eq!(pick_monitor(&mons, None, Some("right")), Some(1));
+        assert_eq!(pick_monitor(&mons, None, Some("gone")), None);
+        assert_eq!(pick_monitor(&mons, None, None), None);
+    }
 
     #[test]
     fn allows_valid_https_and_local_http_urls() {

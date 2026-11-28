@@ -39,16 +39,68 @@ export async function setTauriPanelExpanded(expanded: boolean, dockSide: DockSid
   }
 }
 
+/** The native window after a mode change. width/height logical px, x/y physical px. */
+export interface WindowGeometry {
+  mode: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scaleFactor: number;
+  /** False: timed out (400 ms), the window manager kept another size, or a newer call won. */
+  applied: boolean;
+  source: 'ui' | 'shell';
+  seq: number;
+}
+
+/**
+ * Applies a window mode and resolves once the native window really has the new size
+ * (src-tauri/src/window_sync.rs). Mount the new mode's content after this resolves.
+ * Calls are applied in call order; a superseded call resolves with applied: false.
+ */
 export async function setTauriWindowMode(
   mode: WindowDisplayMode,
   dockSide?: DockSide,
-): Promise<void> {
-  if (!isTauriRuntime()) return;
+): Promise<WindowGeometry | null> {
+  if (!isTauriRuntime()) return null;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_window_mode', { mode, dockSide: dockSide ?? null });
+    const ticket = await invoke<{ mode: string; seq: number }>('set_window_mode', {
+      mode,
+      dockSide: dockSide ?? null,
+    });
+    return await invoke<WindowGeometry>('wait_window_geometry', { seq: ticket.seq });
   } catch (err) {
     console.warn('[tauri] set_window_mode failed:', err);
+    return null;
+  }
+}
+
+/** After every applied mode change, from the UI or the shell (tray, shortcut). */
+export async function listenTauriWindowGeometryApplied(
+  handler: (geometry: WindowGeometry) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<WindowGeometry>('window-geometry-applied', (event) => handler(event.payload));
+  } catch (err) {
+    console.warn('[tauri] listen(window-geometry-applied) failed:', err);
+    return () => {};
+  }
+}
+
+/** Before a shell-started resize (tray, shortcut), so the UI can hide old content first. */
+export async function listenTauriWindowModeChanging(
+  handler: (mode: string) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<{ mode: string }>('window-mode-changing', (event) => handler(event.payload.mode));
+  } catch (err) {
+    console.warn('[tauri] listen(window-mode-changing) failed:', err);
+    return () => {};
   }
 }
 
@@ -360,4 +412,47 @@ export async function openExternalUrl(url: string): Promise<boolean> {
     return true;
   }
   return false;
+}
+
+/** The global show/hide shortcut as the shell registered it (see src-tauri/src/shortcut.rs). */
+export interface GlobalShortcutStatus {
+  /** The user's choice; "Off" disables it. */
+  requested: string;
+  /** What is registered now, or null. */
+  active: string | null;
+  /** Conflict or "not available" text to show the user, or null. */
+  message: string | null;
+  /** False on Wayland, where no global shortcut can be registered. */
+  supported: boolean;
+  choices: string[];
+}
+
+export async function getTauriGlobalShortcut(): Promise<GlobalShortcutStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<GlobalShortcutStatus | null>('global_shortcut_status');
+  } catch (err) {
+    console.warn('[tauri] global_shortcut_status failed:', err);
+    return null;
+  }
+}
+
+/** Saves and registers a shortcut (e.g. "Ctrl+Alt+Space" or "Off"); rejects invalid input. */
+export async function setTauriGlobalShortcut(shortcut: string): Promise<GlobalShortcutStatus> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<GlobalShortcutStatus>('set_global_shortcut', { shortcut });
+}
+
+export async function listenTauriGlobalShortcutChanged(
+  handler: (status: GlobalShortcutStatus) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<GlobalShortcutStatus>('global-shortcut-changed', (event) => handler(event.payload));
+  } catch (err) {
+    console.warn('[tauri] listen(global-shortcut-changed) failed:', err);
+    return () => {};
+  }
 }

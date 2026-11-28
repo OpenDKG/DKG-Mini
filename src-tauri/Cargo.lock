@@ -868,6 +868,7 @@ dependencies = [
 name = "dkg-mini"
 version = "1.2.0"
 dependencies = [
+ "gtk",
  "libc",
  "serde",
  "serde_json",
@@ -877,6 +878,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

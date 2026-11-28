@@ -512,11 +512,15 @@ mod tests {
 
     #[test]
     fn pick_port_keeps_a_free_preferred_port_and_avoids_a_busy_one() {
-        let free = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        assert_eq!(pick_port(free).unwrap(), free);
+        // A port freed a moment ago can be taken by another process on a busy host,
+        // so one of a few fresh tries must keep the preferred port.
+        assert!((0..8).any(|_| {
+            let free = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            pick_port(free).unwrap() == free
+        }));
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let busy_port = busy.local_addr().unwrap().port();
         let got = pick_port(busy_port).unwrap();
