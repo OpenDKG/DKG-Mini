@@ -24,6 +24,7 @@ import {
   MODE_THEMES,
   type DkgWikiStatus,
   type GuardMode,
+  type ServiceHealthState,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import type { WikiPromoteResponse } from '../../lib/api';
@@ -45,6 +46,7 @@ interface CaptureMenuPopoverProps {
   onCaptureFullScreen: () => void;
   onStartAreaSelection: () => void;
   onStartScreenRecording: () => void;
+  onStopScreenRecording?: () => void;
   onToggleScreenshotPill: () => void;
   onOpenCapturesFolder: () => void;
 }
@@ -60,18 +62,20 @@ export function CaptureMenuPopover({
   onCaptureFullScreen,
   onStartAreaSelection,
   onStartScreenRecording,
+  onStopScreenRecording,
   onToggleScreenshotPill,
   onOpenCapturesFolder,
 }: CaptureMenuPopoverProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ top: number; right: number }>({ top: 56, right: 16 });
   const theme = MODE_THEMES[activeMode];
+  const isRecording = capturePillMode === 'recording';
 
   useLayoutEffect(() => {
     if (!open || !anchorEl || typeof window === 'undefined') return;
     const rect = anchorEl.getBoundingClientRect();
     setCoords({
-      top: Math.min(rect.bottom + 8, window.innerHeight - 280),
+      top: Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - 280)),
       right: Math.max(8, window.innerWidth - rect.right),
     });
   }, [open, anchorEl]);
@@ -156,23 +160,40 @@ export function CaptureMenuPopover({
 
           <button
             type="button"
+            disabled={isRecording && !onStopScreenRecording}
             onClick={() => {
               onClose();
+              if (isRecording) {
+                onStopScreenRecording?.();
+                return;
+              }
               onStartScreenRecording();
             }}
-            className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-rose-200 transition hover:bg-rose-500/15 hover:text-white"
+            className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs font-semibold text-rose-200 transition hover:bg-rose-500/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
           >
             <span className="flex items-center gap-2">
-              <Video size={13} className="text-rose-400" />
-              <span>Record Screen Video</span>
+              {isRecording ? (
+                <Square size={12} className="fill-current text-rose-400" />
+              ) : (
+                <Video size={13} className="text-rose-400" />
+              )}
+              <span>{isRecording ? 'Stop Recording' : 'Record Screen Video'}</span>
             </span>
-            <span className="font-mono-axiom text-[9px] text-rose-300">WebM</span>
+            <span className="font-mono-axiom text-[9px] text-rose-300">
+              {isRecording ? 'STOP' : 'WebM'}
+            </span>
           </button>
 
           <button
             type="button"
+            disabled={isRecording}
             onClick={onToggleIncludeAudio}
-            className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[11px] font-medium text-slate-300 transition hover:bg-white/[0.06] hover:text-white"
+            title={
+              isRecording
+                ? 'Audio setting applies to next recording'
+                : `Include Audio in Video: ${includeAudio ? 'ON' : 'OFF'}`
+            }
+            className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[11px] font-medium text-slate-300 transition hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
           >
             <span className="flex items-center gap-2">
               {includeAudio ? (
@@ -362,10 +383,23 @@ export function AreaSelectionOverlay({
 }
 
 export function formatRecTime(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
+  const total = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
+
+const SERVICE_HEALTH_LABEL: Record<ServiceHealthState, string> = {
+  running: 'Running',
+  degraded: 'Degraded',
+  offline: 'Offline',
+};
+
+const SERVICE_HEALTH_DOT: Record<ServiceHealthState, string> = {
+  running: 'bg-emerald-400',
+  degraded: 'bg-amber-400',
+  offline: 'bg-rose-400',
+};
 
 export const RecordingStopIcon = Square;
 
@@ -694,6 +728,8 @@ interface CaptureSideRailProps {
   guardMode?: GuardMode | 'off';
   dkgConnected?: boolean;
   daemonOnline?: boolean;
+  blackboxHealthState?: ServiceHealthState;
+  dkgHealthState?: ServiceHealthState;
   wikiStatus?: DkgWikiStatus | null;
   appVersion?: string;
   hasUpdateAvailable?: boolean;
@@ -723,6 +759,8 @@ export function CaptureSideRail({
   guardMode = 'strict',
   dkgConnected = false,
   daemonOnline = false,
+  blackboxHealthState,
+  dkgHealthState,
   wikiStatus = null,
   appVersion = '1.2.0',
   hasUpdateAvailable = false,
@@ -755,6 +793,15 @@ export function CaptureSideRail({
   const guardActive = String(guardMode) !== 'off';
   const dkgStatusLabel = dkgConnected ? 'Connected' : daemonOnline ? 'Daemon Online (Queued)' : 'Offline';
   const shortVersion = formatShortVersion(appVersion);
+
+  const blackboxHealth: ServiceHealthState =
+    blackboxHealthState ?? (guardActive ? 'running' : 'degraded');
+  const dkgHealth: ServiceHealthState =
+    dkgHealthState ?? (dkgConnected ? 'running' : daemonOnline ? 'degraded' : 'offline');
+  const blackboxStateLabel = SERVICE_HEALTH_LABEL[blackboxHealth];
+  const dkgStateLabel = SERVICE_HEALTH_LABEL[dkgHealth];
+  const blackboxDotClass = SERVICE_HEALTH_DOT[blackboxHealth] ?? 'bg-slate-500';
+  const dkgDotClass = SERVICE_HEALTH_DOT[dkgHealth] ?? 'bg-slate-500';
 
   return (
     <aside
@@ -809,7 +856,7 @@ export function CaptureSideRail({
         {isRecording && (
           <span
             aria-label="Recording duration"
-            className="font-mono-axiom rounded-md border border-rose-400/45 bg-rose-500/20 px-1 py-0.5 text-[8px] font-bold tracking-tight text-rose-200"
+            className="font-mono-axiom truncate rounded-md border border-rose-400/45 bg-rose-500/20 px-1 py-0.5 text-[8px] font-bold tracking-tight text-rose-200 tabular-nums"
           >
             {formatRecTime(recordingDurationSec)}
           </span>
@@ -929,15 +976,13 @@ export function CaptureSideRail({
         <button
           type="button"
           onClick={onOpenSettings}
-          title={`Blackbox Guard: ${guardMode}`}
-          aria-label={`Blackbox Guard status: ${guardMode}`}
+          title={`Blackbox Guard: ${guardMode} · ${blackboxStateLabel}`}
+          aria-label={`Blackbox Guard status: ${guardMode} · ${blackboxStateLabel}`}
           className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <span
-            className={cn(
-              'h-1.5 w-1.5 shrink-0 rounded-full',
-              guardActive ? 'bg-emerald-400' : 'bg-amber-400',
-            )}
+            aria-hidden="true"
+            className={cn('h-1.5 w-1.5 shrink-0 rounded-full', blackboxDotClass)}
           />
           <span>BB</span>
         </button>
@@ -945,15 +990,13 @@ export function CaptureSideRail({
         <button
           type="button"
           onClick={onOpenSettings}
-          title={`DKG Node: ${dkgStatusLabel}`}
-          aria-label={`DKG Node status: ${dkgStatusLabel}`}
+          title={`DKG Node: ${dkgStatusLabel} · ${dkgStateLabel}`}
+          aria-label={`DKG Node status: ${dkgStatusLabel} · ${dkgStateLabel}`}
           className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <span
-            className={cn(
-              'h-1.5 w-1.5 shrink-0 rounded-full',
-              dkgConnected ? 'bg-emerald-400' : daemonOnline ? 'bg-sky-400' : 'bg-slate-500',
-            )}
+            aria-hidden="true"
+            className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dkgDotClass)}
           />
           <span>DKG</span>
         </button>

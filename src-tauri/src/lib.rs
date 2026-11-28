@@ -22,7 +22,7 @@ const EXPANDED_HEIGHT: f64 = 696.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
 const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 160.0;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CaptureRegion {
     x: i32,
     y: i32,
@@ -30,7 +30,7 @@ struct CaptureRegion {
     height: i32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CaptureScreenResult {
     path: String,
     file_name: String,
@@ -85,6 +85,7 @@ struct AppState {
     anchor_y_ratio: Mutex<f64>,
     custom_pos: Mutex<Option<(i32, i32)>>,
     pill_size: Mutex<(f64, f64)>,
+    pre_overlay_mode: Mutex<String>,
     move_seq: AtomicU64,
     last_programmatic_move_ms: AtomicU64,
 }
@@ -98,6 +99,7 @@ impl Default for AppState {
             anchor_y_ratio: Mutex::new(0.5),
             custom_pos: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
+            pre_overlay_mode: Mutex::new("pill".to_string()),
             move_seq: AtomicU64::new(0),
             last_programmatic_move_ms: AtomicU64::new(0),
         }
@@ -223,6 +225,11 @@ fn normalize_window_mode(mode: &str) -> Result<String, String> {
     }
 }
 
+/// Returns true for the transient fullscreen capture modes that restore a previous mode on exit.
+fn is_overlay_mode(mode: &str) -> bool {
+    matches!(mode, "capture_overlay" | "capture_picker")
+}
+
 fn mode_logical_size(mode: &str, pill_size: (f64, f64)) -> (f64, f64) {
     match mode {
         "expanded" => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
@@ -313,7 +320,9 @@ fn apply_window_geometry(
             let wa_w = work_area.size.width as i32;
             let wa_h = work_area.size.height as i32;
             let target_phys_w = ((860.0 * scale).round() as i32).min(wa_w.max(640));
-            let target_phys_h = ((640.0 * scale).round() as i32).min(wa_h.max(600));
+            let target_phys_h = ((640.0 * scale).round() as i32)
+                .max((600.0 * scale).round() as i32)
+                .min(wa_h.max(600));
             let center_x = wa_x + ((wa_w - target_phys_w).max(0) / 2);
             let center_y = wa_y + ((wa_h - target_phys_h).max(0) / 2);
             window
@@ -328,10 +337,10 @@ fn apply_window_geometry(
             stamp_programmatic_move(state);
             pos_res.map_err(|e| format!("Failed to position capture picker window: {e}"))?;
         }
-        let _ = window.set_always_on_top(true);
         window
             .show()
             .map_err(|e| format!("Failed to show capture picker window: {e}"))?;
+        let _ = window.set_always_on_top(false);
         let _ = window.set_focus();
         return Ok(());
     }
@@ -443,7 +452,7 @@ fn set_panel_expanded(
     )
 }
 
-/// Switches window display mode between "expanded", "pill", "micro", "hidden", and "capture_overlay".
+/// Switches window display mode between "expanded", "pill", "micro", "hidden", "capture_overlay", and "capture_picker".
 #[tauri::command]
 fn set_window_mode(
     window: WebviewWindow,
@@ -457,12 +466,32 @@ fn set_window_mode(
         None => None,
     };
 
-    {
+    let previous_mode = {
         let mut mode_guard = state
             .window_mode
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
+        let previous = mode_guard.clone();
         *mode_guard = normalized_mode.clone();
+        previous
+    };
+
+    // Snapshot the regular mode we are leaving so capture_overlay / capture_picker
+    // always keep a clean restore target (mirrors the UI's preOverlayModeRef).
+    if is_overlay_mode(&normalized_mode) {
+        let mut pre_guard = state
+            .pre_overlay_mode
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        let mut restore_target = pre_guard.clone();
+        if is_overlay_mode(&restore_target) || normalize_window_mode(&restore_target).is_err() {
+            // Never restore into an overlay or invalid mode; expand instead if state drifts.
+            restore_target = "expanded".to_string();
+        }
+        if !is_overlay_mode(&previous_mode) {
+            restore_target = previous_mode;
+        }
+        *pre_guard = restore_target;
     }
 
     let active_side = {
@@ -538,16 +567,76 @@ fn set_pill_compact_size(
         let snapped = state.snapped.lock().map(|g| *g).unwrap_or(true);
         let anchor_y_ratio = state.anchor_y_ratio.lock().map(|g| *g).unwrap_or(0.5);
         let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
-        apply_window_geometry(
-            &window,
-            "pill",
-            &side,
-            snapped,
-            anchor_y_ratio,
-            custom_pos,
-            clamped,
-            Some(&state),
-        )?;
+        let prev_pos = window.outer_position().ok();
+
+        window
+            .set_size(Size::Logical(LogicalSize::new(clamped.0, clamped.1)))
+            .map_err(|e| format!("Failed to resize window: {e}"))?;
+
+        if let Some(monitor) = active_monitor(&window)? {
+            let scale = monitor.scale_factor();
+            let phys_w = (clamped.0 * scale).round() as i32;
+            let phys_h = (clamped.1 * scale).round() as i32;
+
+            let (next_x, next_y) = if snapped {
+                let work_area = monitor.work_area();
+                let wa_x = work_area.position.x;
+                let wa_w = work_area.size.width as i32;
+                let margin_x = (EDGE_MARGIN_LOGICAL * scale).round() as i32;
+                let edge_x = if side == "left" {
+                    wa_x + margin_x
+                } else {
+                    wa_x + wa_w - phys_w - margin_x
+                };
+                let prev_y = prev_pos
+                    .map(|p| p.y)
+                    .unwrap_or_else(|| {
+                        let work_area = monitor.work_area();
+                        let wa_y = work_area.position.y;
+                        let wa_h = work_area.size.height as i32;
+                        let ratio = sanitize_anchor_y_ratio(anchor_y_ratio);
+                        wa_y + (((wa_h - phys_h).max(0) as f64) * ratio).round() as i32
+                    });
+                clamp_to_work_area(edge_x, prev_y, phys_w, phys_h, &monitor)
+            } else {
+                let (prev_x, prev_y) = prev_pos
+                    .map(|p| (p.x, p.y))
+                    .or(custom_pos)
+                    .unwrap_or_else(|| {
+                        let work_area = monitor.work_area();
+                        let wa_x = work_area.position.x;
+                        let wa_y = work_area.position.y;
+                        let wa_w = work_area.size.width as i32;
+                        let wa_h = work_area.size.height as i32;
+                        let margin_x = (EDGE_MARGIN_LOGICAL * scale).round() as i32;
+                        let edge_x = if side == "left" {
+                            wa_x + margin_x
+                        } else {
+                            wa_x + wa_w - phys_w - margin_x
+                        };
+                        let ratio = sanitize_anchor_y_ratio(anchor_y_ratio);
+                        let anchored_y =
+                            wa_y + (((wa_h - phys_h).max(0) as f64) * ratio).round() as i32;
+                        (edge_x, anchored_y)
+                    });
+                clamp_to_work_area(prev_x, prev_y, phys_w, phys_h, &monitor)
+            };
+
+            stamp_programmatic_move(Some(&state));
+            let pos_res = window
+                .set_position(Position::Physical(PhysicalPosition::new(next_x, next_y)));
+            stamp_programmatic_move(Some(&state));
+            pos_res.map_err(|e| format!("Failed to position window: {e}"))?;
+
+            if !snapped {
+                if let Ok(mut pos_guard) = state.custom_pos.lock() {
+                    *pos_guard = Some((next_x, next_y));
+                }
+            }
+        }
+
+        let _ = window.set_always_on_top(true);
+        let _ = window.show();
     }
 
     Ok(())
@@ -1241,6 +1330,19 @@ fn toggle_from_shell(app: &tauri::AppHandle) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "pill".to_string());
+
+    if is_overlay_mode(&current_mode) {
+        let restore_target = state
+            .pre_overlay_mode
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .and_then(|candidate| normalize_window_mode(&candidate).ok())
+            .filter(|mode| !is_overlay_mode(mode))
+            .unwrap_or_else(|| "expanded".to_string());
+        set_mode_from_shell(app, &restore_target);
+        return;
+    }
 
     if current_mode == "hidden" || current_mode == "micro" {
         set_mode_from_shell(app, "expanded");
