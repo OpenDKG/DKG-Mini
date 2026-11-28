@@ -239,7 +239,7 @@ export function EdgePill({
             viewBox="0 0 42 42"
             className="pointer-events-none absolute -inset-1 h-[46px] w-[46px] -rotate-90"
           >
-            <motion.circle
+            <circle
               cx="21"
               cy="21"
               r="19"
@@ -248,8 +248,7 @@ export function EdgePill({
               strokeWidth="2.2"
               strokeLinecap="round"
               strokeDasharray="119"
-              animate={{ strokeDashoffset: [119, 26, 119], rotate: [0, 360] }}
-              transition={{ duration: 2.2, repeat: Infinity, ease: 'linear' }}
+              className="pb-run-ring"
               style={{ transformOrigin: '21px 21px' }}
             />
           </svg>
@@ -327,7 +326,7 @@ export function EdgePill({
       >
         <div className="flex w-full items-center justify-between gap-1">
           <span className="flex items-center gap-1.5">
-            <span className={cn('h-2 w-2 rounded-full bg-rose-500', !recordingPaused && 'animate-pulse')} />
+            <span className={cn('h-2 w-2 rounded-full bg-rose-500', !recordingPaused && 'animate-pulse dkg-live')} />
             <span className="font-mono-axiom text-[10px] font-bold text-rose-200">
               {recordingPaused ? 'PAUSED' : 'REC'}
             </span>
@@ -487,7 +486,7 @@ export function EdgePill({
           viewBox="0 0 56 116"
           className="pointer-events-none absolute -inset-1 h-[116px] w-[56px]"
         >
-          <motion.rect
+          <rect
             x="2"
             y="2"
             width="52"
@@ -498,8 +497,7 @@ export function EdgePill({
             strokeWidth="2.2"
             strokeLinecap="round"
             strokeDasharray="64 230"
-            animate={{ strokeDashoffset: [0, -294] }}
-            transition={{ duration: 1.8, repeat: Infinity, ease: 'linear' }}
+            className="pb-run-outline"
           />
         </svg>
       )}

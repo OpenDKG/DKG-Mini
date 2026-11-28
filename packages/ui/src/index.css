@@ -56,13 +56,27 @@ button {
   font-family: var(--font-mono);
 }
 
-/* Smooth frame-reactive atmosphere morphing (outer frame, accents, focus rings) */
+/*
+ * Mode colour changes. Only the cheap properties transition here. The large coloured glows
+ * are pre-painted layers that crossfade by opacity (`.dkg-glow`), so nothing repaints a
+ * big box-shadow or gradient on every frame.
+ */
 .cozy-morph {
   transition:
-    background-color 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 360ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 240ms ease;
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms ease;
+}
+
+.dkg-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.dkg-glow[data-active='true'] {
+  opacity: 1;
 }
 
 .theme-dark {
@@ -108,7 +122,200 @@ button:disabled {
 }
 
 .dkg-breathe {
-  animation: dkg-breathe 2.6s ease-in-out infinite;
+  animation: dkg-breathe 2.6s ease-in-out 2;
+}
+
+/* Attention pulses play twice and rest. `dkg-live` marks the ones that show ongoing activity. */
+.animate-pulse,
+.animate-bounce {
+  animation-iteration-count: 2;
+}
+
+.animate-pulse.dkg-live {
+  animation-iteration-count: infinite;
+}
+
+/* ---- PocketBot ---------------------------------------------------------------- */
+
+.pb-antenna {
+  transform-origin: 50% 29.7%;
+}
+
+/* Idle: two cycles, then rest. */
+.pb-body--idle {
+  animation: pb-bob 2.4s ease-in-out 2;
+}
+.pb-antenna--idle {
+  animation: pb-sway 2.4s ease-in-out 2;
+}
+.pb-aura {
+  opacity: 0.45;
+}
+.pb-aura--idle {
+  animation: pb-glow 2.4s ease-in-out 2;
+}
+@keyframes pb-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+@keyframes pb-sway {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-3deg); }
+  75% { transform: rotate(3deg); }
+}
+@keyframes pb-glow {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.65; }
+}
+
+/* Mood changes: one gesture of 300-500 ms each. */
+.pb-body--happy { animation: pb-nod 480ms cubic-bezier(0.22, 1, 0.36, 1) 1; }
+.pb-body--error { animation: pb-shake 420ms ease-in-out 1; }
+.pb-body--alert { animation: pb-ring 480ms ease-in-out 1; }
+.pb-body--sending { animation: pb-send 400ms ease-out 1; }
+.pb-body--thinking { animation: pb-think 360ms ease-out 1 both; }
+.pb-antenna--thinking { animation: pb-search 750ms ease-in-out 2; }
+.pb-antenna--alert { animation: pb-search 450ms ease-in-out 1; }
+.pb-aura--thinking,
+.pb-aura--alert,
+.pb-aura--happy,
+.pb-aura--listening {
+  opacity: 0.8;
+  animation: pb-aura-in 400ms ease-out 1;
+}
+
+/* Poses that are held while the mood lasts. */
+.pb-body--listening {
+  transform: translateY(-1px) rotate(calc(var(--pb-side, -1) * 5deg)) scale(1.05);
+  animation: pb-listen 380ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pb-body--peeking {
+  transform: translateX(calc(var(--pb-side, -1) * 6px)) rotate(calc(var(--pb-side, -1) * 11deg));
+  animation: pb-peek 340ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.pb-antenna--peeking { transform: rotate(calc(var(--pb-side, -1) * 16deg)); }
+.pb-antenna--listening { transform: rotate(calc(var(--pb-side, -1) * -9deg)); }
+
+@keyframes pb-nod {
+  0% { transform: translateY(0) scale(1); }
+  30% { transform: translateY(4px) scale(1.05, 0.95); }
+  62% { transform: translateY(-4px) scale(0.98, 1.04); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes pb-shake {
+  0%, 100% { transform: translateX(0) rotate(0deg); }
+  20% { transform: translateX(-3px) rotate(-3deg); }
+  40% { transform: translateX(3px) rotate(3deg); }
+  60% { transform: translateX(-2.5px) rotate(-2deg); }
+  80% { transform: translateX(2px) rotate(0deg); }
+}
+@keyframes pb-ring {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  20% { transform: translateY(-4px) rotate(-6deg); }
+  45% { transform: translateY(-3px) rotate(6deg); }
+  70% { transform: translateY(-2px) rotate(-4deg); }
+}
+@keyframes pb-send {
+  0%, 100% { transform: translate(0, 0) rotate(0deg); }
+  45% { transform: translate(3px, -4px) rotate(7deg); }
+}
+@keyframes pb-think {
+  from { transform: rotate(0deg) translateY(0); }
+  to { transform: rotate(-4deg) translateY(-2px); }
+}
+@keyframes pb-listen {
+  from { transform: translateY(0) rotate(0deg) scale(1); }
+}
+@keyframes pb-peek {
+  from { transform: translateX(0) rotate(0deg); }
+}
+@keyframes pb-search {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-14deg); }
+  75% { transform: rotate(14deg); }
+}
+@keyframes pb-aura-in {
+  from { opacity: 0.45; transform: scale(0.92); }
+  60% { transform: scale(1.14); }
+}
+
+/* Small face and prop details. All finite. */
+.pb-dot { animation: pb-dot 750ms ease-in-out 2; }
+.pb-arcs { animation: pb-arcs 900ms ease-in-out 2; }
+.pb-reticle--thinking,
+.pb-reticle--listening { animation: pb-reticle 800ms ease-in-out 2; }
+.pb-spark { transform-box: fill-box; transform-origin: center; animation: pb-spark 450ms ease-in-out 2; }
+.pb-plane { opacity: 0; animation: pb-plane 500ms ease-out 1; }
+.pb-bell { transform-origin: 54px 16px; animation: pb-bell 450ms ease-in-out 2; }
+@keyframes pb-dot {
+  0%, 100% { transform: translateY(0); opacity: 0.65; }
+  50% { transform: translateY(-4px); opacity: 1; }
+}
+@keyframes pb-arcs {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@keyframes pb-reticle {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.35; }
+}
+@keyframes pb-spark {
+  0%, 100% { transform: scale(0.85); opacity: 0.7; }
+  50% { transform: scale(1.2); opacity: 1; }
+}
+@keyframes pb-plane {
+  0% { opacity: 0; transform: translate(0, 0); }
+  35% { opacity: 1; }
+  100% { opacity: 0; transform: translate(20px, -20px); }
+}
+@keyframes pb-bell {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-13deg); }
+  75% { transform: rotate(13deg); }
+}
+
+/* A running handoff is real activity, so its ring loops until the run ends. */
+.pb-run-ring { animation: pb-run-ring 2.2s linear infinite; }
+.pb-run-outline { animation: pb-run-outline 1.8s linear infinite; }
+@keyframes pb-run-ring {
+  0% { stroke-dashoffset: 119; transform: rotate(0deg); }
+  50% { stroke-dashoffset: 26; }
+  100% { stroke-dashoffset: 119; transform: rotate(360deg); }
+}
+@keyframes pb-run-outline {
+  to { stroke-dashoffset: -294; }
+}
+
+/* A search result that was just opened. */
+.dkg-reveal {
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+  animation: dkg-reveal 1.6s ease-out 1;
+}
+@keyframes dkg-reveal {
+  0%, 55% { outline-color: var(--mode-accent); }
+  100% { outline-color: transparent; }
+}
+
+/* Plan reached 100%: one check-mark stroke. */
+.dkg-check-stroke {
+  stroke-dasharray: 24;
+  animation: dkg-check 400ms cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+@keyframes dkg-check {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+.dkg-settings-body {
+  animation: dkg-fade-in 140ms ease-out 1;
+}
+
+/* Hidden page or window hidden to tray: freeze every CSS animation. */
+html[data-motion='paused'] *,
+html[data-motion='paused'] *::before,
+html[data-motion='paused'] *::after {
+  animation-play-state: paused !important;
 }
 
 /* Custom sleek scrollbar */
@@ -137,4 +344,39 @@ button:disabled {
 }
 .pt-safe {
   padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+/*
+ * Reduced motion: no loops and nothing travels. Held poses stay, state changes become short
+ * colour and opacity fades. Motion-library movement is handled by <MotionConfig>.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition-property: opacity, color, background-color, border-color, outline-color !important;
+    transition-duration: 120ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .pb-body,
+  .dkg-check-stroke,
+  .dkg-reveal {
+    animation: dkg-fade-in 120ms ease-out 1 !important;
+  }
+
+  .dkg-reveal {
+    outline-color: var(--mode-accent);
+  }
+
+  .pb-plane {
+    opacity: 1;
+  }
+}
+
+@keyframes dkg-fade-in {
+  from { opacity: 0.4; }
+  to { opacity: 1; }
 }

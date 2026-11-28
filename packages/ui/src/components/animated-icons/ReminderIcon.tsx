@@ -28,7 +28,7 @@ export function ReminderIcon({ active, hovered, running, color = 'currentColor',
         hovered
           ? { type: 'spring', stiffness: 450, damping: 14 }
           : active || running
-            ? { duration: 2.5, repeat: Infinity, ease: 'easeInOut' }
+            ? { duration: 0.9, repeat: running ? Infinity : 1, ease: 'easeInOut' }
             : { duration: 0.2 }
       }
       style={active || running ? { filter: `drop-shadow(0 0 6px ${color}88)` } : undefined}
@@ -60,7 +60,7 @@ export function ReminderIcon({ active, hovered, running, color = 'currentColor',
         strokeLinecap="round"
         initial={false}
         animate={{ opacity: animate ? [0.2, 1, 0.2] : 0, scale: animate ? [0.9, 1.1, 0.9] : 0.9 }}
-        transition={{ duration: 0.75, repeat: animate ? Infinity : 0 }}
+        transition={{ duration: 0.75, repeat: running ? Infinity : animate ? 1 : 0 }}
       />
       <motion.path
         d="M4.2 6.8C3.2 7.9 2.7 9.3 2.7 10.8"
@@ -69,7 +69,7 @@ export function ReminderIcon({ active, hovered, running, color = 'currentColor',
         strokeLinecap="round"
         initial={false}
         animate={{ opacity: animate ? [0.2, 1, 0.2] : 0, scale: animate ? [0.9, 1.1, 0.9] : 0.9 }}
-        transition={{ duration: 0.75, repeat: animate ? Infinity : 0 }}
+        transition={{ duration: 0.75, repeat: running ? Infinity : animate ? 1 : 0 }}
       />
     </motion.svg>
   );

@@ -24,6 +24,30 @@ export const SPRING_GENTLE = {
   mass: 0.9,
 };
 
+/*
+ * Motion tokens. Springs are kept for physical movement (panel, pill, tab highlight);
+ * anything that changes opacity uses a short tween so it never overshoots or trails.
+ */
+export const EASE_OUT_SOFT: [number, number, number, number] = [0.22, 1, 0.36, 1];
+export const EASE_IN: [number, number, number, number] = [0.4, 0, 1, 1];
+
+/** Near critically damped (damping ratio 1.0): the tab highlight arrives without wobble. */
+export const SPRING_TAB = {
+  type: 'spring' as const,
+  stiffness: 500,
+  damping: 40,
+  mass: 0.8,
+};
+
+export const TAB_ENTER = { duration: 0.18, ease: EASE_OUT_SOFT };
+export const TAB_EXIT = { duration: 0.09, ease: EASE_IN };
+export const OVERLAY_ENTER = { duration: 0.16, ease: 'easeOut' as const };
+export const OVERLAY_EXIT = { duration: 0.11, ease: 'easeIn' as const };
+export const TOAST_ENTER = { duration: 0.22, ease: 'easeOut' as const };
+export const TOAST_EXIT = { duration: 0.15, ease: 'easeIn' as const };
+export const SHELF_ENTER = { duration: 0.18, ease: 'easeOut' as const };
+export const SHELF_EXIT = { duration: 0.13, ease: 'easeIn' as const };
+
 export const ACCENT_PRESETS = [
   '#34d399', // Emerald
   '#38bdf8', // Cyan Sky

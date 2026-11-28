@@ -12,7 +12,7 @@ import {
   type PointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   BellRing,
   Check,
@@ -109,6 +109,8 @@ import {
   saveUiCustomization,
   SPRING_COZY,
 } from './lib/theme';
+import { MotionPausedContext, useDocumentVisible } from './lib/visibility';
+import { dueReminders, nextReminderDelayMs } from './lib/reminders';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -310,6 +312,14 @@ export function App() {
   });
 
   const expanded = windowMode === 'expanded';
+
+  // Nothing animates and no view clock ticks while the page or the app window is hidden.
+  const documentVisible = useDocumentVisible();
+  const motionPaused = !documentVisible || windowMode === 'hidden';
+  useEffect(() => {
+    document.documentElement.dataset.motion = motionPaused ? 'paused' : 'running';
+  }, [motionPaused]);
+
   const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
   const focusDnd = customization.focusDndMode;
 
@@ -839,22 +849,28 @@ export function App() {
     return disconnect;
   }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner, triggerReminderAlarm]);
 
-  // 2-second client backup alarm watcher (fires even offline or between WS polls)
+  // Client backup alarm (fires even offline or between WS polls): one timeout for the
+  // next due reminder, re-checked when the window comes back (after sleep, for example).
+  const [reminderCheck, setReminderCheck] = useState(0);
   useEffect(() => {
-    const checkLocalReminders = () => {
-      const nowMs = Date.now();
-      for (const item of items) {
-        if (item.mode !== 'reminder' || item.status !== 'active' || !item.dueAt) continue;
-        const dueMs = Date.parse(item.dueAt);
-        if (!Number.isNaN(dueMs) && dueMs <= nowMs && !triggeredReminderIdsRef.current.has(item.id)) {
-          triggerReminderAlarm(item);
-        }
-      }
+    const recheck = () => setReminderCheck((n) => n + 1);
+    document.addEventListener('visibilitychange', recheck);
+    window.addEventListener('focus', recheck);
+    return () => {
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('focus', recheck);
     };
-    checkLocalReminders();
-    const timer = setInterval(checkLocalReminders, 2000);
-    return () => clearInterval(timer);
-  }, [items, triggerReminderAlarm]);
+  }, []);
+  useEffect(() => {
+    const nowMs = Date.now();
+    for (const item of dueReminders(items, triggeredReminderIdsRef.current, nowMs)) {
+      triggerReminderAlarm(item);
+    }
+    const delay = nextReminderDelayMs(items, triggeredReminderIdsRef.current, nowMs);
+    if (delay === null) return;
+    const timer = setTimeout(() => setReminderCheck((n) => n + 1), delay + 20);
+    return () => clearTimeout(timer);
+  }, [items, triggerReminderAlarm, reminderCheck]);
 
   // Track the last real keystroke in any editable field so hover-collapse can
   // wait a short grace period after typing instead of being blocked forever.
@@ -987,7 +1003,7 @@ export function App() {
   }, [canHoverCollapse, clearLeaveCollapseTimer, collapseFromHover, customization.hoverCollapseDelayMs]);
 
   useEffect(() => {
-    if (!canHoverCollapse) {
+    if (!canHoverCollapse || !documentVisible) {
       clearLeaveCollapseTimer();
       return;
     }
@@ -1074,6 +1090,7 @@ export function App() {
     clearLeaveCollapseTimer,
     collapseFromHover,
     customization.hoverCollapseDelayMs,
+    documentVisible,
     scheduleLeaveCollapse,
   ]);
 
@@ -2513,6 +2530,8 @@ export function App() {
   const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 38%), #111216`;
 
   return (
+    <MotionConfig reducedMotion="user">
+    <MotionPausedContext.Provider value={motionPaused}>
     <div
       className="theme-dark relative h-full w-full overflow-hidden"
       style={modeCssVars as React.CSSProperties}
@@ -2602,7 +2621,7 @@ export function App() {
                 </div>
               </motion.div>
             ) : !expanded && !isFullScreenMobile ? (
-              windowMode === 'hidden' && !inTauri ? (
+              windowMode === 'hidden' && inTauri ? null : windowMode === 'hidden' ? (
                 <motion.button
                   key="hidden-restore-pill"
                   type="button"
@@ -3765,6 +3784,8 @@ export function App() {
         )}
       </AnimatePresence>
     </div>
+    </MotionPausedContext.Provider>
+    </MotionConfig>
   );
 }
 
