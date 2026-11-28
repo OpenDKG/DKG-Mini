@@ -1,0 +1,8 @@
+# Keeps the SHA-pinned GitHub Actions current through reviewed PRs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: integration/hardening
+    schedule:
+      interval: weekly
