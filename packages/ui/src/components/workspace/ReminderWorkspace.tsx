@@ -123,6 +123,7 @@ export function ReminderWorkspace({
   const [title, setTitle] = usePersistedDraft('reminder:title', '');
   const [dueLocal, setDueLocal] = usePersistedDraft('reminder:dueLocal', () => toLocalDatetimeInputValue(getQuickDate('5m')));
   const [submitting, setSubmitting] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [schedulerOpen, setSchedulerOpen] = usePersistedDraft('reminder:schedulerOpen', items.length === 0);
   const userToggledSchedulerRef = useRef(false);
@@ -226,11 +227,15 @@ export function ReminderWorkspace({
     const cleanTitle = title.trim() || 'Quick Reminder';
     const targetDate = overrideDate ?? (dueLocal ? new Date(dueLocal) : getQuickDate('5m'));
     setSubmitting(true);
+    setScheduleError(null);
     try {
       await onCreateReminder(cleanTitle, targetDate.toISOString(), target);
       setTitle('');
       userToggledSchedulerRef.current = true;
       setSchedulerOpen(false);
+    } catch (err) {
+      // The title and time stay in the form.
+      setScheduleError(err instanceof Error ? err.message : 'Reminder not saved.');
     } finally {
       setSubmitting(false);
     }
@@ -473,6 +478,15 @@ export function ReminderWorkspace({
                     <span>Set</span>
                   </button>
                 </div>
+
+                {scheduleError && (
+                  <p
+                    role="alert"
+                    className="mt-2 rounded-lg border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[11px] text-amber-200"
+                  >
+                    {scheduleError}
+                  </p>
+                )}
 
                 {/* Team SWM Multi-Select Target */}
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2">

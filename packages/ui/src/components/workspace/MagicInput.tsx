@@ -1,4 +1,5 @@
-import { usePersistedDraft } from '../../lib/drafts';
+import { COMPOSER_TEXT_DRAFT, usePersistedDraft } from '../../lib/drafts';
+import type { ComposerNotice } from '../../lib/saveMessages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -70,6 +71,9 @@ interface SpeechRecognitionInstanceLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstanceLike;
 
+/** Outlives the composer, so reopening the panel does not insert the same text again. */
+let consumedInjectionNonce: number | null = null;
+
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
@@ -105,6 +109,8 @@ interface MagicInputProps {
   onPopoverOpenChange?: (open: boolean) => void;
   onTypingChange: (isTyping: boolean) => void;
   onSubmit: (text: string) => Promise<void>;
+  /** The state of a save that is running, waiting or just confirmed. */
+  saveNotice?: ComposerNotice | null;
 }
 
 const VISIBILITY_OPTIONS: Array<{
@@ -153,8 +159,9 @@ export function MagicInput({
   onPopoverOpenChange,
   onTypingChange,
   onSubmit,
+  saveNotice,
 }: MagicInputProps) {
-  const [text, setText] = usePersistedDraft('magic-input:text', '');
+  const [text, setText] = usePersistedDraft(COMPOSER_TEXT_DRAFT, '');
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
@@ -189,7 +196,6 @@ export function MagicInput({
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pttHeldRef = useRef(false);
   const suppressNextClickRef = useRef(false);
-  const lastInjectedNonceRef = useRef<number | null>(null);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
   const visInfo = VISIBILITY_OPTIONS.find((v) => v.value === visibility) ?? VISIBILITY_OPTIONS[0];
@@ -199,9 +205,14 @@ export function MagicInput({
   const microToolResult = useMemo(() => evaluateMicroTool(text), [text]);
 
   useEffect(() => {
-    if (injectedText?.text && injectedText.nonce !== lastInjectedNonceRef.current) {
-      lastInjectedNonceRef.current = injectedText.nonce;
-      setText(injectedText.text);
+    if (injectedText?.text && injectedText.nonce !== consumedInjectionNonce) {
+      consumedInjectionNonce = injectedText.nonce;
+      // Added to what is already typed: inserting must never erase unsent text.
+      setText((current) =>
+        current.trim() && current.trim() !== injectedText.text.trim()
+          ? `${current.trimEnd()}\n${injectedText.text}`
+          : injectedText.text,
+      );
       onTypingChange(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -399,7 +410,7 @@ export function MagicInput({
       return;
     }
 
-    setText('');
+    // The text stays here. It is cleared when the save is confirmed (#137, #99).
     onTypingChange(false);
     if (voiceActive) stopVoice();
     await onSubmit(trimmed);
@@ -844,6 +855,42 @@ export function MagicInput({
         )}
       </AnimatePresence>
 
+      {/* Whether the text below is saved */}
+      <div aria-live="polite">
+        {saveNotice && (
+          <div
+            data-testid="composer-save-notice"
+            data-tone={saveNotice.tone}
+            className={cn(
+              'mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5',
+              saveNotice.tone === 'warning' && 'border-amber-400/55 bg-amber-400/15 text-amber-200',
+              saveNotice.tone === 'success' &&
+                'border-emerald-400/45 bg-emerald-500/15 text-emerald-200',
+              (saveNotice.tone === 'saving' || saveNotice.tone === 'hint') &&
+                'border-white/[0.1] bg-white/[0.04] text-slate-300',
+            )}
+          >
+            <p className="min-w-0 flex-1 break-words text-[10px] font-semibold leading-snug">
+              {saveNotice.text}
+            </p>
+            {saveNotice.actions.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1">
+                {saveNotice.actions.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    onClick={action.onClick}
+                    className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-white/20"
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Textarea */}
       <div className="flex items-start gap-2 px-1">
         <Sparkles
@@ -854,6 +901,8 @@ export function MagicInput({
         <textarea
           rows={2}
           value={text}
+          // Locked only while saving, so the saved text and the box cannot drift apart.
+          readOnly={submitting}
           onChange={(e) => {
             setText(e.target.value);
             onTypingChange(e.target.value.trim().length > 0);
