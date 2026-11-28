@@ -731,21 +731,31 @@ export function SettingsModal({
           >
             <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
               <ShieldAlert size={13} style={{ color: modeTheme.accentHex }} />
-              <span>Hard Non-Overridable Sandbox Policy</span>
+              <span>Agent Handoff Protection (no OS sandbox)</span>
             </div>
             <div className="font-mono-axiom mt-1.5 space-y-1 text-[10px] text-[var(--text-muted)]">
+              {(sandboxPolicy?.layers ?? []).map((layer) => (
+                <p key={layer.id}>
+                  <span className="font-semibold text-[var(--text-secondary)]">{layer.title}:</span> {layer.guarantee}
+                </p>
+              ))}
               <p>
-                Allowed:{' '}
+                Agent may:{' '}
                 <span className="text-emerald-400">
-                  {(sandboxPolicy?.allowedCapabilities ?? ['read_only', 'staging_write', 'captures_open']).join(', ')}
+                  {(sandboxPolicy?.allowedCapabilities ?? []).join(', ') || 'unknown (daemon offline)'}
                 </span>
               </p>
               <p>
-                Hard-Blocked:{' '}
+                Command check labels:{' '}
                 <span className="text-rose-300">
-                  {(sandboxPolicy?.forbiddenOperations ?? ['rm', 'del', 'rmdir', 'mv', 'move', 'Remove-Item', 'git push --force', 'git reset --hard']).join(', ')}
+                  {(sandboxPolicy?.forbiddenOperations ?? []).join(', ') || 'unknown (daemon offline)'}
                 </span>
               </p>
+              {sandboxPolicy?.osIsolation === false && (
+                <p className="text-amber-300">
+                  The agent runs with your user rights inside its working folder; OS-level isolation is not built yet.
+                </p>
+              )}
               {sandboxPolicy?.stagingDir && (
                 <p className="truncate">Staging Dir: {sandboxPolicy.stagingDir}</p>
               )}
