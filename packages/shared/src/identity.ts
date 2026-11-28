@@ -23,6 +23,10 @@ export const ActorIdentitySchema = z.object({
   ownerActorId: z.string().optional(),
   agentRuntime: AgentRuntimeSchema.optional(),
   dkgPeerId: z.string().optional(),
+  /** Base64url-encoded 32-byte Ed25519 public key used to authenticate SWM packets. */
+  swmPublicKey: z.string().min(32).optional(),
+  /** Base64url-encoded 32-byte X25519 public key used to seal rotated team keys. */
+  swmEncPublicKey: z.string().min(32).optional(),
   capabilities: z.array(z.string()).default([]),
   trustLevel: TrustLevelSchema.default('known'),
   autoAcceptHandoffs: z.boolean().default(false),
@@ -41,6 +45,10 @@ export const ActorInviteCardPayloadSchema = z.object({
   emailVerified: z.boolean().optional(),
   agentRuntime: AgentRuntimeSchema.optional(),
   dkgPeerId: z.string().optional(),
+  /** Base64url-encoded 32-byte Ed25519 public key used to authenticate SWM packets. */
+  swmPublicKey: z.string().min(32).optional(),
+  /** Base64url-encoded 32-byte X25519 public key used to seal rotated team keys. */
+  swmEncPublicKey: z.string().min(32).optional(),
   capabilities: z.array(z.string()).default([]),
 });
 export type ActorInviteCardPayload = z.infer<typeof ActorInviteCardPayloadSchema>;
@@ -114,6 +122,8 @@ export function encodeInviteCard(actor: ActorIdentity): string {
     ...(actor.emailVerified !== undefined ? { emailVerified: actor.emailVerified } : {}),
     ...(actor.agentRuntime ? { agentRuntime: actor.agentRuntime } : {}),
     ...(actor.dkgPeerId ? { dkgPeerId: actor.dkgPeerId } : {}),
+    ...(actor.swmPublicKey ? { swmPublicKey: actor.swmPublicKey } : {}),
+    ...(actor.swmEncPublicKey ? { swmEncPublicKey: actor.swmEncPublicKey } : {}),
     capabilities: actor.capabilities,
   };
   return `${INVITE_CARD_PREFIX}${toBase64Url(JSON.stringify(payload))}`;

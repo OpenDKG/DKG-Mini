@@ -2,13 +2,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { generateActorId, type DaemonWsEvent, type WorkspaceItem } from '@dkg-mini/shared';
-import { SwmWirePacketSchema, decryptSwmPayload, encryptSwmPayload } from '@dkg-mini/shared/crypto';
+import { encodeInviteCard, type DaemonWsEvent, type WorkspaceItem } from '@dkg-mini/shared';
+import { generateSwmSigningKeypair } from '@dkg-mini/shared/crypto';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge, mapModeToSubGraph } from '../dkg/client.js';
 import { FakeDkgNetwork } from './helpers/fake-dkg-node.js';
-import { decodePacket, injectSwmPacket, joinTeam, nodeConfig } from './helpers/dkg-test-utils.js';
+import {
+  decodePacket,
+  decryptPacketForTest,
+  injectSwmPacket,
+  joinTeam,
+  makeSignedItemPacketV2,
+  nodeConfig,
+} from './helpers/dkg-test-utils.js';
 
 const tempDirs: string[] = [];
 
@@ -52,16 +59,20 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
       });
 
       const packet = bridge.createEncryptedSwmPacket(item);
-      expect(packet.subGraph).toBe('chat');
-      expect(packet.encrypted.alg).toBe('aes-256-gcm');
-      expect(packet.encrypted.ciphertext).not.toContain('Confidential');
-      expect(packet.encrypted.ciphertext).not.toContain('rollout');
+      expect(packet.v).toBe(2);
+      expect(packet.alg).toBe('aes-256-gcm');
+      expect(packet.sigAlg).toBe('ed25519');
+      expect(packet.ct).not.toContain('Confidential');
+      expect(packet.ct).not.toContain('rollout');
+      expect(packet.packetId).not.toContain(item.id);
 
-      const decrypted = JSON.parse(
-        decryptSwmPayload(packet.encrypted, config.teamSwmPassphrase),
-      ) as WorkspaceItem;
-      expect(decrypted.title).toBe('Confidential Team Note');
-      expect(decrypted.body).toBe('Top secret API rollout coordinates');
+      const decrypted = decryptPacketForTest(packet, config.teamSwmPassphrase);
+      expect(decrypted.kind).toBe('item');
+      if (decrypted.kind === 'item') {
+        expect(decrypted.subGraph).toBe('chat');
+        expect(decrypted.item.title).toBe('Confidential Team Note');
+        expect(decrypted.item.body).toBe('Top secret API rollout coordinates');
+      }
     } finally {
       store.close();
     }
@@ -118,10 +129,12 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
       node.faults.publisherEnabled = true;
       const config = nodeConfig(dir, node);
 
+      const senderKey = generateSwmSigningKeypair();
       const trustedSender = store.addContact({
         kind: 'human',
         handle: '@marko',
         displayName: 'Marko',
+        swmPublicKey: senderKey.publicKeyB64,
         capabilities: ['handoff'],
         trustLevel: 'trusted',
         autoAcceptHandoffs: true,
@@ -161,18 +174,10 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
         updatedAt: new Date().toISOString(),
       };
 
-      const packet = SwmWirePacketSchema.parse({
-        packetId: 'swm_pkt_remote_1',
-        mode: 'handoff',
-        subGraph: 'tasks',
-        senderId: trustedSender.actorId,
-        senderHandle: trustedSender.handle,
-        senderKind: 'human',
-        recipientId: localAgent.actorId,
-        recipientHandle: localAgent.handle,
-        recipientKind: 'agent',
-        timestamp: remoteItem.updatedAt,
-        encrypted: encryptSwmPayload(JSON.stringify(remoteItem), config.teamSwmPassphrase),
+      const packet = makeSignedItemPacketV2({
+        item: remoteItem,
+        passphrase: config.teamSwmPassphrase,
+        signingKey: senderKey,
       });
 
       const autoAccepted: WorkspaceItem[] = [];
@@ -240,21 +245,12 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
         autoAcceptHandoffs: true,
       });
 
-      // Mutual contacts
-      storeExecutor.addContact({
-        kind: 'human',
-        handle: requesterSelf.handle,
-        displayName: requesterSelf.displayName,
-        capabilities: [],
+      // Mutual contacts with pinned invite-card keys
+      storeExecutor.importContactCard(encodeInviteCard(requesterSelf), {
         trustLevel: 'trusted',
         autoAcceptHandoffs: true,
       });
-      storeRequester.addContact({
-        kind: 'agent',
-        handle: executorAgent.handle,
-        displayName: executorAgent.displayName,
-        agentRuntime: 'opencode',
-        capabilities: ['code'],
+      storeRequester.importContactCard(encodeInviteCard(executorAgent), {
         trustLevel: 'trusted',
         autoAcceptHandoffs: false,
       });
@@ -312,9 +308,13 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
 
       const statusPacket = decodePacket(shared[0]!.quads);
       expect(statusPacket.senderId).toBe(executorAgent.actorId);
-      expect(statusPacket.senderHandle).toBe(executorAgent.handle);
-      expect(statusPacket.recipientId).toBe(requesterSelf.actorId);
-      expect(statusPacket.recipientHandle).toBe(requesterSelf.handle);
+      const decryptedStatus = decryptPacketForTest(statusPacket, configExecutor.teamSwmPassphrase);
+      expect(decryptedStatus.kind).toBe('item');
+      if (decryptedStatus.kind === 'item') {
+        expect(decryptedStatus.senderHandle).toBe(executorAgent.handle);
+        expect(decryptedStatus.recipientId).toBe(requesterSelf.actorId);
+        expect(decryptedStatus.recipientHandle).toBe(requesterSelf.handle);
+      }
 
       // Executor polling its own SWM output must ignore/not re-ingest it
       expect(await executorBridge.pollSwm()).toBe(0);

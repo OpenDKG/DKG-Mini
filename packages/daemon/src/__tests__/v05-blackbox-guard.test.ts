@@ -1,10 +1,10 @@
 import fs from 'node:fs';
-import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
+import { createFakeDkgHub, makeSignedItemPacketV2 } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DaemonWsEvent, WorkspaceItem } from '@dkg-mini/shared';
-import { SwmWirePacketSchema, encryptSwmPayload } from '@dkg-mini/shared/crypto';
+import { generateSwmSigningKeypair } from '@dkg-mini/shared/crypto';
 import { AgentRunner } from '../ai/runner.js';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
@@ -363,6 +363,7 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
         TEAM_SWM_PASSPHRASE: 'secret-team-passphrase-2026',
       });
 
+      const senderKeys = generateSwmSigningKeypair();
       const trustedSender = store.addContact({
         kind: 'human',
         handle: '@marko',
@@ -370,6 +371,7 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
         capabilities: ['handoff'],
         trustLevel: 'trusted',
         autoAcceptHandoffs: true,
+        swmPublicKey: senderKeys.publicKeyB64,
       });
       const localAgent = store.listLocalAgents()[0];
 
@@ -407,18 +409,11 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
         updatedAt: new Date().toISOString(),
       };
 
-      const packet = SwmWirePacketSchema.parse({
+      const packet = makeSignedItemPacketV2({
+        item: remoteItem,
+        passphrase: config.teamSwmPassphrase,
+        signingKey: senderKeys,
         packetId: 'swm_pkt_poisoned_1',
-        mode: 'handoff',
-        subGraph: 'tasks',
-        senderId: trustedSender.actorId,
-        senderHandle: trustedSender.handle,
-        senderKind: 'human',
-        recipientId: localAgent.actorId,
-        recipientHandle: localAgent.handle,
-        recipientKind: 'agent',
-        timestamp: remoteItem.updatedAt,
-        encrypted: encryptSwmPayload(JSON.stringify(remoteItem), config.teamSwmPassphrase),
       });
 
       const autoAccepted: WorkspaceItem[] = [];

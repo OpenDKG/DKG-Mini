@@ -110,14 +110,14 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation reg
 | **DKG `SWM`** | Shared Working Memory | `0 TRAC`, TTL-bounded P2P GossipSub | Syncs encrypted team messages/plans/handoffs in a curated Context Graph (`alsoShareSwm: true`) |
 | **DKG `VM`** | Verifiable Memory | On-chain UAL publish (explicit) | Optional async promotion via `POST /api/items/:id/anchor-vm`; `dkgUal` is saved only after the node job finalizes |
 
-### SWM Confidentiality (`AES-256-GCM`)
+### SWM Confidentiality (`v2` Envelope: `AES-256-GCM` + `Ed25519` + `scrypt`)
 
-OriginTrail DKG V10 `SWM` cryptographically signs gossip envelopes (`GossipEnvelope`), but payloads are not encrypted by default. **DKG Mini encrypts all SWM item payloads before they leave the daemon**:
+OriginTrail DKG V10 `SWM` cryptographically signs gossip envelopes (`GossipEnvelope`), but payloads are not encrypted by default. **DKG Mini wraps all SWM traffic in signed `SwmWirePacket` (`v: 2`) envelopes before leaving the daemon**:
 
-- A 256-bit symmetric key is derived from `TEAM_SWM_PASSPHRASE` using **HKDF-SHA256** (`salt = "dkg-mini-swm-v1-salt"`, `info = "aes-256-gcm-payload"`).
-- Payloads are encrypted with **AES-256-GCM** using a fresh 12-byte random IV and 16-byte authentication tag.
-- Only routing metadata (`packetId`, `mode`, `subGraph`, `senderId`, `senderHandle`, `recipientId`, `recipientHandle`, `timestamp`) stays unencrypted in the wire header so receiving nodes can filter and route packets.
-- Decrypted packets received from `SWM` are immediately persisted into local SQLite before the SWM TTL expires. If the DKG node (`127.0.0.1:9200`) is offline, writes queue in `sync_queue` and flush when connectivity returns.
+- **Zero-setup random keys & key rotation:** When `TEAM_SWM_PASSPHRASE` is unset, each install generates a random 256-bit team key (never a hard-coded default), shared via `dkgmini-team:v2:` invites and rotated via X25519-sealed `SwmKeyGrant` packets (`POST /api/dkg/team/rotate-key`). When a passphrase is set, keys are derived via **`scrypt`** with a per-team random 16-byte `kdfSalt`.
+- **Authenticated encryption + sender signatures:** Payloads are encrypted with **AES-256-GCM** using envelope header AAD and signed with **Ed25519** (`sigAlg: 'ed25519'`) plus per-sender sliding replay windows; signature verification runs before KDF or decryption.
+- **Minimal cleartext header:** Only `{ v, packetId, kid, kdfSalt?, senderId, senderPublicKey, timestamp, seq, nonce, ct, sigAlg, sig }` stays in the wire header — `mode`, `subGraph`, handles, and `recipientIds` stay encrypted inside `ct`.
+- **Fail-closed `v1` rejection & TTL durability:** Legacy `v: 1` packets fail closed with security audit events, and decrypted `v: 2` items persist immediately into local SQLite before SWM TTL expires.
 
 ### Saved secrets and the vault key
 

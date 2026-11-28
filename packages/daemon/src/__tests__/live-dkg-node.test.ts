@@ -12,7 +12,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { decryptSwmPayload } from '@dkg-mini/shared/crypto';
+import {
+  SwmWirePacketV2Schema,
+  decryptSwmPacketV2,
+  deriveTeamKeyScrypt,
+} from '@dkg-mini/shared/crypto';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import {
@@ -41,14 +45,14 @@ afterAll(() => {
   if (out) fs.writeFileSync(out, `${JSON.stringify({ ...evidence, finishedAt: new Date().toISOString() }, null, 2)}\n`);
 });
 
-function daemonFor(node: { url?: string; token?: string }, contextGraphId: string) {
+function daemonFor(node: { url?: string; token?: string }, contextGraphId: string, passphrase: string | null = TEST_TEAM_PASSPHRASE) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-mini-live-'));
   dirs.push(dir);
   const store = new DaemonStore(dir);
   stores.push(store);
   const config = loadConfig({
     DKG_MINI_DATA_DIR: dir,
-    TEAM_SWM_PASSPHRASE: TEST_TEAM_PASSPHRASE,
+    ...(passphrase ? { TEAM_SWM_PASSPHRASE: passphrase } : {}),
     DKG_API_URL: node.url!,
     DKG_AUTH_TOKEN: node.token!,
     DKG_CONTEXT_GRAPH_ID: contextGraphId,
@@ -183,10 +187,16 @@ describe.skipIf(!hasB)('live DKG nodes: two nodes over SWM gossip', () => {
     );
     expect(envelopes.length).toBeGreaterThan(0);
     expect(envelopes.some((e) => e.includes(marker))).toBe(false);
-    const decrypted = envelopes
-      .map((e) => JSON.parse(e) as { encrypted: Parameters<typeof decryptSwmPayload>[0] })
-      .map((p) => decryptSwmPayload(p.encrypted, TEST_TEAM_PASSPHRASE));
-    expect(decrypted.some((d) => d.includes(marker))).toBe(true);
+    expect(envelopes.some((e) => e.includes('"senderHandle"') || e.includes('"subGraph"'))).toBe(false);
+    const decrypted = envelopes.map((e) => {
+      const parsed = SwmWirePacketV2Schema.parse(JSON.parse(e));
+      expect(parsed.v).toBe(2);
+      expect(parsed.sigAlg).toBe('ed25519');
+      expect(parsed.kdfSalt).toBeDefined();
+      const key = deriveTeamKeyScrypt(TEST_TEAM_PASSPHRASE, Buffer.from(parsed.kdfSalt!, 'base64url'));
+      return decryptSwmPacketV2(parsed, key);
+    });
+    expect(decrypted.some((d) => d.kind === 'item' && d.item.title === marker)).toBe(true);
 
     const fromB = b.store.createItem({
       mode: 'message',
@@ -268,4 +278,51 @@ describe.skipIf(!hasB)('live DKG nodes: two nodes over SWM gossip', () => {
       await nodeApi(B, 'PUT', '/api/settings/shared-memory-ttl', { ttlDays: originalDays });
     }
   }, 180_000);
+});
+
+describe.skipIf(!hasB)('live DKG nodes: zero-setup random 256-bit key team join', () => {
+  const cg = `dkgmini-live-${RUN}-zerosetup`;
+  const a = hasB ? daemonFor(A, cg, null) : undefined!;
+  const b = hasB ? daemonFor(B, `dkgmini-live-${RUN}-zerosetup-joiner`, null) : undefined!;
+
+  it('delivers v2 packets across zero-setup nodes using the random invite key with no passphrase configured', async () => {
+    await a.bridge.syncNow();
+    expect(a.bridge.getActiveSendKey().kdfSalt).toBeUndefined();
+    const invite = await a.bridge.createTeamInvite();
+    expect(invite.inviteCode.startsWith('dkgmini-team:v2:')).toBe(true);
+
+    await b.bridge.checkStatus({ force: true });
+    await b.bridge.joinTeam(invite.inviteCode);
+    expect(b.bridge.getKeyRingSummary().keys.some((k) => k.kid === a.bridge.getActiveSendKey().kid)).toBe(true);
+
+    const requests = await until(async () => {
+      const list = (await a.bridge.listJoinRequests()) as Array<{ agentAddress: string }>;
+      return list.length > 0 ? list : undefined;
+    }, 60_000);
+    for (const r of requests.value) await a.bridge.approveJoinRequest(r.agentAddress);
+    await until(async () => {
+      const s = await b.bridge.syncNow();
+      return s.status.teamRole === 'member' && s.status.contextGraphReady ? s.status : undefined;
+    }, 120_000);
+
+    const marker = `ZeroSetup ${RUN} secret`;
+    const item = a.store.createItem({
+      mode: 'note',
+      title: marker,
+      body: 'Zero-setup invite key exchange',
+      recipient: { kind: 'team', handle: '@team' },
+      visibility: 'team_swm',
+    });
+    await until(async () => {
+      if (await a.bridge.publishToSwm(item)) return true;
+      await a.bridge.flushSyncQueue();
+      return a.store.getItemById(item.id)?.swmSynced ? true : undefined;
+    }, 120_000, 5_000);
+    const gotB = await until(async () => {
+      await pollUntilOk(b.bridge);
+      return b.store.getItemById(item.id);
+    }, 120_000);
+    expect(gotB.value.title).toBe(marker);
+    evidence.zeroSetup = { kid: a.bridge.getActiveSendKey().kid, delivered: true };
+  }, 600_000);
 });

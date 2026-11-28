@@ -1,10 +1,10 @@
 import fs from 'node:fs';
-import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
+import { createFakeDkgHub, makeSignedItemPacketV2 } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DaemonWsEvent, WorkspaceItem } from '@dkg-mini/shared';
-import { SwmWirePacketSchema, encryptSwmPayload } from '@dkg-mini/shared/crypto';
+import { generateSwmSigningKeypair } from '@dkg-mini/shared/crypto';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge } from '../dkg/client.js';
@@ -291,6 +291,7 @@ describe('v0.8 SwmAntiSpamGuard & Rate Limiting', () => {
       DKG_MINI_DATA_DIR: dir,
       TEAM_SWM_PASSPHRASE: passphrase,
     });
+    const senderKeys = generateSwmSigningKeypair();
     const remoteSender = store.addContact({
       kind: 'human',
       handle: '@flooder',
@@ -298,6 +299,7 @@ describe('v0.8 SwmAntiSpamGuard & Rate Limiting', () => {
       capabilities: [],
       trustLevel: 'known',
       autoAcceptHandoffs: false,
+      swmPublicKey: senderKeys.publicKeyB64,
     });
 
     const makePacket = (idx: number, title: string, body: string, itemId = `item_in_${idx}`) => {
@@ -315,17 +317,11 @@ describe('v0.8 SwmAntiSpamGuard & Rate Limiting', () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      return SwmWirePacketSchema.parse({
-        packetId: `swm_flood_${idx}_${Math.random().toString(16).slice(2, 10)}`,
-        mode: 'message',
-        subGraph: 'chat',
-        senderId: remoteSender.actorId,
-        senderHandle: remoteSender.handle,
-        senderKind: 'human',
-        recipientKind: 'team',
-        recipientHandle: '@team',
-        timestamp: item.updatedAt,
-        encrypted: encryptSwmPayload(JSON.stringify(item), passphrase),
+      return makeSignedItemPacketV2({
+        item,
+        passphrase,
+        signingKey: senderKeys,
+        seq: idx + 1,
       });
     };
 

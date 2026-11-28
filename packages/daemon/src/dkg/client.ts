@@ -19,7 +19,6 @@ import path from 'node:path';
 import {
   DkgStatusSchema,
   VmAnchorStateSchema,
-  WorkspaceItemSchema,
   type ActorIdentity,
   type DaemonWsEvent,
   type DkgStatus,
@@ -30,9 +29,23 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import {
-  SwmWirePacketSchema,
-  decryptSwmPayload,
-  encryptSwmPayload,
+  SwmPlaintextPayloadV2Schema,
+  SwmWirePacketV2Schema,
+  computeKeyId,
+  decryptSwmPacketV2,
+  deriveTeamKeyScrypt,
+  encryptSwmPacketV2,
+  generateSwmKeyMaterial,
+  generateSwmSalt,
+  isDefaultTeamPassphrase,
+  passphraseFingerprint,
+  sealTeamKeyForPeer,
+  unsealTeamKeyFromPeer,
+  verifySwmPacketV2Signature,
+  type SwmKeyGrant,
+  type SwmKeyRing,
+  type SwmKeyRingEntry,
+  type SwmPlaintextPayloadV2,
   type SwmSubGraph,
   type SwmWirePacket,
 } from '@dkg-mini/shared/crypto';
@@ -112,13 +125,17 @@ const SWM_PAGE_SIZE = 100;
 const SWM_MAX_PAGES_PER_POLL = 20;
 /** Re-read window behind the cursor, to tolerate sender clock skew and gossip delay. */
 const SWM_CURSOR_OVERLAP_MS = 15 * 60_000;
-const TEAM_INVITE_PREFIX = 'dkgmini-team:v1:';
+const TEAM_INVITE_PREFIX_V2 = 'dkgmini-team:v2:';
+const SWM_FUTURE_SKEW_MS = 15 * 60_000;
+const SWM_KEYRING_SETTING = 'dkgSwmKeyRingEnc';
 
 export type DkgTeamRole = 'curator' | 'member' | 'pending';
 
 export interface DkgTeamInvite {
   contextGraphId: string;
   curatorPeerId: string;
+  kid?: string;
+  keyB64?: string;
 }
 
 export interface DkgBridgeOptions {
@@ -223,23 +240,34 @@ function readLocalNodeHome(dir: string | null | undefined): LocalNodeHome {
 }
 
 export function encodeTeamInvite(invite: DkgTeamInvite): string {
-  const json = JSON.stringify({ cg: invite.contextGraphId, curator: invite.curatorPeerId });
-  return `${TEAM_INVITE_PREFIX}${Buffer.from(json, 'utf8').toString('base64url')}`;
+  const json = JSON.stringify({
+    v: 2,
+    cg: invite.contextGraphId,
+    curator: invite.curatorPeerId,
+    ...(invite.kid && invite.keyB64 ? { kid: invite.kid, key: invite.keyB64 } : {}),
+  });
+  return `${TEAM_INVITE_PREFIX_V2}${Buffer.from(json, 'utf8').toString('base64url')}`;
 }
 
 export function decodeTeamInvite(code: string): DkgTeamInvite {
   const trimmed = code.trim();
-  if (!trimmed.startsWith(TEAM_INVITE_PREFIX)) throw new Error('Not a DKG Mini team invite');
+  if (trimmed.startsWith('dkgmini-team:v1:')) {
+    throw new Error('Legacy v1 team invite has no team key; ask the team curator for a new v2 invite');
+  }
+  if (!trimmed.startsWith(TEAM_INVITE_PREFIX_V2)) throw new Error('Not a DKG Mini team invite');
   const parsed = JSON.parse(
-    Buffer.from(trimmed.slice(TEAM_INVITE_PREFIX.length), 'base64url').toString('utf8'),
-  ) as { cg?: unknown; curator?: unknown };
+    Buffer.from(trimmed.slice(TEAM_INVITE_PREFIX_V2.length), 'base64url').toString('utf8'),
+  ) as { v?: unknown; cg?: unknown; curator?: unknown; kid?: unknown; key?: unknown };
+  if (parsed.v !== 2) throw new Error('Unsupported team invite version');
   if (typeof parsed.cg !== 'string' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(parsed.cg)) {
     throw new Error('Invite has an invalid context graph id');
   }
   if (typeof parsed.curator !== 'string' || !/^12D3KooW[1-9A-HJ-NP-Za-km-z]{40,60}$/.test(parsed.curator)) {
     throw new Error('Invite has an invalid curator peer id');
   }
-  return { contextGraphId: parsed.cg, curatorPeerId: parsed.curator };
+  const kid = typeof parsed.kid === 'string' && parsed.kid.length >= 8 ? parsed.kid : undefined;
+  const keyB64 = typeof parsed.key === 'string' && parsed.key.length >= 32 ? parsed.key : undefined;
+  return { contextGraphId: parsed.cg, curatorPeerId: parsed.curator, kid, keyB64 };
 }
 
 export class DkgBridge {
@@ -270,6 +298,10 @@ export class DkgBridge {
   private statusInFlight: Promise<DkgStatus> | undefined;
   private flushInFlight: Promise<number> | undefined;
   private syncInFlight: Promise<DkgSyncSummary> | undefined;
+  private readonly undecryptablePacketIds = new Set<string>();
+  private lastDecryptError: string | undefined;
+  private rejectedLegacyCount = 0;
+  private readonly scryptCache = new Map<string, Buffer>();
 
   constructor(options: DkgBridgeOptions) {
     this.store = options.store;
@@ -404,6 +436,12 @@ export class DkgBridge {
         ? 'DKG node reachable · writes failing'
         : 'DKG node reachable · receiving team items failing';
       lastError = this.lastWriteError ?? this.lastPollError;
+    } else if (this.undecryptablePacketIds.size > 0) {
+      healthState = 'degraded';
+      summary =
+        this.lastDecryptError ??
+        `Cannot decrypt ${this.undecryptablePacketIds.size} team packet(s): check the team key or passphrase`;
+      lastError = this.lastDecryptError;
     } else if (dead > 0) {
       healthState = 'degraded';
       summary = `DKG node reachable · ${dead} item(s) rejected by the node`;
@@ -412,6 +450,7 @@ export class DkgBridge {
       summary = queued > 0 ? `DKG node reachable · syncing ${queued} item(s)` : 'DKG node reachable';
     }
 
+    const activeFingerprint = this.peekKeyFingerprint();
     return DkgStatusSchema.parse({
       connected,
       url: this.getApiUrl(),
@@ -425,6 +464,11 @@ export class DkgBridge {
       ...(lastError ? { lastError } : {}),
       ...(this.lastWriteOkAt ? { lastWriteOkAt: this.lastWriteOkAt } : {}),
       ...(this.lastPollOkAt ? { lastPollOkAt: this.lastPollOkAt } : {}),
+      ...(activeFingerprint ? { swmKeyFingerprint: activeFingerprint } : {}),
+      ...(this.undecryptablePacketIds.size > 0
+        ? { undecryptableCount: this.undecryptablePacketIds.size }
+        : {}),
+      ...(this.rejectedLegacyCount > 0 ? { rejectedLegacyCount: this.rejectedLegacyCount } : {}),
       healthState,
       summary,
       checkedAt,
@@ -725,7 +769,12 @@ export class DkgBridge {
   }
 
   /** Invite code for another DKG Mini node; only the curator of the team graph can issue one. */
-  public async createTeamInvite(): Promise<{ inviteCode: string; contextGraphId: string; curatorPeerId: string }> {
+  public async createTeamInvite(): Promise<{
+    inviteCode: string;
+    contextGraphId: string;
+    curatorPeerId: string;
+    kid: string;
+  }> {
     const status = await this.checkStatus();
     if (!status.connected || !status.peerId) throw new DkgRequestError('DKG node unreachable', 'transient');
     if (!(await this.ensureContextGraph())) {
@@ -734,8 +783,19 @@ export class DkgBridge {
     if (this.getTeamRole() !== 'curator') {
       throw new DkgRequestError('Only the team curator can create invites', 'permanent', 403);
     }
-    const invite = { contextGraphId: this.getContextGraphId(), curatorPeerId: status.peerId };
-    return { inviteCode: encodeTeamInvite(invite), ...invite };
+    const active = this.getActiveSendKey();
+    const invite: DkgTeamInvite = {
+      contextGraphId: this.getContextGraphId(),
+      curatorPeerId: status.peerId,
+      kid: active.kid,
+      keyB64: active.key.toString('base64url'),
+    };
+    return {
+      inviteCode: encodeTeamInvite(invite),
+      contextGraphId: invite.contextGraphId,
+      curatorPeerId: invite.curatorPeerId,
+      kid: active.kid,
+    };
   }
 
   /** Asks the curator's node to admit this node to the team graph (signed by the local node). */
@@ -761,6 +821,9 @@ export class DkgBridge {
     );
     const requested = (await this.readJson(reqRes)) ?? {};
     if (!reqRes.ok) throw this.httpError('send join request', reqRes.status, requested);
+    if (invite.kid && invite.keyB64) {
+      this.importTeamKeyFromInvite(invite.kid, invite.keyB64);
+    }
     this.store.setSetting('dkgContextGraphId', invite.contextGraphId);
     this.store.setSetting('dkgTeamRole', 'pending');
     this.store.deleteSetting(this.cursorKey(invite.contextGraphId));
@@ -901,14 +964,274 @@ export class DkgBridge {
     return Array.isArray(body.quads) ? (body.quads as DkgQuad[]) : [];
   }
 
-  private getTeamSwmPassphrase(): string {
+  // ---------------------------------------------------------------------------
+  // SWM Key Ring, Per-Team KDF & Key Rotation (#3, #16, #18)
+  // ---------------------------------------------------------------------------
+
+  private resolveConfiguredPassphrase(): string | undefined {
     const resolved = this.passphraseResolver?.().trim();
-    return resolved || this.config.teamSwmPassphrase;
+    const candidate = resolved || this.config.teamSwmPassphrase.trim();
+    if (!candidate || candidate.length < 8 || isDefaultTeamPassphrase(candidate)) {
+      return undefined;
+    }
+    return candidate;
+  }
+
+  private readKeyRing(): SwmKeyRing | undefined {
+    const raw = this.store.getEncryptedSetting(SWM_KEYRING_SETTING);
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as SwmKeyRing;
+      if (parsed && typeof parsed.activeKid === 'string' && Array.isArray(parsed.keys)) {
+        return parsed;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeKeyRing(ring: SwmKeyRing): void {
+    this.store.setEncryptedSetting(SWM_KEYRING_SETTING, JSON.stringify(ring));
+  }
+
+  private peekKeyFingerprint(): string | undefined {
+    const ring = this.readKeyRing();
+    return ring?.activeKid;
+  }
+
+  private importTeamKeyFromInvite(kid: string, keyB64: string): void {
+    const keyBytes = Buffer.from(keyB64, 'base64url');
+    if (keyBytes.length !== 32 || computeKeyId(keyBytes) !== kid) {
+      throw new Error('Team invite carries an invalid key or mismatched kid');
+    }
+    const ring = this.readKeyRing() ?? { activeKid: kid, keys: [] };
+    const existing = ring.keys.find((k) => k.kid === kid);
+    if (existing) {
+      existing.revoked = false;
+    } else {
+      ring.keys.push({
+        kid,
+        keyB64,
+        source: 'invite',
+        createdAt: new Date().toISOString(),
+      });
+    }
+    ring.activeKid = kid;
+    this.writeKeyRing(ring);
+  }
+
+  /**
+   * Returns the active 256-bit SWM key for outbound encryption.
+   * - If an explicit non-default team passphrase is set, derives a key with scrypt + a per-team
+   *   random salt (rotating whenever the passphrase changes).
+   * - On zero-setup start (#3), generates a cryptographically random 256-bit key once and
+   *   stores it encrypted in SQLite; never falls back to a public constant.
+   */
+  public getActiveSendKey(): { kid: string; key: Buffer; kdfSalt?: string } {
+    const ring = this.readKeyRing() ?? { activeKid: '', keys: [] };
+    const passphrase = this.resolveConfiguredPassphrase();
+    if (passphrase) {
+      const digest = passphraseFingerprint(passphrase);
+      const activeEntry = ring.keys.find((k) => k.kid === ring.activeKid && !k.revoked);
+      // Respect an explicit rotated/invited random key unless the user set a custom passphrase
+      // newer than the random key (or no key exists yet for this passphrase).
+      if (activeEntry && activeEntry.source === 'scrypt' && activeEntry.passphraseDigest === digest) {
+        return {
+          kid: activeEntry.kid,
+          key: Buffer.from(activeEntry.keyB64, 'base64url'),
+          kdfSalt: activeEntry.kdfSaltB64,
+        };
+      }
+      const existingForPass = ring.keys.find(
+        (k) => k.source === 'scrypt' && k.passphraseDigest === digest && !k.revoked,
+      );
+      if (existingForPass && !(activeEntry && activeEntry.source === 'rotated' && activeEntry.createdAt > existingForPass.createdAt)) {
+        ring.activeKid = existingForPass.kid;
+        this.writeKeyRing(ring);
+        return {
+          kid: existingForPass.kid,
+          key: Buffer.from(existingForPass.keyB64, 'base64url'),
+          kdfSalt: existingForPass.kdfSaltB64,
+        };
+      }
+      if (!activeEntry || activeEntry.source !== 'rotated') {
+        const salt = generateSwmSalt();
+        const saltB64 = salt.toString('base64url');
+        const key = deriveTeamKeyScrypt(passphrase, salt);
+        const kid = computeKeyId(key);
+        ring.keys.push({
+          kid,
+          keyB64: key.toString('base64url'),
+          source: 'scrypt',
+          kdfSaltB64: saltB64,
+          passphraseDigest: digest,
+          createdAt: new Date().toISOString(),
+        });
+        ring.activeKid = kid;
+        this.writeKeyRing(ring);
+        return { kid, key, kdfSalt: saltB64 };
+      }
+    }
+
+    const active = ring.keys.find((k) => k.kid === ring.activeKid && !k.revoked);
+    if (active) {
+      return {
+        kid: active.kid,
+        key: Buffer.from(active.keyB64, 'base64url'),
+        ...(active.kdfSaltB64 ? { kdfSalt: active.kdfSaltB64 } : {}),
+      };
+    }
+
+    const generated = generateSwmKeyMaterial();
+    ring.keys.push({
+      kid: generated.kid,
+      keyB64: generated.keyB64,
+      source: 'random',
+      createdAt: new Date().toISOString(),
+    });
+    ring.activeKid = generated.kid;
+    this.writeKeyRing(ring);
+    return { kid: generated.kid, key: generated.key };
+  }
+
+  private resolveDecryptKey(kid: string, kdfSaltB64?: string): Buffer | undefined {
+    const ring = this.readKeyRing();
+    const existing = ring?.keys.find((k) => k.kid === kid && !k.revoked);
+    if (existing) {
+      return Buffer.from(existing.keyB64, 'base64url');
+    }
+    const passphrase = this.resolveConfiguredPassphrase();
+    if (!passphrase || !kdfSaltB64) return undefined;
+
+    const digest = passphraseFingerprint(passphrase);
+    const cacheKey = `${digest}:${kdfSaltB64}`;
+    let derived = this.scryptCache.get(cacheKey);
+    if (!derived) {
+      let saltBytes: Buffer;
+      try {
+        saltBytes = Buffer.from(kdfSaltB64, 'base64url');
+      } catch {
+        return undefined;
+      }
+      if (saltBytes.length < 16) return undefined;
+      derived = deriveTeamKeyScrypt(passphrase, saltBytes);
+      if (this.scryptCache.size >= 32) {
+        const oldest = this.scryptCache.keys().next().value;
+        if (oldest) this.scryptCache.delete(oldest);
+      }
+      this.scryptCache.set(cacheKey, derived);
+    }
+    if (computeKeyId(derived) !== kid) return undefined;
+
+    const nextRing = ring ?? { activeKid: kid, keys: [] };
+    nextRing.keys.push({
+      kid,
+      keyB64: derived.toString('base64url'),
+      source: 'scrypt',
+      kdfSaltB64,
+      passphraseDigest: digest,
+      createdAt: new Date().toISOString(),
+    });
+    if (!nextRing.activeKid) nextRing.activeKid = kid;
+    this.writeKeyRing(nextRing);
+    return derived;
+  }
+
+  public getKeyRingSummary(): {
+    activeKid: string;
+    keys: Array<{ kid: string; source: SwmKeyRingEntry['source']; createdAt: string; revoked: boolean }>;
+  } {
+    const active = this.getActiveSendKey();
+    const ring = this.readKeyRing()!;
+    return {
+      activeKid: active.kid,
+      keys: ring.keys.map((k) => ({
+        kid: k.kid,
+        source: k.source,
+        createdAt: k.createdAt,
+        revoked: Boolean(k.revoked),
+      })),
+    };
+  }
+
+  /**
+   * Rotates the team SWM encryption key to a fresh random 256-bit key (#18) and distributes
+   * X25519-sealed key grants over SWM to all non-blocked contacts with `swmEncPublicKey`.
+   * Offboarded or removed members are excluded and cannot decrypt future packets.
+   */
+  public async rotateTeamKey(options: { revokeOldKeys?: boolean } = {}): Promise<{
+    kid: string;
+    sealedForActorIds: string[];
+    sentPacket: boolean;
+  }> {
+    const prev = this.getActiveSendKey();
+    const next = generateSwmKeyMaterial();
+    const ring = this.readKeyRing() ?? { activeKid: prev.kid, keys: [] };
+    if (options.revokeOldKeys) {
+      for (const entry of ring.keys) entry.revoked = true;
+    }
+    ring.keys.push({
+      kid: next.kid,
+      keyB64: next.keyB64,
+      source: 'rotated',
+      createdAt: new Date().toISOString(),
+    });
+    ring.activeKid = next.kid;
+    this.writeKeyRing(ring);
+
+    const eligibleContacts = this.store
+      .listContacts()
+      .filter((c) => !c.blocked && Boolean(c.swmEncPublicKey));
+    const grants: SwmKeyGrant[] = eligibleContacts.map((contact) =>
+      sealTeamKeyForPeer({
+        recipientActorId: contact.actorId,
+        recipientEncPublicKeyB64: contact.swmEncPublicKey!,
+        kid: next.kid,
+        teamKey: next.key,
+      }),
+    );
+
+    let sentPacket = false;
+    if (grants.length > 0) {
+      const self = this.store.getSelfIdentity();
+      const signingKey = this.store.getActorSwmSigningKey(self.actorId);
+      const seq = this.store.nextSwmSenderSeq(self.actorId);
+      const packet = encryptSwmPacketV2({
+        payload: {
+          kind: 'key_rotation',
+          senderHandle: self.handle,
+          grants,
+        },
+        key: prev.key,
+        kid: prev.kid,
+        kdfSalt: prev.kdfSalt,
+        senderId: self.actorId,
+        senderSigningKey: signingKey,
+        seq,
+      });
+      this.store.markSeenSwmPacket(packet.packetId);
+      try {
+        await this.requireContextGraph();
+        await this.sendSwm(packet, 0);
+        sentPacket = true;
+      } catch {
+        // Offline or mock without node: queue so remaining peers still receive the grant once online.
+        this.store.enqueueSync('swm_publish', { kind: 'swm', packet } satisfies QueuedSwmPayload);
+      }
+    }
+
+    this.publishStatus(this.composeStatus(new Date().toISOString()));
+    return {
+      kid: next.kid,
+      sealedForActorIds: eligibleContacts.map((c) => c.actorId),
+      sentPacket,
+    };
   }
 
   public createEncryptedSwmPacket(item: WorkspaceItem): SwmWirePacket {
     const subGraph = mapModeToSubGraph(item.mode);
-    const encrypted = encryptSwmPayload(JSON.stringify(item), this.getTeamSwmPassphrase());
+    const { kid, key, kdfSalt } = this.getActiveSendKey();
     const self = this.store.getSelfIdentity();
     const isLocalOrigin = this.store.isSelfOrOwnedActor(item.senderId);
     const packetSender = isLocalOrigin
@@ -920,11 +1243,30 @@ export class DkgBridge {
     ];
     const primaryRecipient = allRecipients[0];
     const recipientIdSet = new Set<string>();
+    const targetActorIdSet = new Set<string>();
     const recipientHandlesByKey = new Map<string, string>();
+    let isBroadcast = allRecipients.length === 0;
+
     for (const recipient of allRecipients) {
-      if (recipient.actorId) {
-        recipientIdSet.add(recipient.actorId);
+      if (recipient.kind === 'team') {
+        if (!recipient.actorId && recipient.handle.toLowerCase() === '@team') {
+          isBroadcast = true;
+        } else {
+          // Named teams expand at send time to their current member list (#104).
+          const team = this.store.findTeamByIdOrHandle(recipient.actorId ?? recipient.handle);
+          if (team) {
+            for (const memberId of team.memberActorIds) {
+              targetActorIdSet.add(memberId);
+            }
+          }
+        }
+      } else {
+        const resolvedId =
+          recipient.actorId ?? this.store.findActorByHandleOrId(recipient.handle)?.actorId;
+        if (recipient.actorId) recipientIdSet.add(recipient.actorId);
+        if (resolvedId) targetActorIdSet.add(resolvedId);
       }
+
       if (recipient.handle) {
         const handleKey = recipient.handle.toLowerCase();
         if (!recipientHandlesByKey.has(handleKey)) {
@@ -932,21 +1274,37 @@ export class DkgBridge {
         }
       }
     }
-    const recipientIds = Array.from(recipientIdSet);
-    const recipientHandles = Array.from(recipientHandlesByKey.values());
 
-    return SwmWirePacketSchema.parse({
-      packetId: `swm_${item.id}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`,
+    const recipientIds = Array.from(recipientIdSet);
+    const targetActorIds = Array.from(targetActorIdSet);
+    const recipientHandles = Array.from(recipientHandlesByKey.values());
+    const signingKey = this.store.getActorSwmSigningKey(packetSender.senderId);
+    const seq = this.store.nextSwmSenderSeq(packetSender.senderId);
+
+    const payload: SwmPlaintextPayloadV2 = {
+      kind: 'item',
       mode: item.mode,
       subGraph,
-      ...packetSender,
+      senderHandle: packetSender.senderHandle,
+      senderKind: packetSender.senderKind,
       recipientId: primaryRecipient?.actorId,
       recipientHandle: primaryRecipient?.handle,
       recipientKind: primaryRecipient?.kind,
       ...(recipientIds.length > 0 ? { recipientIds } : {}),
       ...(recipientHandles.length > 0 ? { recipientHandles } : {}),
-      timestamp: item.updatedAt,
-      encrypted,
+      ...(targetActorIds.length > 0 ? { targetActorIds } : {}),
+      isBroadcast,
+      item,
+    };
+
+    return encryptSwmPacketV2({
+      payload,
+      key,
+      kid,
+      kdfSalt,
+      senderId: packetSender.senderId,
+      senderSigningKey: signingKey,
+      seq,
     });
   }
 
@@ -960,6 +1318,13 @@ export class DkgBridge {
     const candidate = this.store.findActorByHandleOrId(run.targetActorId ?? run.targetHandle);
     const localExecutor =
       candidate && candidate.trustLevel === 'self' ? candidate : this.store.getSelfIdentity();
+
+    const baseMs = Date.parse(item.updatedAt);
+    const runMs = Date.parse(run.updatedAt);
+    const nextUpdatedAt =
+      Number.isFinite(baseMs) && (!Number.isFinite(runMs) || runMs <= baseMs)
+        ? new Date(baseMs + 1).toISOString()
+        : run.updatedAt;
 
     const statusItem: WorkspaceItem = {
       ...item,
@@ -979,7 +1344,7 @@ export class DkgBridge {
             : run.status === 'running'
               ? 'running'
               : 'accepted',
-      updatedAt: run.updatedAt,
+      updatedAt: nextUpdatedAt,
     };
     const packet = this.createEncryptedSwmPacket(statusItem);
     return this.sendOrQueueSwm('swm_status', packet, item.id);
@@ -1119,13 +1484,12 @@ export class DkgBridge {
     }
     if (raw.kind === 'wm' && typeof raw.itemId === 'string') return { kind: 'wm', itemId: raw.itemId };
     if (raw.kind === 'swm') {
-      const packet = SwmWirePacketSchema.safeParse(raw.packet);
+      const packet = SwmWirePacketV2Schema.safeParse(raw.packet);
       return packet.success ? { kind: 'swm', packet: packet.data } : undefined;
     }
     // Rows written by earlier versions: `{ name, contextGraphId, visibility, content }`.
     if (entry.opType === 'wm_publish' && entry.itemId) return { kind: 'wm', itemId: entry.itemId };
-    const legacyPacket = SwmWirePacketSchema.safeParse(raw.content);
-    return legacyPacket.success ? { kind: 'swm', packet: legacyPacket.data } : undefined;
+    return undefined;
   }
 
   public listDeadLetters(): SyncQueueEntry[] {
@@ -1179,9 +1543,13 @@ export class DkgBridge {
         const rows = await this.querySwmPage(cg, since, page * SWM_PAGE_SIZE);
         for (const row of rows) {
           if (row.sentAt > maxTs) maxTs = row.sentAt;
-          const packet = this.decodeEnvelope(row.envelope);
-          if (!packet) continue;
-          if (this.importPacket(packet)) imported += 1;
+          const decoded = this.decodeEnvelope(row.envelope);
+          if (decoded.kind === 'legacy_v1') {
+            this.handleLegacyV1Rejection(decoded.packetId);
+            continue;
+          }
+          if (decoded.kind !== 'v2') continue;
+          if (this.importPacket(decoded.packet)) imported += 1;
         }
         if (rows.length < SWM_PAGE_SIZE) break;
       }
@@ -1194,6 +1562,7 @@ export class DkgBridge {
     if (maxTs) this.store.setSetting(this.cursorKey(cg), maxTs);
     this.lastPollError = undefined;
     this.lastPollOkAt = new Date().toISOString();
+    this.publishStatus(this.composeStatus(this.lastPollOkAt));
     return imported;
   }
 
@@ -1228,61 +1597,277 @@ export class DkgBridge {
     return rows;
   }
 
-  private decodeEnvelope(envelope: string): SwmWirePacket | undefined {
+  private decodeEnvelope(
+    envelope: string,
+  ): { kind: 'v2'; packet: SwmWirePacket } | { kind: 'legacy_v1'; packetId?: string } | { kind: 'invalid' } {
     try {
       const json = Buffer.from(envelope, 'base64url').toString('utf8');
-      const parsed = SwmWirePacketSchema.safeParse(JSON.parse(json));
-      return parsed.success ? parsed.data : undefined;
+      const raw = JSON.parse(json) as Record<string, unknown>;
+      if (raw && typeof raw === 'object' && raw.v !== 2) {
+        // Explicit fail-closed rejection for legacy v1 or unversioned envelopes.
+        const encrypted = raw.encrypted as Record<string, unknown> | undefined;
+        if (encrypted?.v === 1 || typeof raw.packetId === 'string') {
+          return {
+            kind: 'legacy_v1',
+            packetId: typeof raw.packetId === 'string' ? raw.packetId : undefined,
+          };
+        }
+        return { kind: 'invalid' };
+      }
+      const parsed = SwmWirePacketV2Schema.safeParse(raw);
+      return parsed.success ? { kind: 'v2', packet: parsed.data } : { kind: 'invalid' };
     } catch {
-      return undefined;
+      return { kind: 'invalid' };
     }
   }
 
-  /** Applies one inbound packet; returns true when an item was created or updated. */
+  private handleLegacyV1Rejection(packetId?: string): void {
+    const key = packetId || `legacy_${Date.now()}`;
+    if (packetId && this.store.hasSeenSwmPacket(packetId)) return;
+    if (packetId) this.store.markSeenSwmPacket(packetId);
+    this.rejectedLegacyCount += 1;
+    this.emitSecurityBlock(
+      key,
+      'legacy-v1',
+      'Rejected legacy v1 SWM packet (unauthenticated format is no longer accepted)',
+    );
+  }
+
+  private emitSecurityBlock(sourceId: string, actorHandle: string, summary: string): void {
+    const event = this.store.appendSecurityEvent({
+      source: 'swm_inbound',
+      sourceId,
+      actorHandle,
+      action: 'block',
+      severity: 'high',
+      riskScore: 85,
+      summary,
+      findings: [],
+      engineUsed: 'local',
+    });
+    this.broadcast({ type: 'security_event', event });
+  }
+
+  /** Applies one authenticated v2 inbound packet; returns true when an item was created or updated. */
   private importPacket(packet: SwmWirePacket): boolean {
     if (this.store.hasSeenSwmPacket(packet.packetId)) return false;
 
-    // Ignore packets originating from our own local actors
+    // 1. Verify Ed25519 signature over canonical header + ciphertext BEFORE any KDF/decrypt (#17).
+    if (!verifySwmPacketV2Signature(packet)) {
+      this.store.markSeenSwmPacket(packet.packetId);
+      this.emitSecurityBlock(packet.packetId, packet.senderId, 'Rejected SWM packet with invalid Ed25519 signature');
+      return false;
+    }
+
+    // 2. Authenticate sender key against local actors / pinned peer keys (#83).
     if (this.store.isSelfOrOwnedActor(packet.senderId)) {
+      const selfActor = this.store.getActorById(packet.senderId);
+      if (selfActor?.swmPublicKey && selfActor.swmPublicKey !== packet.senderPublicKey) {
+        this.emitSecurityBlock(packet.packetId, selfActor.handle, 'Blocked spoofed SWM packet claiming local actor identity');
+      }
       this.store.markSeenSwmPacket(packet.packetId);
       return false;
     }
 
-    const packetSenderActor =
-      this.store.findActorByHandleOrId(packet.senderId) ??
-      this.store.findActorByHandleOrId(packet.senderHandle);
-    if (packetSenderActor?.blocked) {
+    const existingActor = this.store.getActorById(packet.senderId);
+    if (existingActor) {
+      if (existingActor.blocked) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        return false;
+      }
+      if (!existingActor.swmPublicKey) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          existingActor.handle,
+          `Rejected SWM packet for ${existingActor.handle}: contact has no pinned SWM public key`,
+        );
+        return false;
+      }
+      if (existingActor.swmPublicKey !== packet.senderPublicKey) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          existingActor.handle,
+          `Rejected SWM packet for ${existingActor.handle}: sender public key mismatch`,
+        );
+        return false;
+      }
+    } else {
+      const pinnedKey = this.store.getSwmPeerKey(packet.senderId);
+      if (pinnedKey && pinnedKey !== packet.senderPublicKey) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          packet.senderId,
+          `Rejected SWM packet for ${packet.senderId}: sender public key changed without re-invite`,
+        );
+        return false;
+      }
+    }
+
+    // 3. Timestamp future skew & sliding replay window (#17).
+    const packetTsMs = Date.parse(packet.timestamp);
+    if (!Number.isFinite(packetTsMs) || packetTsMs > Date.now() + SWM_FUTURE_SKEW_MS) {
       this.store.markSeenSwmPacket(packet.packetId);
+      this.emitSecurityBlock(
+        packet.packetId,
+        existingActor?.handle ?? packet.senderId,
+        'Rejected SWM packet with invalid or far-future timestamp',
+      );
+      return false;
+    }
+    if (!this.store.checkSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce)) {
+      this.store.markSeenSwmPacket(packet.packetId);
+      this.emitSecurityBlock(
+        packet.packetId,
+        existingActor?.handle ?? packet.senderId,
+        `Rejected replayed SWM packet (seq ${packet.seq})`,
+      );
       return false;
     }
 
-    if (!this.isAddressedToLocalWorkspace(packet)) {
+    // 4. Resolve team key from keyring / per-team scrypt and verify GCM tag + AAD (#16, #18, #112).
+    const key = this.resolveDecryptKey(packet.kid, packet.kdfSalt);
+    let payload: SwmPlaintextPayloadV2;
+    if (!key) {
+      this.noteUndecryptablePacket(packet, existingActor?.handle);
       return false;
     }
-
-    let decryptedItem: WorkspaceItem;
     try {
-      const jsonStr = decryptSwmPayload(packet.encrypted, this.getTeamSwmPassphrase());
-      decryptedItem = WorkspaceItemSchema.parse(JSON.parse(jsonStr));
+      payload = decryptSwmPacketV2(packet, key);
     } catch {
-      // Cannot decrypt (wrong team passphrase or malformed); skip without crashing loop
+      this.noteUndecryptablePacket(packet, existingActor?.handle);
       return false;
     }
 
-    const isNewInboundItem = !this.store.getItemById(decryptedItem.id);
+    if (this.undecryptablePacketIds.delete(packet.packetId) && this.undecryptablePacketIds.size === 0) {
+      this.lastDecryptError = undefined;
+    }
+
+    // Check handle consistency / anti-impersonation against local contacts before TOFU pinning.
+    if (existingActor && payload.senderHandle.toLowerCase() !== existingActor.handle.toLowerCase()) {
+      this.store.markSeenSwmPacket(packet.packetId);
+      this.emitSecurityBlock(
+        packet.packetId,
+        existingActor.handle,
+        `Rejected SWM packet: handle ${payload.senderHandle} does not match pinned contact ${existingActor.handle}`,
+      );
+      return false;
+    }
+    if (!existingActor) {
+      const handleOwner = this.store.findActorByHandleOrId(payload.senderHandle);
+      // Zero-setup installs share factory-default `@owner` / `@owner/opencode` before renaming;
+      // block handle impersonation against any added contact or customized local handle (#83).
+      const isFactoryDefaultSelf =
+        handleOwner?.trustLevel === 'self' &&
+        (handleOwner.handle.toLowerCase() === '@owner' ||
+          handleOwner.handle.toLowerCase() === '@owner/opencode');
+      if (handleOwner && handleOwner.actorId !== packet.senderId && !isFactoryDefaultSelf) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          payload.senderHandle,
+          `Rejected SWM packet: unverified sender ${packet.senderId} claimed existing handle ${payload.senderHandle}`,
+        );
+        return false;
+      }
+      this.store.pinSwmPeerKey(packet.senderId, packet.senderPublicKey);
+    }
+
+    // 5. Handle key rotation control packets (#18).
+    if (payload.kind === 'key_rotation') {
+      this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
+      this.store.markSeenSwmPacket(packet.packetId);
+      this.applyInboundKeyRotation(payload.grants);
+      return false;
+    }
+
+    // 6. Enforce addressing on decrypted routing metadata (#104).
+    const existingItem = this.store.getItemById(payload.item.id);
+    if (!this.isAddressedToLocalWorkspaceV2(payload, existingItem)) {
+      this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
+      this.store.markSeenSwmPacket(packet.packetId);
+      return false;
+    }
+
+    // 7. Receiver-side authorization of every imported field (#83).
+    const decryptedItem = payload.item;
+    let upsertRole: 'author' | 'recipient' = 'author';
+    if (!existingItem) {
+      if (
+        decryptedItem.senderId !== packet.senderId ||
+        decryptedItem.senderHandle.toLowerCase() !== payload.senderHandle.toLowerCase() ||
+        decryptedItem.senderKind !== payload.senderKind
+      ) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          payload.senderHandle,
+          'Rejected SWM item with forged sender fields inside encrypted payload',
+        );
+        return false;
+      }
+      if (
+        decryptedItem.mode === 'handoff' &&
+        decryptedItem.handoff &&
+        decryptedItem.handoff.sourceActorId !== packet.senderId
+      ) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          payload.senderHandle,
+          'Rejected SWM handoff with forged handoff.sourceActorId',
+        );
+        return false;
+      }
+    } else {
+      const existingMs = Date.parse(existingItem.updatedAt);
+      const incomingMs = Date.parse(decryptedItem.updatedAt);
+      if (!Number.isFinite(incomingMs) || (Number.isFinite(existingMs) && incomingMs <= existingMs)) {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          payload.senderHandle,
+          `Rejected stale/replayed update for item ${existingItem.id}`,
+        );
+        return false;
+      }
+      if (packet.senderId === existingItem.senderId) {
+        if (decryptedItem.senderId !== existingItem.senderId) {
+          this.store.markSeenSwmPacket(packet.packetId);
+          this.emitSecurityBlock(packet.packetId, payload.senderHandle, 'Rejected item author rewrite');
+          return false;
+        }
+        upsertRole = 'author';
+      } else if (this.isActorAddressedToItem(existingItem, packet.senderId, payload.senderHandle)) {
+        upsertRole = 'recipient';
+      } else {
+        this.store.markSeenSwmPacket(packet.packetId);
+        this.emitSecurityBlock(
+          packet.packetId,
+          payload.senderHandle,
+          `Rejected unauthorized overwrite of item ${existingItem.id} by ${payload.senderHandle}`,
+        );
+        return false;
+      }
+    }
+
+    const isNewInboundItem = !existingItem;
     if (isNewInboundItem && this.antiSpam) {
       const inboundCheck = this.antiSpam.checkInbound({
-        senderId: packet.senderId || decryptedItem.senderId,
+        senderId: packet.senderId,
         mode: decryptedItem.mode,
         title: decryptedItem.title,
         body: decryptedItem.body,
       });
       if (!inboundCheck.allowed) {
+        this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
         this.store.markSeenSwmPacket(packet.packetId);
         const event = this.store.appendSecurityEvent({
           source: 'swm_inbound',
           sourceId: decryptedItem.id,
-          actorHandle: decryptedItem.senderHandle || packet.senderHandle,
+          actorHandle: payload.senderHandle,
           action: 'block',
           severity: 'medium',
           riskScore: 65,
@@ -1295,15 +1880,18 @@ export class DkgBridge {
       }
     }
 
-    const persisted = this.store.upsertExternalItem({
-      ...decryptedItem,
-      swmSynced: true,
-    });
+    const persisted = this.store.upsertExternalItem(
+      { ...decryptedItem, swmSynced: true },
+      { role: upsertRole },
+    );
+    if (persisted.rejected) {
+      this.store.markSeenSwmPacket(packet.packetId);
+      return false;
+    }
+    this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
     this.store.markSeenSwmPacket(packet.packetId);
 
-    const senderActor =
-      this.store.findActorByHandleOrId(persisted.item.senderId) ??
-      this.store.findActorByHandleOrId(persisted.item.senderHandle);
+    const trustLevel = existingActor?.trustLevel ?? 'external';
     const inboundText = [
       persisted.item.title,
       persisted.item.body,
@@ -1319,7 +1907,7 @@ export class DkgBridge {
       text: inboundText,
       source: 'swm_inbound',
       mode: guardMode,
-      trustLevel: senderActor?.trustLevel ?? 'external',
+      trustLevel,
     });
 
     if (scan.findings.length > 0) {
@@ -1343,7 +1931,7 @@ export class DkgBridge {
     });
 
     const recipientHandle =
-      packet.recipientHandle ??
+      payload.recipientHandle ??
       persisted.item.recipient?.handle ??
       this.store.getSelfIdentity().handle;
     this.broadcast({
@@ -1372,9 +1960,61 @@ export class DkgBridge {
 
     const guardBlockedAutoAccept = scan.action === 'block' || scan.action === 'quarantine';
     if (persisted.created && persisted.item.mode === 'handoff' && !guardBlockedAutoAccept) {
-      this.maybeAutoAcceptHandoff(persisted.item);
+      this.maybeAutoAcceptHandoff(persisted.item, existingActor);
     }
     return true;
+  }
+
+  private noteUndecryptablePacket(packet: SwmWirePacket, actorHandle?: string): void {
+    const firstSeen = !this.undecryptablePacketIds.has(packet.packetId);
+    this.undecryptablePacketIds.add(packet.packetId);
+    const who = actorHandle ?? packet.senderId;
+    this.lastDecryptError = `Cannot decrypt team messages from ${who} (key ${packet.kid}): check the team key or passphrase`;
+    if (firstSeen) {
+      const event = this.store.appendSecurityEvent({
+        source: 'swm_inbound',
+        sourceId: packet.packetId,
+        actorHandle: who,
+        action: 'flag',
+        severity: 'medium',
+        riskScore: 40,
+        summary: this.lastDecryptError,
+        findings: [],
+        engineUsed: 'local',
+      });
+      this.broadcast({ type: 'security_event', event });
+    }
+  }
+
+  private applyInboundKeyRotation(grants: SwmKeyGrant[]): void {
+    const localIds = [
+      this.store.getSelfIdentity().actorId,
+      ...this.store.listLocalAgents().map((a) => a.actorId),
+    ];
+    for (const actorId of localIds) {
+      const grant = grants.find((g) => g.recipientActorId === actorId);
+      if (!grant) continue;
+      const priv = this.store.getActorSwmEncryptionPrivateKey(actorId);
+      if (!priv) continue;
+      try {
+        const newKey = unsealTeamKeyFromPeer(grant, priv);
+        if (computeKeyId(newKey) !== grant.kid) continue;
+        const ring = this.readKeyRing() ?? { activeKid: grant.kid, keys: [] };
+        if (!ring.keys.some((k) => k.kid === grant.kid)) {
+          ring.keys.push({
+            kid: grant.kid,
+            keyB64: newKey.toString('base64url'),
+            source: 'rotated',
+            createdAt: new Date().toISOString(),
+          });
+        }
+        ring.activeKid = grant.kid;
+        this.writeKeyRing(ring);
+        return;
+      } catch {
+        // Ignore unseal failures for grants we cannot open.
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1548,25 +2188,30 @@ export class DkgBridge {
   }
 
   // ---------------------------------------------------------------------------
-  // Addressing & auto-accept (unchanged in this PR; see #83)
+  // Addressing & auto-accept (#83, #104)
   // ---------------------------------------------------------------------------
 
-  private isAddressedToLocalWorkspace(packet: SwmWirePacket): boolean {
-    if (!packet.recipientKind || packet.recipientKind === 'team') {
+  private isActorAddressedToItem(item: WorkspaceItem, actorId: string, handle: string): boolean {
+    const lowerHandle = handle.toLowerCase();
+    const refs = [...(item.recipient ? [item.recipient] : []), ...(item.recipients ?? [])];
+    for (const ref of refs) {
+      if (ref.actorId && ref.actorId === actorId) return true;
+      if (!ref.actorId && ref.handle.toLowerCase() === lowerHandle) return true;
+    }
+    if (item.handoff?.targetActorId) {
+      if (item.handoff.targetActorId === actorId) return true;
+    } else if (item.handoff?.targetHandle.toLowerCase() === lowerHandle) {
       return true;
     }
-    if (packet.recipientHandle?.toLowerCase() === '@team') {
-      return true;
-    }
-    if (packet.recipientHandles?.some((h) => h.toLowerCase() === '@team')) {
-      return true;
-    }
+    return false;
+  }
 
-    // Updates to an existing shared item in our local DB (e.g. teammate ticking a Plan step) always sync back.
-    const itemIdMatch = packet.packetId.match(/^swm_(.+)_[a-f0-9]{8}$/);
-    if (itemIdMatch && this.store.getItemById(itemIdMatch[1])) {
-      return true;
-    }
+  private isAddressedToLocalWorkspaceV2(
+    payload: Extract<SwmPlaintextPayloadV2, { kind: 'item' }>,
+    existingItem?: WorkspaceItem,
+  ): boolean {
+    if (payload.isBroadcast) return true;
+    if (existingItem) return true;
 
     const self = this.store.getSelfIdentity();
     const localAgents = this.store.listLocalAgents();
@@ -1575,24 +2220,37 @@ export class DkgBridge {
       [self.handle, ...localAgents.map((a) => a.handle)].map((h) => h.toLowerCase()),
     );
 
-    if (packet.recipientId && localIds.has(packet.recipientId)) return true;
-    if (packet.recipientHandle && localHandles.has(packet.recipientHandle.toLowerCase())) {
+    if (payload.targetActorIds && payload.targetActorIds.length > 0) {
+      return payload.targetActorIds.some((id) => localIds.has(id));
+    }
+    if (payload.recipientKind === 'team') {
+      // Only literal `@team` broadcasts reach everyone; named teams require `targetActorIds` (#104).
+      return (
+        payload.recipientHandle?.toLowerCase() === '@team' ||
+        Boolean(payload.recipientHandles?.some((h) => h.toLowerCase() === '@team'))
+      );
+    }
+    if (payload.recipientId && localIds.has(payload.recipientId)) return true;
+    if (payload.recipientHandle && localHandles.has(payload.recipientHandle.toLowerCase())) {
       return true;
     }
-    if (packet.recipientIds?.some((id) => localIds.has(id))) return true;
-    if (packet.recipientHandles?.some((h) => localHandles.has(h.toLowerCase()))) return true;
+    if (payload.recipientIds?.some((id) => localIds.has(id))) return true;
+    if (payload.recipientHandles?.some((h) => localHandles.has(h.toLowerCase()))) return true;
     return false;
   }
 
-  private maybeAutoAcceptHandoff(item: WorkspaceItem): void {
+  private maybeAutoAcceptHandoff(item: WorkspaceItem, verifiedSender?: ActorIdentity): void {
     if (!this.onAutoAcceptHandoff) return;
 
-    const senderActor =
-      this.store.findActorByHandleOrId(item.senderId) ??
-      this.store.findActorByHandleOrId(item.senderHandle);
+    // Auto-accept requires a pinned, non-blocked, trusted contact with explicit opt-in (#83).
     const trustedSender = Boolean(
-      senderActor && senderActor.trustLevel === 'trusted' && senderActor.autoAcceptHandoffs,
+      verifiedSender &&
+        verifiedSender.swmPublicKey &&
+        !verifiedSender.blocked &&
+        verifiedSender.trustLevel === 'trusted' &&
+        verifiedSender.autoAcceptHandoffs,
     );
+    if (!trustedSender) return;
 
     const localAgents = this.store.listLocalAgents();
     if (localAgents.length === 0) return;
@@ -1657,7 +2315,7 @@ export class DkgBridge {
           for (const agent of autoAcceptingAgents) {
             addMatch(agent);
           }
-        } else if (trustedSender) {
+        } else {
           addMatch(localAgents[0]);
         }
       }
@@ -1665,8 +2323,6 @@ export class DkgBridge {
 
     const matchedAgents = localAgents.filter((agent) => matchedActorIds.has(agent.actorId));
     for (const matchedAgent of matchedAgents) {
-      if (!trustedSender && !matchedAgent.autoAcceptHandoffs) continue;
-
       let itemForAgent = item;
       if (item.handoff) {
         const targetIdMatches = item.handoff.targetActorId === matchedAgent.actorId;

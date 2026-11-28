@@ -63,6 +63,8 @@ dkgmini://actor/<base64url(JSON(ActorInviteCardPayload))>
   "displayName": "OpenCode Sidecar",
   "agentRuntime": "opencode",
   "dkgPeerId": "12D3KooWExamplePeerId",
+  "swmPublicKey": "<base64url Ed25519 SPKI>",
+  "swmEncPublicKey": "<base64url X25519 SPKI>",
   "capabilities": ["typescript", "vitest", "refactor"]
 }
 ```
@@ -72,7 +74,7 @@ dkgmini://actor/<base64url(JSON(ActorInviteCardPayload))>
 1. Serialize the validated `ActorInviteCardPayload` (`v: 1`) as UTF-8 JSON.
 2. Base64URL-encode without padding (`+` -> `-`, `/` -> `_`, strip `=`).
 3. Prepend `dkgmini://actor/`.
-4. On import (`POST /api/contacts/import-card`), the receiver decodes Base64URL, validates against `ActorInviteCardPayloadSchema`, verifies handle syntax via `validateHandle(payload.handle, payload.kind)`, and stores the contact in SQLite (`known` trust by default unless upgraded by the user).
+4. On import (`POST /api/contacts/import-card`), the receiver decodes Base64URL, validates against `ActorInviteCardPayloadSchema`, verifies handle syntax via `validateHandle(payload.handle, payload.kind)`, and pins `swmPublicKey` (Ed25519) + `swmEncPublicKey` (X25519) in SQLite (`known` trust by default unless upgraded by the user).
 
 ---
 
@@ -158,55 +160,61 @@ Because DKG V10 Shared Working Memory (`SWM`) uses TTL-bounded P2P GossipSub rep
 | `note`, `sticky`, `reminder` | `decisions` |
 | *(reserved for code/metadata assets)* | `code`, `meta` |
 
-### `SwmWirePacket` Structure
+### `SwmWirePacket` v2 Structure
 
 ```json
 {
-  "packetId": "swm_01JEXAMPLEPACKETID",
-  "mode": "handoff",
-  "subGraph": "tasks",
+  "v": 2,
+  "packetId": "swm_9a8b7c6d5e4f3210",
+  "kid": "k_<16 hex>",
+  "kdfSalt": "<optional 16-byte base64url per-team scrypt salt>",
   "senderId": "dkgm_u_12ab34cd56ef7890",
-  "senderHandle": "@marko",
-  "senderKind": "human",
-  "recipientId": "dkgm_a_9f2a10c4b8e1307d",
-  "recipientHandle": "@owner/opencode",
-  "recipientKind": "agent",
+  "senderPublicKey": "<base64url Ed25519 SPKI>",
   "timestamp": "2026-11-26T20:00:00.000Z",
-  "encrypted": {
-    "v": 1,
+  "seq": 1,
+  "nonce": "<16-byte random base64url>",
+  "ct": {
+    "v": 2,
     "alg": "aes-256-gcm",
     "iv": "<12-byte random IV in base64url>",
     "tag": "<16-byte GCM auth tag in base64url>",
-    "ciphertext": "<encrypted UTF-8 JSON of WorkspaceItem in base64url>"
-  }
+    "ciphertext": "<encrypted UTF-8 JSON of SwmPlaintextPayloadV2>"
+  },
+  "sigAlg": "ed25519",
+  "sig": "<base64url Ed25519 signature over canonicalSignableBytesV2>"
 }
 ```
 
+Metadata such as `mode`, `subGraph`, `senderHandle`, `recipientId`, `recipientHandles`, `targetActorIds` (expanded at send time for named teams), `item.id`, and the `WorkspaceItem` payload live **only** inside `ct`.
+
 ### Cryptographic Specification
 
-1. **Key Derivation (`deriveAesKey`):**
-   - Algorithm: `HKDF-SHA256` (`node:crypto` `hkdfSync`)
-   - Input Key Material: UTF-8 bytes of `TEAM_SWM_PASSPHRASE` (minimum 8 characters required)
-   - Salt: `"dkg-mini-swm-v1-salt"`
-   - Info: `"aes-256-gcm-payload"`
-   - Output Length: `32` bytes (`256` bits)
-2. **Encryption (`encryptSwmPayload`):**
-   - Cipher: `aes-256-gcm`
-   - IV: `12` cryptographically random bytes per packet
-   - Outputs `iv`, `tag` (16 bytes), and `ciphertext` encoded as `base64url`.
-3. **Decryption & TTL Durability (`decryptSwmPayload`):**
-   - Validates `EncryptedEnvelopeSchema` (`v: 1`, `alg: 'aes-256-gcm'`).
-   - Verifies GCM authentication tag before returning plaintext JSON.
-   - Receiving daemons immediately persist decrypted items into local SQLite so data survives SWM TTL expiration.
+1. **Key Derivation, Zero-Setup Random Keys & Key Ring (`dkgSwmKeyRingEnc`):**
+   - **Zero-Setup Default:** When no non-default `TEAM_SWM_PASSPHRASE` is configured, each daemon generates a cryptographically random 256-bit team key (`generateSwmKeyMaterial()`) encrypted at rest via `LocalSecretVault`. Hard-coded default passphrases (`isDefaultTeamPassphrase`) are rejected.
+   - **Passphrase Mode (`deriveTeamKeyScrypt`):** Derives a 32-byte key from `TEAM_SWM_PASSPHRASE` using **`scrypt`** (`N = 16384`, `r = 8`, `p = 1`) with a per-team random 16-byte `kdfSalt` stored on the active keyring entry and carried in `packet.kdfSalt`.
+   - **Key IDs (`kid`) & Team Invites (`dkgmini-team:v2:`):** `kid = k_<sha256(key).slice(0, 16)>`. `createTeamInvite()` embeds `{ v: 2, cg, kid, key }` so zero-setup peers share random 256-bit keys without configuring a shared passphrase.
+   - **Key Rotation (`POST /api/dkg/team/rotate-key`):** Generates a fresh 256-bit team key and sends an encrypted, signed `kind: 'key_rotation'` control packet containing X25519-ECDH + HKDF-SHA256 + AES-256-GCM sealed `SwmKeyGrant` entries for each non-blocked contact with a pinned `swmEncPublicKey`, revoking future access for offboarded peers.
+2. **Authenticated Encryption (`encryptSwmPacketV2`) & Signature (`sigAlg: 'ed25519'`):**
+   - Each local identity (`actor_keys` in SQLite, private keys encrypted with `LocalSecretVault`) holds an Ed25519 signing keypair and X25519 key-agreement keypair.
+   - AES-256-GCM binds `buildSwmPacketAad(...)` (`v`, `packetId`, `kid`, `kdfSalt`, `senderId`, `senderPublicKey`, `timestamp`, `seq`, `nonce`) as AAD.
+   - Every packet is signed with the sender's Ed25519 private key over `canonicalSignableBytesV2` (`'dkg-mini-swm-sig-v2'` domain prefix + all header fields + `iv`/`tag`/`ciphertext`).
+3. **Inbound Verification, Anti-Replay & Receiver Authorization (`pollSwm`):**
+   - **Signature First:** `verifySwmPacketV2Signature` runs before any KDF or decryption. `senderPublicKey` must match the contact's pinned key (or TOFU key pin for unknown non-impersonating peers).
+   - **Anti-Replay:** Rejects stale/out-of-window timestamps, duplicate `packetId` (`seen_swm_packets`), and duplicate `nonce` or `seq` in a 256-slot per-sender sliding window (`swm_sender_replay`).
+   - **Addressing & Role Authorization:** Named-team packets only import if `targetActorIds` includes a local actor (or current local team member). Existing items only accept full updates from the original author (with monotonic `updatedAt`); addressed recipients (`role: 'recipient'`) can update `status`, `checklist`, and `updatedAt` only, never `title`, `body`, `senderId`, `handoff`, or `visibility`. Forged `dkgUal` / `verifiable_vm` claims are stripped on import.
+   - **Diagnostics (`#112`):** Missing/wrong team keys increment `undecryptableCount`, surface `healthState: 'degraded'` + `lastDecryptError`, and emit `swm_inbound` `security_event` without marking the packet seen so recovery succeeds once the passphrase/key is corrected.
+4. **Legacy `v: 1` Packets & Existing Local Data Handling:**
+   - **Legacy `v: 1` Packets Fail Closed:** Inbound packets lacking `v: 2` (legacy v1 schema) are **rejected fail-closed** during `pollSwm`, marked seen (`rejectedLegacyCount` incremented in `/api/dkg/status`), and logged as a `swm_inbound` security event. Mixed v1/v2 peers cannot inject or downgrade into v2 daemons.
+   - **Local SQLite & Queue Data:** Existing local `workspace_items` stay intact and readable. Legacy pre-serialized `v: 1` rows in `sync_queue` cannot parse as `SwmWirePacketV2Schema` and are discarded cleanly during queue flush; unsynced local items should be re-shared or team-invited from a v2 node.
 
 ### DKG V10 Bridge Endpoints (`http://127.0.0.1:9200` by default)
 
 All requests target `@origintrail-official/dkg` `10.1.x`. Plaintext `http://` is permitted only for loopback hosts (`127.0.0.1`, `localhost`, `::1`); remote nodes require `https://`, and bearer tokens are only sent to the origin they were configured for (or read from `DKG_HOME/auth.token` on loopback rediscovery after `peerId` verification).
 
 - **Identity & Health:** `GET /api/status` (public `peerId` / `version` without credentials) and `GET /api/info` (authenticated liveness).
-- **Curated Team Graph:** `GET /api/context-graph/exists?id=...` and `POST /api/context-graph/create` (`{ id, name, accessPolicy: 1, register: false }`), plus `POST /api/context-graph/:id/sign-join`, `POST /api/context-graph/:id/request-join`, `GET /api/context-graph/:id/join-requests`, and `POST /api/context-graph/:id/approve-join` for invite-based team admission.
+- **Curated Team Graph & Keys:** `GET /api/context-graph/exists?id=...` and `POST /api/context-graph/create` (`{ id, name, accessPolicy: 1, register: false }`), plus `POST /api/context-graph/:id/sign-join`, `POST /api/context-graph/:id/request-join`, `GET /api/context-graph/:id/join-requests`, `POST /api/context-graph/:id/approve-join`, `GET /api/dkg/team` (returns active key ring summary), and `POST /api/dkg/team/rotate-key` for X25519 key rotation.
 - **Local Working Memory (`WM`):** `POST /api/knowledge-assets` with RDF `quads` (`{ subject, predicate, object, graph }` — `0 TRAC`, local-node only, never sent for `visibility: 'private'`). Rewriting an already-sealed WM mirror first calls `POST /api/knowledge-assets/:name/wm/discard` on HTTP `409 KA_ASSERTION_ALREADY_FINALIZED`.
-- **SWM Share & SPARQL Poll:** `POST /api/knowledge-assets` with `quads` encoding the `SwmWirePacket` under `urn:dkg-mini:swm#envelope` (`base64url` JSON), `packetId`, `sentAt`, `format` (`dkg-mini-swm/1`) and `alsoShareSwm: true` (`0 TRAC`). Items are marked `swmSynced: true` only when the node reports `swmShared: true`. Polling executes `POST /api/query` (`view: 'shared-working-memory'`, `sparql: 'SELECT ?s ?env ?ts WHERE ...'`) with cursor overlap and `LIMIT`/`OFFSET` paging.
+- **SWM Share & SPARQL Poll:** `POST /api/knowledge-assets` with `quads` encoding the `SwmWirePacket` v2 under `urn:dkg-mini:swm#envelope` (`base64url` JSON), `packetId`, `sentAt`, `format` (`dkg-mini-swm/2`) and `alsoShareSwm: true` (`0 TRAC`). Items are marked `swmSynced: true` only when the node reports `swmShared: true`. Polling executes `POST /api/query` (`view: 'shared-working-memory'`, `sparql: 'SELECT ?s ?env ?ts WHERE ...'`) with cursor overlap and `LIMIT`/`OFFSET` paging.
 - **Verifiable Memory (`VM`) Promotion:** User-triggered `POST /api/items/:id/anchor-vm` returns HTTP `202` with a pending publisher job (`POST /api/knowledge-assets/:name/vm/publish-async`). The daemon polls `GET /api/publisher/job?id=...` (exposed via `GET /api/items/:id/anchor-vm`) and only sets `visibility: 'verifiable_vm'` and `dkgUal` once the job reaches `finalized`.
 - **Offline Resilience (`sync_queue`):** Transient failures queue item IDs (for WM) or encrypted packets (for SWM) in SQLite `sync_queue` with coalescing (`dedupe_key`), bounded pending cap (`2000`, oldest overflow dead-lettered), bounded exponential backoff (`15s..600s` for node-reported transient errors), and dead-letter parking (`GET/POST/DELETE /api/dkg/queue`) on permanent `4xx` rejections. Deleting an item or clearing history purges its queued rows.
 - **Live Node Tests:** `pnpm --filter @dkg-mini/daemon test:live` runs against two real DKG V10 nodes when `DKG_LIVE_A_URL`, `DKG_LIVE_A_TOKEN`, `DKG_LIVE_B_URL`, and `DKG_LIVE_B_TOKEN` are set.

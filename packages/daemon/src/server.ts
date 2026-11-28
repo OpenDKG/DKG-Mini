@@ -1657,7 +1657,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           role: status.teamRole ?? null,
           ready: status.contextGraphReady ?? false,
           peerId: status.peerId ?? null,
+          keyring: dkg.getKeyRingSummary(),
         });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/team/rotate-key') {
+        const rawBody = (await readJsonBody(req)) as { revokeOldKeys?: unknown };
+        const result = await dkg.rotateTeamKey({
+          revokeOldKeys: rawBody?.revokeOldKeys === true,
+        });
+        sendJson(res, 200, result);
         return;
       }
 

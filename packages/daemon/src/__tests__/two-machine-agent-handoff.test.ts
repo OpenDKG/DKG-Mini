@@ -1,5 +1,10 @@
 import fs from 'node:fs';
-import { startFakeDkgHub, type FakeDkgHub } from './helpers/dkg-test-utils.js';
+import {
+  decryptPacketForTest,
+  makeSignedItemPacketV2,
+  startFakeDkgHub,
+  type FakeDkgHub,
+} from './helpers/dkg-test-utils.js';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +16,7 @@ import type {
   SecurityEvent,
   WorkspaceItem,
 } from '@dkg-mini/shared';
-import { SwmWirePacketSchema, encryptSwmPayload, type SwmWirePacket } from '@dkg-mini/shared/crypto';
+import { generateSwmSigningKeypair, type SwmWirePacket } from '@dkg-mini/shared/crypto';
 import type { AgentStepInput } from '../ai/runner.js';
 import { loadConfig } from '../config.js';
 import { createDaemonApp, type DaemonApp } from '../server.js';
@@ -328,15 +333,26 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
     // Verify encrypted SWM packet reached the shared DKG hub without exposing plaintext
     await waitFor(() =>
       hub.swmPackets.some(
-        (e) => e.packet.senderId === agentA.actorId && e.packet.recipientId === agentB.actorId,
+        (e) =>
+          e.packet.senderId === agentA.actorId &&
+          decryptPacketForTest(e.packet, sharedPassphrase).kind === 'item',
       ),
     );
     const wireA2B = hub.swmPackets.find((e) => e.packet.senderId === agentA.actorId)!.packet;
-    expect(wireA2B.subGraph).toBe('tasks');
-    expect(wireA2B.senderHandle).toBe('@alice/planner');
-    expect(wireA2B.recipientHandle).toBe('@bob/coder');
-    expect(wireA2B.encrypted.alg).toBe('aes-256-gcm');
+    expect(wireA2B.v).toBe(2);
+    expect(wireA2B.alg).toBe('aes-256-gcm');
+    expect(wireA2B.ct.length).toBeGreaterThan(10);
+    expect((wireA2B as Record<string, unknown>).subGraph).toBeUndefined();
+    expect((wireA2B as Record<string, unknown>).senderHandle).toBeUndefined();
+    expect((wireA2B as Record<string, unknown>).recipientHandle).toBeUndefined();
     expect(JSON.stringify(wireA2B)).not.toContain(secretMarkerA2B);
+    const plainA2B = decryptPacketForTest(wireA2B, sharedPassphrase);
+    expect(plainA2B.kind).toBe('item');
+    if (plainA2B.kind === 'item') {
+      expect(plainA2B.subGraph).toBe('tasks');
+      expect(plainA2B.senderHandle).toBe('@alice/planner');
+      expect(plainA2B.recipientHandles).toContain('@bob/coder');
+    }
 
     // Machine B syncs from DKG hub -> Agent B receives handoff & auto-executes
     const syncB1 = await apiJson<{ pulled: number }>(machineB, '/api/dkg/sync', { method: 'POST' });
@@ -366,9 +382,14 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
 
     // Wait for Machine B's completion status packet addressed back to Agent A
     await waitFor(() =>
-      hub.swmPackets.some(
-        (e) => e.packet.senderId === agentB.actorId && e.packet.recipientId === agentA.actorId,
-      ),
+      hub.swmPackets.some((e) => {
+        if (e.packet.senderId !== agentB.actorId) return false;
+        const p = decryptPacketForTest(e.packet, sharedPassphrase);
+        return (
+          p.kind === 'item' &&
+          (p.recipientId === agentA.actorId || (p.targetActorIds ?? []).includes(agentA.actorId))
+        );
+      }),
     );
 
     // Machine A syncs completion update -> original handoff marked done + WS event emitted
@@ -431,17 +452,18 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
     expect(handoffB2A.senderKind).toBe('agent');
     expect(handoffB2A.senderHandle).toBe('@bob/coder');
 
-    await waitFor(() =>
-      hub.swmPackets.some(
-        (e) =>
-          e.packet.senderId === agentB.actorId &&
-          e.packet.recipientId === agentA.actorId &&
-          e.packet.packetId.includes(handoffB2A.id),
-      ),
-    );
-    const wireB2A = hub.swmPackets.find(
-      (e) => e.packet.senderId === agentB.actorId && e.packet.packetId.includes(handoffB2A.id),
-    )!.packet;
+    const hasPacketForB2A = (senderActorId: string, itemId: string) =>
+      hub.swmPackets.some((e) => {
+        if (e.packet.senderId !== senderActorId) return false;
+        const p = decryptPacketForTest(e.packet, sharedPassphrase);
+        return p.kind === 'item' && p.item.id === itemId;
+      });
+    await waitFor(() => hasPacketForB2A(agentB.actorId, handoffB2A.id));
+    const wireB2A = hub.swmPackets.find((e) => {
+      if (e.packet.senderId !== agentB.actorId) return false;
+      const p = decryptPacketForTest(e.packet, sharedPassphrase);
+      return p.kind === 'item' && p.item.id === handoffB2A.id;
+    })!.packet;
     expect(JSON.stringify(wireB2A)).not.toContain(secretMarkerB2A);
 
     // Machine A pulls reverse handoff -> enters awaiting_approval without running yet
@@ -479,12 +501,11 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
 
     // Wait for Agent A's completion status packet -> Machine B syncs it and sees 'done'
     await waitFor(() =>
-      hub.swmPackets.some(
-        (e) =>
-          e.packet.senderId === agentA.actorId &&
-          e.packet.recipientId === agentB.actorId &&
-          e.packet.packetId.includes(handoffB2A.id),
-      ),
+      hub.swmPackets.some((e) => {
+        if (e.packet.senderId !== agentA.actorId) return false;
+        const p = decryptPacketForTest(e.packet, sharedPassphrase);
+        return p.kind === 'item' && p.item.id === handoffB2A.id;
+      }),
     );
     const syncB2 = await apiJson<{ pulled: number }>(machineB, '/api/dkg/sync', { method: 'POST' });
     expect(syncB2.status).toBe(200);
@@ -711,18 +732,11 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       updatedAt: new Date().toISOString(),
     };
 
-    const hostilePacket = SwmWirePacketSchema.parse({
+    const hostilePacket = makeSignedItemPacketV2({
+      item: hostileItem,
+      passphrase: teamPassphrase,
+      signingKey: generateSwmSigningKeypair(),
       packetId: 'swm_hostile_pkt_99',
-      mode: 'handoff',
-      subGraph: 'tasks',
-      senderId: hostileItem.senderId,
-      senderHandle: hostileItem.senderHandle,
-      senderKind: 'agent',
-      recipientId: regB.data.agent.actorId,
-      recipientHandle: regB.data.agent.handle,
-      recipientKind: 'agent',
-      timestamp: hostileItem.updatedAt,
-      encrypted: encryptSwmPayload(JSON.stringify(hostileItem), teamPassphrase),
     });
 
     hub.swmPackets.push({ contextGraphId, packet: hostilePacket });
