@@ -86,11 +86,15 @@ struct ConnectionFile {
     pid: Option<u32>,
 }
 
-/// Token from the daemon's connection file, only if it was written by `pid`.
+/// Token from the daemon's connection file, only if it was written by `pid` and is
+/// non-blank (a placeholder empty token is never usable).
 fn read_token(path: &Path, pid: u32) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let file: ConnectionFile = serde_json::from_str(&raw).ok()?;
-    (file.pid == Some(pid)).then_some(file.token).flatten()
+    if file.pid != Some(pid) {
+        return None;
+    }
+    file.token.filter(|t| !t.trim().is_empty())
 }
 
 struct Launch {
@@ -284,7 +288,12 @@ impl Supervisor {
                     write_run_state(&launch.data_dir, pid, port);
                     let reason = if self.wait_healthy(port) {
                         let url = format!("http://127.0.0.1:{port}");
-                        let token = read_token(&launch.data_dir.join(CONNECTION_FILE), pid)
+                        let token = self
+                            .wait_token(
+                                &launch.data_dir.join(CONNECTION_FILE),
+                                pid,
+                                Duration::from_secs(5),
+                            )
                             .unwrap_or_default();
                         self.set(
                             app,
@@ -363,6 +372,27 @@ impl Supervisor {
             }
         }
         false
+    }
+
+    /// Polls the daemon's connection file for a token written by `pid`, up to `timeout`.
+    /// The daemon writes `connection.json` after it starts listening, so the healthy
+    /// probe can win the race; polling here closes that gap (and aborts fast on stop).
+    fn wait_token(&self, path: &Path, pid: u32, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.exit_reason().is_some() || self.stopping() {
+                return None;
+            }
+            if let Some(token) = read_token(path, pid) {
+                return Some(token);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if self.pause(Duration::from_millis(50)) {
+                return None;
+            }
+        }
     }
 
     /// Waits for the running child to exit (checked once a second) or for stop.
@@ -544,6 +574,62 @@ mod tests {
         std::fs::write(&file, "not json").unwrap();
         assert_eq!(read_token(&file, 42), None);
         assert_eq!(read_token(&dir.join("missing.json"), 42), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_token_rejects_blank_tokens() {
+        let dir = std::env::temp_dir().join(format!("dkg-mini-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONNECTION_FILE);
+        std::fs::write(
+            &file,
+            r#"{"url":"http://127.0.0.1:5","token":"","pid":42}"#,
+        )
+        .unwrap();
+        assert_eq!(read_token(&file, 42), None, "empty token is not usable");
+        std::fs::write(
+            &file,
+            r#"{"url":"http://127.0.0.1:5","token":"   ","pid":42}"#,
+        )
+        .unwrap();
+        assert_eq!(read_token(&file, 42), None, "whitespace token is not usable");
+        std::fs::write(
+            &file,
+            r#"{"url":"http://127.0.0.1:5","token":"abc","pid":42}"#,
+        )
+        .unwrap();
+        assert_eq!(read_token(&file, 42).as_deref(), Some("abc"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wait_token_polls_until_the_daemon_writes_the_file() {
+        let dir = std::env::temp_dir().join(format!("dkg-mini-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONNECTION_FILE);
+        let pid = std::process::id();
+        let writer = {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                std::fs::write(
+                    &file,
+                    format!(r#"{{"url":"http://127.0.0.1:5","token":"late","pid":{pid}}}"#),
+                )
+                .unwrap();
+            })
+        };
+        let supervisor = Supervisor::default();
+        let token = supervisor.wait_token(&file, pid, Duration::from_secs(5));
+        writer.join().unwrap();
+        assert_eq!(token.as_deref(), Some("late"));
+
+        assert_eq!(
+            supervisor.wait_token(&dir.join("missing.json"), pid, Duration::from_millis(150)),
+            None,
+            "no file and a short timeout yields no token"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

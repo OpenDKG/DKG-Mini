@@ -55,13 +55,10 @@ async function main(): Promise<void> {
   const app = createDaemonApp({ config });
   const addr = await app.listen();
 
-  console.log(
-    `[dkg-mini/daemon] listening on http://${addr.host}:${addr.port} (ws://${addr.host}:${addr.port}/ws)`,
-  );
-  console.log(`[dkg-mini/daemon] sqlite data dir: ${config.dataDir}`);
-
   // Hand the per-install token to the app's own clients (desktop shell, Vite dev proxy, MCP
   // stdio bridge) through a 0600 file, written only after listen() succeeded. Never logged.
+  // Written immediately after listen() (before any other startup logging) to minimize the
+  // window where the desktop shell is listening but cannot yet read the connection token.
   const connectionFile = connectionFilePathFor(config.dataDir);
   const clientHost =
     addr.host === '0.0.0.0' || addr.host === '::' ? '127.0.0.1' : addr.host.includes(':') ? `[${addr.host}]` : addr.host;
@@ -70,6 +67,11 @@ async function main(): Promise<void> {
     token: app.authToken,
     pid: process.pid,
   });
+
+  console.log(
+    `[dkg-mini/daemon] listening on http://${addr.host}:${addr.port} (ws://${addr.host}:${addr.port}/ws)`,
+  );
+  console.log(`[dkg-mini/daemon] sqlite data dir: ${config.dataDir}`);
   console.log(`[dkg-mini/daemon] connection file: ${connectionFile}`);
 
   let shuttingDown = false;

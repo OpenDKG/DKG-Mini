@@ -234,13 +234,25 @@ export function getConfiguredDaemonUrl(): string {
 export function setConfiguredDaemonConfig(url: string, token: string): void {
   if (typeof window === 'undefined') return;
   const trimmedUrl = url.trim().replace(/\/+$/, '');
+  const trimmedToken = token.trim();
+
+  if (isTauriAppOrigin()) {
+    shellConnection = null;
+  }
+
+  if (isTauriAppOrigin() && !trimmedToken && (!trimmedUrl || isLoopbackDaemonUrl(trimmedUrl))) {
+    // Never persist a tokenless loopback URL in the desktop app: the shell owns that connection.
+    window.localStorage.removeItem(DAEMON_URL_KEY);
+    window.localStorage.removeItem(BEARER_TOKEN_KEY);
+    return;
+  }
+
   if (trimmedUrl) {
     window.localStorage.setItem(DAEMON_URL_KEY, trimmedUrl);
   } else {
     window.localStorage.removeItem(DAEMON_URL_KEY);
   }
 
-  const trimmedToken = token.trim();
   if (trimmedToken) {
     window.localStorage.setItem(BEARER_TOKEN_KEY, trimmedToken);
   } else {
@@ -281,6 +293,39 @@ function isTauriAppOrigin(): boolean {
     isTauriRuntime() &&
     (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
   );
+}
+
+/**
+ * True when `raw` is a plain HTTP URL pointing at this machine (the desktop daemon).
+ * HTTPS loopback URLs are treated as remote/custom and left alone.
+ */
+export function isLoopbackDaemonUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'http:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === '127.0.0.1' ||
+      hostname === 'localhost' ||
+      hostname === '::1' ||
+      hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * In the desktop app the shell owns the daemon connection. Use it when no URL is saved, or when
+ * the saved URL is the default loopback daemon but no token has been configured yet.
+ */
+export function shouldUseShellConnection(
+  savedUrl: string | null,
+  configuredToken: string,
+): boolean {
+  if (!isTauriAppOrigin()) return false;
+  if (savedUrl === null || savedUrl.trim() === '') return true;
+  return !configuredToken.trim() && isLoopbackDaemonUrl(savedUrl);
 }
 
 function loadShellConnection(): Promise<{ url: string; token: string } | null> {
@@ -361,13 +406,17 @@ async function exchangePairingCode(base: string, code: string): Promise<string> 
 async function resolveDaemonConnection(): Promise<DaemonConnection> {
   if (typeof window === 'undefined') return { base: 'http://127.0.0.1:43110', token: '' };
   const saved = window.localStorage.getItem(DAEMON_URL_KEY);
-  if (saved === null && isTauriAppOrigin()) {
+  const configuredToken = getConfiguredBearerToken();
+  if (shouldUseShellConnection(saved, configuredToken)) {
     const c = await loadShellConnection();
-    if (c) return { base: c.url, token: c.token };
-    return { base: 'http://127.0.0.1:43110', token: '' };
+    if (c && saved !== null) {
+      // Self-heal a stale URL left by an older build: the shell owns the connection now.
+      window.localStorage.removeItem(DAEMON_URL_KEY);
+    }
+    return c ? { base: c.url, token: c.token } : { base: 'http://127.0.0.1:43110', token: '' };
   }
   const base = saved ?? getDefaultDaemonUrl();
-  let token = getConfiguredBearerToken();
+  let token = configuredToken;
   if (token && PAIRING_CODE_RE.test(token)) {
     token = await exchangePairingCode(base, token);
   }
@@ -395,19 +444,32 @@ export async function buildWsUrl(): Promise<string> {
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const { url, token } = await buildUrl(path);
-  const headers = new Headers(init?.headers);
-  if (!headers.has('Content-Type') && init?.body) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
+  const doFetch = async (): Promise<Response> => {
+    const { url, token } = await buildUrl(path);
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Content-Type') && init?.body) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return fetch(url, { ...init, headers });
+  };
 
-  const res = await fetch(url, {
-    ...init,
-    headers,
-  });
+  let res = await doFetch();
+
+  if (
+    typeof window !== 'undefined' &&
+    res.status === 401 &&
+    shouldUseShellConnection(
+      window.localStorage.getItem(DAEMON_URL_KEY),
+      getConfiguredBearerToken(),
+    )
+  ) {
+    // The shell may have restarted the daemon with a fresh token; re-ask and retry once.
+    shellConnection = null;
+    res = await doFetch();
+  }
 
   if (res.status === 401 && isTauriAppOrigin()) {
     // The shell may have restarted the daemon on another port; ask again next time.
