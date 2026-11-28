@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AiAssistResponse, DaemonWsEvent } from '@dkg-mini/shared';
 import { runAiAssistHeuristic } from '../ai/assist.js';
 import { loadConfig } from '../config.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 const appsToClose: DaemonApp[] = [];

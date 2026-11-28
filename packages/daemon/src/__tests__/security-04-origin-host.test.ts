@@ -76,12 +76,15 @@ describe('#4 Host and Origin allowlists', () => {
 
   it('never parses a text/plain or form body as JSON (no preflight-free writes)', async () => {
     const { app, port } = await start();
+    // Authenticated where a token exists (#6), so this checks the body rule, not auth.
+    const token = (app as { authToken?: string }).authToken;
+    const auth: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
     for (const ct of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x']) {
       const res = await rawRequest({
         port,
         method: 'POST',
         path: '/api/clipboard/history',
-        headers: { 'Content-Type': ct },
+        headers: { ...auth, 'Content-Type': ct },
         body: '{"text":"x"}',
       });
       expect(res.status, ct).toBe(415);
@@ -90,6 +93,7 @@ describe('#4 Host and Origin allowlists', () => {
       port,
       method: 'POST',
       path: '/api/clipboard/history',
+      headers: auth,
       body: '{"text":"x"}',
     });
     expect(noType.status).toBe(415);

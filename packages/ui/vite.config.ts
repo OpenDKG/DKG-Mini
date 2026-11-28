@@ -1,7 +1,61 @@
-import { defineConfig } from 'vite';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+// Dev only: the daemon requires a bearer token on every request (#6). The browser cannot read
+// the daemon's per-install token, so the dev proxy reads it from the daemon's connection file
+// (same lookup as the daemon's findConnection()) and adds it server-side. The daemon still
+// checks Origin, which the proxy forwards unchanged, so other web pages cannot use this proxy.
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const repoEnv = { ...loadEnv('development', repoRoot, 'DKG_MINI_'), ...process.env };
+
+function connectionFileCandidates(): string[] {
+  const out: string[] = [];
+  if (repoEnv.DKG_MINI_CONNECTION_FILE) out.push(path.resolve(repoEnv.DKG_MINI_CONNECTION_FILE));
+  if (repoEnv.DKG_MINI_DATA_DIR) out.push(path.join(path.resolve(repoEnv.DKG_MINI_DATA_DIR), 'connection.json'));
+  out.push(path.join(os.homedir(), '.dkg-mini', 'connection.json'));
+  return out;
+}
+
+function readDaemonConnection(): { url: string; token: string } | null {
+  for (const file of connectionFileCandidates()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { url?: unknown; token?: unknown };
+      if (typeof parsed.url === 'string' && typeof parsed.token === 'string' && parsed.token) {
+        return { url: parsed.url.replace(/\/+$/, ''), token: parsed.token };
+      }
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+const daemonTarget = (
+  repoEnv.DKG_MINI_DAEMON_URL || readDaemonConnection()?.url || 'http://127.0.0.1:43110'
+).replace(/\/+$/, '');
+
+type ProxyLike = {
+  on(event: 'proxyReq' | 'proxyReqWs', cb: (proxyReq: { getHeader(n: string): unknown; setHeader(n: string, v: string): void }) => void): void;
+};
+
+function injectDaemonToken(proxy: ProxyLike): void {
+  const add = (proxyReq: { getHeader(n: string): unknown; setHeader(n: string, v: string): void }) => {
+    if (proxyReq.getHeader('authorization')) return;
+    const connection = readDaemonConnection();
+    // Only send the token to the daemon that wrote it.
+    if (connection && connection.url === daemonTarget) {
+      proxyReq.setHeader('authorization', `Bearer ${connection.token}`);
+    }
+  };
+  proxy.on('proxyReq', add);
+  proxy.on('proxyReqWs', add);
+}
 
 export default defineConfig({
   plugins: [
@@ -50,12 +104,15 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:43110',
+        target: daemonTarget,
         changeOrigin: true,
+        configure: (proxy) => injectDaemonToken(proxy as unknown as ProxyLike),
       },
       '/ws': {
-        target: 'ws://127.0.0.1:43110',
+        target: daemonTarget.replace(/^http/, 'ws'),
         ws: true,
+        changeOrigin: true,
+        configure: (proxy) => injectDaemonToken(proxy as unknown as ProxyLike),
       },
     },
   },

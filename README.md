@@ -203,9 +203,11 @@ pnpm tauri:build
 
 Because mobile devices do not run a background DKG V10 node, install `packages/ui` as a PWA on Android (Chrome) or iOS (Safari -> *Add to Home Screen*) and connect it securely to your home/VPS daemon:
 
-1. Set a strong `DEVICE_BEARER_TOKEN` in `.env` on the host running `@dkg-mini/daemon`.
-2. Expose the daemon (and/or built UI) over **Tailscale Serve** (`tailscale serve https / http://127.0.0.1:43110`) or **Cloudflare Tunnel** (`cloudflared tunnel --url http://127.0.0.1:43110`).
-3. Open the PWA **Settings** modal on your phone, enter the HTTPS Daemon URL and `DEVICE_BEARER_TOKEN`, and tap **Save**.
+1. Keep `DAEMON_HOST=127.0.0.1`. The daemon refuses to listen on any other address unless you set an explicit `DEVICE_BEARER_TOKEN` of at least 32 characters.
+2. Run `pnpm build`; the daemon then also serves the built UI at `/`. Expose it over **Tailscale Serve** (`tailscale serve https / http://127.0.0.1:43110`) or **Cloudflare Tunnel** (`cloudflared tunnel --url http://127.0.0.1:43110`).
+3. On the daemon host run `pnpm pair`. It prints a one-time pairing code that is valid for 5 minutes.
+4. On the phone open the HTTPS URL, then **Settings**. Leave the Daemon URL empty when the UI comes from the same tunnel. Enter the pairing code in the token field and tap **Save**. The phone receives its own device token, and the daemon trusts the tunnel hostname from then on.
+5. To list or revoke paired devices, run `pnpm pair --list` or `pnpm pair --revoke <deviceId>`. A quick tunnel whose hostname changes needs a new pairing. To allow a fixed hostname or a UI hosted elsewhere, set `DAEMON_ALLOWED_HOSTS` or `DAEMON_ALLOWED_ORIGINS`.
 
 ### 5. Build & Test
 
@@ -219,11 +221,18 @@ pnpm typecheck
 
 ## REST & WebSocket API Reference (`127.0.0.1:43110`)
 
-When `DEVICE_BEARER_TOKEN` is configured, include `Authorization: Bearer <token>` on `/api/*` requests.
+Every `/api/*` request, `/mcp` and `/ws` need `Authorization: Bearer <token>`. Only a minimal `GET /api/health` liveness probe and `POST /api/pairing/complete` are open. The token is one of:
+- the per-install token: `DEVICE_BEARER_TOKEN` if set, otherwise `<data dir>/device-token`, which is created on first start with mode 0600 and also written to `<data dir>/connection.json`;
+- a device token issued by pairing.
+
+Requests must also come from an allowed `Host` (loopback, the bound address, `DAEMON_ALLOWED_HOSTS` or a paired host) and, from a browser, an allowed `Origin` (the Tauri webview, the Vite dev server, `DAEMON_ALLOWED_ORIGINS` or a paired origin). Bodies must be `application/json`.
 
 | Group | Method & Path | Description |
 | :--- | :--- | :--- |
-| **Health** | `GET /api/health` | Daemon status, version (`0.2.0`), uptime, and storage health |
+| **Health** | `GET /api/health` | Liveness without a token; version, uptime and DKG state with a token |
+| **Pairing** | `POST /api/pairing/start` | Create a one-time pairing code (install token only) |
+| | `POST /api/pairing/complete` | Exchange `{ code, deviceName }` for a device token |
+| | `GET /api/pairing/devices` / `DELETE /api/pairing/devices/:id` | List or revoke paired devices (install token only) |
 | **Items** | `GET /api/items` | List workspace items (supports filtering by mode/status) |
 | | `POST /api/items` | Create a note, sticky, reminder, plan, message, or handoff (with optional `attachments`) |
 | | `PATCH /api/items/:id` | Update title, body, dueAt, status, checklist, sticky meta, or visibility |

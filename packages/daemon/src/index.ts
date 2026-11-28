@@ -4,6 +4,7 @@ import {
   loadConfig,
   loadDotEnvFiles,
 } from './config.js';
+import { connectionFilePathFor, removeConnectionFile, writeConnectionFile } from './device-auth.js';
 import { createDaemonApp } from './server.js';
 
 export * from './config.js';
@@ -51,14 +52,38 @@ async function main(): Promise<void> {
   );
   console.log(`[dkg-mini/daemon] sqlite data dir: ${config.dataDir}`);
 
+  // Hand the per-install token to the app's own clients (desktop shell, Vite dev proxy, MCP
+  // stdio bridge) through a 0600 file, written only after listen() succeeded. Never logged.
+  const connectionFile = connectionFilePathFor(config.dataDir);
+  const clientHost =
+    addr.host === '0.0.0.0' || addr.host === '::' ? '127.0.0.1' : addr.host.includes(':') ? `[${addr.host}]` : addr.host;
+  writeConnectionFile(connectionFile, {
+    url: `http://${clientHost}:${addr.port}`,
+    token: app.authToken,
+    pid: process.pid,
+  });
+  console.log(`[dkg-mini/daemon] connection file: ${connectionFile}`);
+
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('[dkg-mini/daemon] shutting down...');
+    removeConnectionFile(connectionFile);
     await app.close();
     process.exit(0);
   };
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
+
+  // Desktop shell lifecycle: the shell holds our stdin; when it quits or crashes the pipe
+  // closes and we shut down cleanly instead of being orphaned.
+  if (process.env.DKG_MINI_EXIT_WITH_PARENT === '1') {
+    process.stdin.on('end', () => void shutdown());
+    process.stdin.on('close', () => void shutdown());
+    process.stdin.resume();
+  }
 }
 
 const isEntrypoint =

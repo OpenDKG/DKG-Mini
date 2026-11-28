@@ -7,7 +7,8 @@ import type { SwmWirePacket } from '@dkg-mini/shared/crypto';
 import type { ActorIdentity, DaemonWsEvent, TeamGroup, WorkspaceItem } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 const storesToClose: DaemonStore[] = [];

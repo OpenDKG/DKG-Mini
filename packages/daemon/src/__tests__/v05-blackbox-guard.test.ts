@@ -10,7 +10,7 @@ import { DaemonStore } from '../db.js';
 import { DkgBridge } from '../dkg/client.js';
 import { getStagingDir } from '../sandbox.js';
 import { BlackboxGuard, sanitizeUntrustedContext } from '../security/blackbox.js';
-import { createDaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 

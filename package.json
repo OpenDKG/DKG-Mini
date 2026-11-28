@@ -10,6 +10,7 @@
     "dev:daemon": "pnpm --filter @dkg-mini/daemon dev",
     "dev:ui": "pnpm --filter @dkg-mini/ui dev",
     "dev:tauri": "tauri dev",
+    "pair": "pnpm --filter @dkg-mini/daemon exec node dist/pair-cli.js",
     "build": "pnpm --filter @dkg-mini/shared build && pnpm --filter @dkg-mini/daemon build && pnpm --filter @dkg-mini/ui build",
     "test": "pnpm --filter @dkg-mini/shared test && pnpm --filter @dkg-mini/daemon test",
     "typecheck": "pnpm -r typecheck",

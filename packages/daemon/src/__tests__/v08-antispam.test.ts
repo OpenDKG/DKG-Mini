@@ -8,7 +8,8 @@ import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge } from '../dkg/client.js';
 import { SwmAntiSpamGuard } from '../security/antispam.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 const appsToClose: DaemonApp[] = [];

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ActorIdentity } from '@dkg-mini/shared';
 import { parseRawDkgActorId } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
-import { createDaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 

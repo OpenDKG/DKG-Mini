@@ -15,7 +15,8 @@ import {
   normalizeRecoveryPhrase,
   signEd25519Hex,
 } from '../key-auth.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 const activeApps: DaemonApp[] = [];

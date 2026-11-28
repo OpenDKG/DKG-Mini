@@ -225,19 +225,138 @@ export function getConfiguredBearerToken(): string {
   return window.localStorage.getItem(BEARER_TOKEN_KEY) ?? '';
 }
 
-function buildUrl(path: string): string {
-  const base = getConfiguredDaemonUrl();
-  if (!base) return path;
-  return `${base}${path}`;
+// -----------------------------------------------------------------------------
+// Daemon connection and credentials (#6)
+//
+// * Desktop app (Tauri webview, no custom URL): the shell starts the daemon and hands its URL
+//   and per-install token to the webview through the `daemon_connection` command. The token
+//   is kept in memory only.
+// * Browser dev (`pnpm dev`): relative URLs through the Vite proxy, which adds the token.
+// * PWA / remote daemon: the URL and a device token saved in Settings. Entering a pairing code
+//   (from `dkg-mini-pair` on the daemon host) in the token field exchanges it for a device
+//   token on first use.
+// -----------------------------------------------------------------------------
+
+interface DaemonConnection {
+  /** Absolute base URL, or '' for same-origin/relative requests. */
+  base: string;
+  token: string;
 }
 
-export function buildWsUrl(): string {
-  const base = getConfiguredDaemonUrl();
-  const token = getConfiguredBearerToken();
-  const query = token ? `?token=${encodeURIComponent(token)}` : '';
+const PAIRING_CODE_RE = /^[A-HJ-NP-Z2-9]{5}-?[A-HJ-NP-Z2-9]{5}$/i;
+let shellConnection: Promise<{ url: string; token: string } | null> | null = null;
+let shellConnectionListening = false;
+let pairingExchange: Promise<string> | null = null;
 
-  if (base) {
-    const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+function isTauriAppOrigin(): boolean {
+  return (
+    isTauriRuntime() &&
+    (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
+  );
+}
+
+function loadShellConnection(): Promise<{ url: string; token: string } | null> {
+  if (!shellConnection) {
+    shellConnection = (async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const c = await invoke<{ url: string; token: string }>('daemon_connection');
+        if (c && typeof c.url === 'string' && typeof c.token === 'string') {
+          return { url: c.url.replace(/\/+$/, ''), token: c.token };
+        }
+      } catch {
+        // Older shell without the command, or daemon_unavailable: retry on the next call.
+      }
+      shellConnection = null;
+      return null;
+    })();
+    if (!shellConnectionListening) {
+      shellConnectionListening = true;
+      void import('@tauri-apps/api/event')
+        .then(({ listen }) =>
+          listen<{ url: string; token: string }>('daemon://connection', (event) => {
+            const c = event.payload;
+            if (c && typeof c.url === 'string' && typeof c.token === 'string') {
+              shellConnection = Promise.resolve({ url: c.url.replace(/\/+$/, ''), token: c.token });
+            }
+          }),
+        )
+        .catch(() => {
+          shellConnectionListening = false;
+        });
+    }
+  }
+  return shellConnection;
+}
+
+function deviceName(): string {
+  if (typeof navigator === 'undefined') return 'Browser';
+  const ua = navigator.userAgent;
+  const os = /Android/i.test(ua)
+    ? 'Android'
+    : /iPhone|iPad|iPod/i.test(ua)
+      ? 'iOS'
+      : /Windows/i.test(ua)
+        ? 'Windows'
+        : /Mac OS/i.test(ua)
+          ? 'macOS'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : 'Browser';
+  return `PWA on ${os}`;
+}
+
+/** Exchange a pairing code saved in Settings for a device token, once. */
+async function exchangePairingCode(base: string, code: string): Promise<string> {
+  if (!pairingExchange) {
+    pairingExchange = (async () => {
+      try {
+        const res = await fetch(`${base}/api/pairing/complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, deviceName: deviceName() }),
+        });
+        if (!res.ok) {
+          throw new ApiError(res.status, 'Pairing code is invalid or expired', 'PAIRING_CODE_INVALID');
+        }
+        const body = (await res.json()) as { token: string };
+        window.localStorage.setItem(BEARER_TOKEN_KEY, body.token);
+        return body.token;
+      } finally {
+        pairingExchange = null;
+      }
+    })();
+  }
+  return pairingExchange;
+}
+
+async function resolveDaemonConnection(): Promise<DaemonConnection> {
+  if (typeof window === 'undefined') return { base: 'http://127.0.0.1:43110', token: '' };
+  const saved = window.localStorage.getItem(DAEMON_URL_KEY);
+  if (saved === null && isTauriAppOrigin()) {
+    const c = await loadShellConnection();
+    if (c) return { base: c.url, token: c.token };
+    return { base: 'http://127.0.0.1:43110', token: '' };
+  }
+  const base = saved ?? getDefaultDaemonUrl();
+  let token = getConfiguredBearerToken();
+  if (token && PAIRING_CODE_RE.test(token)) {
+    token = await exchangePairingCode(base, token);
+  }
+  return { base, token };
+}
+
+async function buildUrl(path: string): Promise<{ url: string; token: string }> {
+  const c = await resolveDaemonConnection();
+  return { url: c.base ? `${c.base}${path}` : path, token: c.token };
+}
+
+export async function buildWsUrl(): Promise<string> {
+  const c = await resolveDaemonConnection();
+  const query = c.token ? `?token=${encodeURIComponent(c.token)}` : '';
+
+  if (c.base) {
+    const wsBase = c.base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
     return `${wsBase}/ws${query}`;
   }
 
@@ -246,7 +365,7 @@ export function buildWsUrl(): string {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getConfiguredBearerToken();
+  const { url, token } = await buildUrl(path);
   const headers = new Headers(init?.headers);
   if (!headers.has('Content-Type') && init?.body) {
     headers.set('Content-Type', 'application/json');
@@ -255,10 +374,15 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(buildUrl(path), {
+  const res = await fetch(url, {
     ...init,
     headers,
   });
+
+  if (res.status === 401 && isTauriAppOrigin()) {
+    // The shell may have restarted the daemon on another port; ask again next time.
+    shellConnection = null;
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -693,6 +817,19 @@ export const daemonApi = {
 
   getRecoveryPhrase: () => apiFetch<RecoveryPhraseResult>('/api/auth/key/recovery-phrase'),
 
+  // Device pairing (#6). start/list/revoke need the desktop app's install token.
+  startDevicePairing: () =>
+    apiFetch<{ code: string; expiresAt: string }>('/api/pairing/start', { method: 'POST', body: '{}' }),
+  cancelDevicePairing: () => apiFetch<{ cancelled: boolean }>('/api/pairing/start', { method: 'DELETE' }),
+  listPairedDevices: () =>
+    apiFetch<{
+      devices: Array<{ id: string; name: string; origin: string | null; host: string | null; createdAt: string }>;
+    }>('/api/pairing/devices').then((r) => r.devices),
+  revokePairedDevice: (id: string) =>
+    apiFetch<{ revoked: boolean; id: string }>(`/api/pairing/devices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
   requestAuthOtp: (payload: {
     email: string;
     desiredHandle?: string;
@@ -817,10 +954,12 @@ export function connectDaemonWs(
   let attempt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const connect = () => {
+  const connect = async () => {
     if (closed) return;
     try {
-      ws = new WebSocket(buildWsUrl());
+      const wsUrl = await buildWsUrl();
+      if (closed) return;
+      ws = new WebSocket(wsUrl);
     } catch {
       scheduleReconnect();
       return;
@@ -856,10 +995,10 @@ export function connectDaemonWs(
     if (closed) return;
     attempt += 1;
     const delayMs = Math.min(12000, 1000 * Math.pow(1.6, Math.min(attempt, 5)));
-    timer = setTimeout(connect, delayMs);
+    timer = setTimeout(() => void connect(), delayMs);
   };
 
-  connect();
+  void connect();
 
   return () => {
     closed = true;

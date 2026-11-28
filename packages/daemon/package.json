@@ -6,7 +6,8 @@
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "dkg-mini-mcp": "./dist/mcp/stdio.js"
+    "dkg-mini-mcp": "./dist/mcp/stdio.js",
+    "dkg-mini-pair": "./dist/pair-cli.js"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",

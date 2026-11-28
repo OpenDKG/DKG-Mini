@@ -11,7 +11,8 @@ import {
 } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 import { LocalSecretVault } from '../vault.js';
 
 const tempDirs: string[] = [];

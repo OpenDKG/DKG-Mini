@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findConnection, type ConnectionFileContents } from '../device-auth.js';
 
 export type StdioFraming = 'lsp' | 'ndjson';
 
@@ -18,6 +19,8 @@ export interface StdioDrainResult {
 export interface StdioBridgeOptions {
   daemonUrl?: string;
   bearerToken?: string;
+  /** Connection file contents; defaults to the first file found by findConnection(). */
+  connection?: ConnectionFileContents | null;
   fetchFn?: typeof fetch;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
@@ -189,13 +192,31 @@ export async function forwardJsonRpcOverHttp(
   }
 }
 
+/** Same daemon: identical origin, or both loopback names (127.0.0.1 / localhost / ::1) on one port. */
+function isSameLocalDaemon(a: string, b: string): boolean {
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    if (ua.origin === ub.origin) return true;
+    const loop = (h: string) => ['127.0.0.1', 'localhost', '[::1]'].includes(h.toLowerCase());
+    return ua.protocol === ub.protocol && ua.port === ub.port && loop(ua.hostname) && loop(ub.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function startStdioBridge(options: StdioBridgeOptions = {}): { stop: () => void } {
-  const daemonUrl =
-    options.daemonUrl ?? process.env.DKG_MINI_DAEMON_URL ?? 'http://127.0.0.1:43110';
+  // Zero setup: find the local daemon and its per-install token in its connection file (#6).
+  // The file's token is only ever sent to the URL from the same file.
+  const connection = options.connection === undefined ? findConnection() : options.connection;
+  const explicitUrl = options.daemonUrl ?? process.env.DKG_MINI_DAEMON_URL;
+  const daemonUrl = explicitUrl ?? connection?.url ?? 'http://127.0.0.1:43110';
+  const sameDaemon = connection !== null && isSameLocalDaemon(daemonUrl, connection.url);
   const bearerToken =
     options.bearerToken ??
     process.env.DKG_MINI_BEARER_TOKEN ??
-    process.env.DEVICE_BEARER_TOKEN;
+    process.env.DEVICE_BEARER_TOKEN ??
+    (sameDaemon ? connection.token : undefined);
   const fetchFn = options.fetchFn ?? fetch;
   const stdin = options.stdin ?? process.stdin;
   const stdout = options.stdout ?? process.stdout;

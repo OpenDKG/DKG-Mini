@@ -10,6 +10,11 @@ import {
 } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
 import { createDaemonApp, type DaemonApp } from '../server.js';
+import {
+  createDaemonApp as createAuthedDaemonApp,
+  fetch as authedFetch,
+  WebSocket as AuthedWebSocket,
+} from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 const activeApps: DaemonApp[] = [];
@@ -92,8 +97,10 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     });
     expect(unauthMcp.status).toBe(401);
 
-    // Health exposes daemon package version
-    const healthRes = await fetch(`${baseUrl}/api/health`);
+    // Unauthenticated health is a liveness probe only (#6); with the token it exposes the version
+    const anonHealth = (await (await fetch(`${baseUrl}/api/health`)).json()) as Record<string, unknown>;
+    expect(anonHealth).toEqual({ ok: true, service: '@dkg-mini/daemon', authRequired: true });
+    const healthRes = await fetch(`${baseUrl}/api/health`, { headers });
     expect(healthRes.status).toBe(200);
     const health = (await healthRes.json()) as { ok: boolean; version: string };
     expect(health.ok).toBe(true);
@@ -259,7 +266,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       DKG_AUTH_SERVICE_URL: 'https://auth.opendkg.org',
     });
 
-    const app = createDaemonApp({
+    const app = createAuthedDaemonApp({
       config,
       dataDir: dir,
       startSchedulers: false,
@@ -318,7 +325,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     const headers = { 'Content-Type': 'application/json' };
 
     const wsEvents: DaemonWsEvent[] = [];
-    const ws = new WebSocket(`ws://${addr.host}:${addr.port}/ws`);
+    const ws = new AuthedWebSocket(`ws://${addr.host}:${addr.port}/ws`);
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener('open', () => resolve(), { once: true });
       ws.addEventListener('error', (err) => reject(err), { once: true });
@@ -329,14 +336,14 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
 
     try {
       // Initial session has migrated @owner
-      const initSessionRes = await fetch(`${baseUrl}/api/auth/session`);
+      const initSessionRes = await authedFetch(`${baseUrl}/api/auth/session`);
       expect(initSessionRes.status).toBe(200);
       const initSession = AuthSessionStateSchema.parse(await initSessionRes.json());
       expect(initSession.authenticated).toBe(true);
       expect(initSession.activeUser?.handle).toBe('@owner');
 
       // Register @alice -> 201
-      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      const regRes = await authedFetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -357,7 +364,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(regJson.inviteCard).toContain('dkgmini://actor/');
 
       // Duplicate @handle (case-insensitive) -> 409 HANDLE_TAKEN
-      const dupHandleRes = await fetch(`${baseUrl}/api/auth/register`, {
+      const dupHandleRes = await authedFetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -371,7 +378,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(dupHandleJson.code).toBe('HANDLE_TAKEN');
 
       // Duplicate email (case-insensitive) -> 409 EMAIL_TAKEN
-      const dupEmailRes = await fetch(`${baseUrl}/api/auth/register`, {
+      const dupEmailRes = await authedFetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -385,7 +392,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(dupEmailJson.code).toBe('EMAIL_TAKEN');
 
       // Logout -> authenticated: false
-      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      const logoutRes = await authedFetch(`${baseUrl}/api/auth/logout`, {
         method: 'POST',
         headers,
         body: JSON.stringify({}),
@@ -397,13 +404,13 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(logoutSession.authenticated).toBe(false);
       expect(logoutSession.activeUser).toBeUndefined();
 
-      const afterLogoutRes = await fetch(`${baseUrl}/api/auth/session`);
+      const afterLogoutRes = await authedFetch(`${baseUrl}/api/auth/session`);
       const afterLogout = AuthSessionStateSchema.parse(await afterLogoutRes.json());
       expect(afterLogout.authenticated).toBe(false);
       expect(afterLogout.savedAccounts.map((a) => a.handle)).toContain('@alice');
 
       // Switch back to @alice
-      const switchRes = await fetch(`${baseUrl}/api/auth/switch`, {
+      const switchRes = await authedFetch(`${baseUrl}/api/auth/switch`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ userIdOrHandle: '@alice' }),
@@ -419,7 +426,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(switchJson.self.handle).toBe('@alice');
 
       // Test email OTP login flow over HTTP via OpenDKG Auth service
-      const reqOtpRes = await fetch(`${baseUrl}/api/auth/login/request-otp`, {
+      const reqOtpRes = await authedFetch(`${baseUrl}/api/auth/login/request-otp`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -433,7 +440,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       expect(reqOtpJson.delivery).toBe('opendkg_auth');
       const otpCode = sentCodes[0];
 
-      const verifyOtpRes = await fetch(`${baseUrl}/api/auth/login/verify-otp`, {
+      const verifyOtpRes = await authedFetch(`${baseUrl}/api/auth/login/verify-otp`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -484,7 +491,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       DKG_MINI_DATA_DIR: dir,
     });
 
-    const app = createDaemonApp({
+    const app = createAuthedDaemonApp({
       config,
       dataDir: dir,
       startSchedulers: false,
@@ -512,7 +519,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     const baseUrl = `http://${addr.host}:${addr.port}`;
     const headers = { 'Content-Type': 'application/json' };
 
-    const initRes = await fetch(`${baseUrl}/api/updates/status`);
+    const initRes = await authedFetch(`${baseUrl}/api/updates/status`);
     expect(initRes.status).toBe(200);
     const initBody = (await initRes.json()) as Record<string, unknown>;
     expect(UpdateStatusSchema.parse(initBody).updateAvailable).toBe(false);
@@ -520,7 +527,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     expect(initBody.isDismissed).toBe(false);
     expect(initBody.notes).toEqual([]);
 
-    const checkRes = await fetch(`${baseUrl}/api/updates/check`, {
+    const checkRes = await authedFetch(`${baseUrl}/api/updates/check`, {
       method: 'POST',
       headers,
       body: JSON.stringify({}),
@@ -539,7 +546,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     ]);
     expect(checkBody.summary).toContain('Added MCP JSON-RPC endpoint');
 
-    const dismissRes = await fetch(`${baseUrl}/api/updates/dismiss`, {
+    const dismissRes = await authedFetch(`${baseUrl}/api/updates/dismiss`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ version: '9.9.0' }),
@@ -549,7 +556,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     expect(dismissBody.isDismissed).toBe(true);
     expect(dismissBody.dismissedVersion).toBe('9.9.0');
 
-    const settingsRes = await fetch(`${baseUrl}/api/updates/settings`, {
+    const settingsRes = await authedFetch(`${baseUrl}/api/updates/settings`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify({ checkForUpdates: false }),
@@ -569,7 +576,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       DKG_MINI_DATA_DIR: dir,
     });
 
-    const app = createDaemonApp({
+    const app = createAuthedDaemonApp({
       config,
       dataDir: dir,
       startSchedulers: false,
@@ -612,13 +619,13 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     const baseUrl = `http://${addr.host}:${addr.port}`;
     const headers = { 'Content-Type': 'application/json' };
 
-    const statusRes = await fetch(`${baseUrl}/api/wiki/status`);
+    const statusRes = await authedFetch(`${baseUrl}/api/wiki/status`);
     expect(statusRes.status).toBe(200);
     const wikiStatus = DkgWikiStatusSchema.parse(await statusRes.json());
     expect(wikiStatus.reachable).toBe(true);
     expect(wikiStatus.hasToken).toBe(false);
 
-    const patchRes = await fetch(`${baseUrl}/api/wiki/settings`, {
+    const patchRes = await authedFetch(`${baseUrl}/api/wiki/settings`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
@@ -637,7 +644,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       body: 'Use { items } shape from DKG-Wiki',
       visibility: 'private',
     });
-    const promoteItemRes = await fetch(`${baseUrl}/api/wiki/promote`, {
+    const promoteItemRes = await authedFetch(`${baseUrl}/api/wiki/promote`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ itemId: item.id }),
@@ -655,7 +662,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     expect(promoteItemJson.node.id).toBe('node_wiki_1');
 
     // Promote ad-hoc { title, body, mode }
-    const promoteAdHocRes = await fetch(`${baseUrl}/api/wiki/promote`, {
+    const promoteAdHocRes = await authedFetch(`${baseUrl}/api/wiki/promote`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -672,7 +679,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     expect(postedNodes[1].body.type).toBe('task');
 
     // Missing itemId returns 404
-    const missingRes = await fetch(`${baseUrl}/api/wiki/promote`, {
+    const missingRes = await authedFetch(`${baseUrl}/api/wiki/promote`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ itemId: 'nonexistent_item_999' }),

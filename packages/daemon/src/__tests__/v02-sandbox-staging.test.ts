@@ -8,7 +8,7 @@ import { AgentRunner } from '../ai/runner.js';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { checkHardSandboxViolation } from '../sandbox.js';
-import { createDaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 const tempDirs: string[] = [];
 

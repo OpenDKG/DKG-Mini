@@ -7,7 +7,7 @@ import type { ServicesHealthSnapshot } from '@dkg-mini/shared';
 import { loadConfig, type DaemonConfig } from '../config.js';
 import { BACKOFF_DELAYS, ServiceHealthSupervisor } from '../health-supervisor.js';
 import { BlackboxGuard } from '../security/blackbox.js';
-import { createDaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
 type FetchInit = Parameters<typeof fetch>[1];
 
