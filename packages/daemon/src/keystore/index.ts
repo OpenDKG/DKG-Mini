@@ -37,7 +37,7 @@ export function defaultKeyDir(env: NodeJS.ProcessEnv = process.env, platform: No
     return path.win32.join(env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local'), 'DKG Mini', 'keys');
   }
   if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'DKG Mini', 'keys');
-  return path.join(env.XDG_STATE_HOME?.trim() || path.join(home, '.local', 'state'), 'dkg-mini', 'keys');
+  return path.posix.join(env.XDG_STATE_HOME?.trim() || path.posix.join(home, '.local', 'state'), 'dkg-mini', 'keys');
 }
 
 export interface KeyBackendSet {
