@@ -1,3 +1,4 @@
+mod paths;
 mod platform;
 
 use std::path::PathBuf;
@@ -106,28 +107,11 @@ impl Default for AppState {
     }
 }
 
+/// The shared data directory (see `paths`). Resolved in `setup` before any window state is read.
 fn resolve_data_dir() -> PathBuf {
-    if let Ok(data_dir) = std::env::var("DKG_MINI_DATA_DIR") {
-        let trimmed = data_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        PathBuf::from(r"H:\DKG-Mini-Runtime\data")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join(".dkg-mini");
-            }
-        }
-        std::env::temp_dir().join("dkg-mini")
-    }
+    paths::resolved()
+        .or_else(paths::env_override)
+        .unwrap_or_else(|| std::env::temp_dir().join("dkg-mini"))
 }
 
 fn window_state_path() -> PathBuf {
@@ -1466,6 +1450,9 @@ pub fn run() {
             notify_user
         ])
         .setup(move |app| {
+            // One data dir for shell and daemon (migrates old locations once).
+            paths::data_dir(app.handle());
+
             // Restore persisted dock side, snap state, and Y anchor ratio for the initial pill.
             let persisted = load_persisted_window_state();
             {
@@ -1565,7 +1552,9 @@ pub fn run() {
                     "hide" => set_mode_from_shell(app, "hidden"),
                     "dock_right" => dock_from_tray(app, "right"),
                     "dock_left" => dock_from_tray(app, "left"),
-                    "open_captures" => match open_captures_folder(None) {
+                    "open_captures" => match open_captures_folder(Some(
+                        paths::captures_dir(app).to_string_lossy().into_owned(),
+                    )) {
                         Ok(path) => {
                             let _ = app.emit("open-captures", path);
                         }
