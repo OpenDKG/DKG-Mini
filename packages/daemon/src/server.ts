@@ -342,6 +342,17 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
+/** Routes that change where secrets go or how content is guarded: install token only (#6). */
+const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  ['PUT', '/api/settings'],
+  ['PATCH', '/api/wiki/settings'],
+  ['PATCH', '/api/updates/settings'],
+];
+
+function isInstallOnlyRoute(method: string, pathname: string): boolean {
+  return INSTALL_ONLY_ROUTES.some(([m, p]) => m === method && p === pathname);
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes = 2 * 1024 * 1024,
@@ -724,6 +735,19 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           sendJson(res, 200, { revoked: true, id });
           return;
         }
+      }
+
+      // -----------------------------------------------------------------------
+      // Security-relevant settings: the desktop app (install token) only. A paired device (a
+      // phone) must not repoint the DKG node, wiki, AI provider or OpenCode/Ollama URLs (where
+      // stored tokens are sent), change the team passphrase, the guard, sync or update checks.
+      // -----------------------------------------------------------------------
+      if (principal.kind !== 'install' && isInstallOnlyRoute(method, pathname)) {
+        sendJson(res, 403, {
+          error: 'Only the desktop app on this computer can change this setting',
+          code: 'INSTALL_TOKEN_REQUIRED',
+        });
+        return;
       }
 
       // -----------------------------------------------------------------------
