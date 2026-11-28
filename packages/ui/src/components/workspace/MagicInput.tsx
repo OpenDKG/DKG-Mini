@@ -876,6 +876,13 @@ export function MagicInput({
         />
       </div>
 
+      {/* Why Send is off (#142). On its own line so it never pushes Send out of the card. */}
+      {sendBlocked && (
+        <p role="status" className="font-mono-axiom mt-1.5 text-right text-[10px] text-amber-300">
+          {sendBlockedHint}
+        </p>
+      )}
+
       {/* Bottom toolbar: + DropShelf + Recipient + DKG Layer + Voice + Crisp White Send */}
       <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/[0.08] pt-2">
         <div className="relative flex min-w-0 items-center gap-1">
@@ -1492,12 +1499,6 @@ export function MagicInput({
           >
             {voiceActive ? <MicOff size={13} /> : <Mic size={13} />}
           </button>
-
-          {sendBlocked && (
-            <span className="font-mono-axiom shrink-0 text-[10px] text-amber-300">
-              {sendBlockedHint}
-            </span>
-          )}
 
           {/* Crisp OpenBot White Circular Send Button */}
           <motion.button
