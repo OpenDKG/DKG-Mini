@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Wave 5C-1: DkgNodeSupervisor — unit + HTTP API tests.
+//
+// Everything here goes through dependency injection: no real npm install, no real
+// network probes, no real child processes. Where a "child process" is needed we
+// hand back a tiny EventEmitter that mimics the sliver of ChildProcess the
+// supervisor actually touches (stdout/stderr/pid/kill/exit/close).
+
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { DkgNodeSupervisor } from '../dkg/node-supervisor.js';
+import { rawRequest } from './helpers/raw-http.js';
+import { spawnDaemon, type SpawnedDaemon } from './helpers/spawn-daemon.js';
+
+const ENABLED_SETTING = 'managedDkgNodeEnabled';
+
+// ---------------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------------
+
+/** Minimal synchronous in-memory stand-in for the daemon settings store. */
+class MemoryStore {
+  private readonly values = new Map<string, string>();
+
+  getSetting(key: string): string | undefined {
+    return this.values.get(key);
+  }
+
+  setSetting(key: string, value: string): void {
+    this.values.set(key, value);
+  }
+}
+
+interface FakeChild extends EventEmitter {
+  pid: number;
+  stdout: EventEmitter;
+  stderr: EventEmitter;
+  stdin: EventEmitter;
+  exitCode: number | null;
+  signalCode: string | null;
+  killed: boolean;
+  kill: ReturnType<typeof vi.fn>;
+  unref: ReturnType<typeof vi.fn>;
+}
+
+/**
+ * A stand-in ChildProcess. `autoExit` mimics a short-lived helper process (npm)
+ * that exits with code 0 on its own; long-running node children stay alive
+ * until `kill()` is called or the test emits 'exit' manually.
+ */
+function createFakeChild(options: { pid?: number; autoExit?: boolean } = {}): FakeChild {
+  const child = new EventEmitter() as unknown as FakeChild;
+  child.pid = options.pid ?? 4242;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killed = false;
+  child.unref = vi.fn();
+  child.kill = vi.fn(() => {
+    child.killed = true;
+    if (child.exitCode === null) {
+      child.exitCode = 0;
+      child.signalCode = 'SIGTERM';
+      // nextTick (not setImmediate/setTimeout) so this still fires under fake timers.
+      process.nextTick(() => {
+        child.emit('exit', 0, 'SIGTERM');
+        child.emit('close', 0, 'SIGTERM');
+      });
+    }
+    return true;
+  });
+  if (options.autoExit) {
+    process.nextTick(() => {
+      if (child.exitCode === null) {
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+        child.emit('close', 0, null);
+      }
+    });
+  }
+  return child;
+}
+
+interface SpawnCall {
+  command: string;
+  args: string[];
+  options: Record<string, unknown>;
+}
+
+/** npm-style installer spawn vs. the managed node process itself. */
+function isInstallSpawn(args: string[]): boolean {
+  return args.includes('--prefix') || args.includes('install') || args.includes('--omit=dev');
+}
+
+function makeSpawnFn(hooks: { onInstallSpawn?: () => void } = {}) {
+  const calls: SpawnCall[] = [];
+  const children: FakeChild[] = [];
+  const spawnFn = vi.fn((command: string, args: string[] = [], options: Record<string, unknown> = {}) => {
+    const installSpawn = isInstallSpawn(args);
+    calls.push({ command, args, options });
+    if (installSpawn) hooks.onInstallSpawn?.();
+    const child = createFakeChild({ autoExit: installSpawn, pid: 3000 + calls.length });
+    children.push(child);
+    return child;
+  });
+  return {
+    spawnFn,
+    calls,
+    children,
+    lastChild: () => children[children.length - 1]!,
+    installCalls: () => calls.filter((c) => isInstallSpawn(c.args)),
+    nodeCalls: () => calls.filter((c) => !isInstallSpawn(c.args)),
+  };
+}
+
+function entrypointPathFor(dataDir: string): string {
+  return path.join(
+    dataDir,
+    'dkg-node',
+    'node_modules',
+    '@origintrail-official',
+    'dkg',
+    'dist',
+    'index.js',
+  );
+}
+
+function writeEntrypoint(file: string): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '// fake managed dkg entrypoint\n');
+  return file;
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000, intervalMs = 10): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('waitFor() timed out');
+    await delay(intervalMs);
+  }
+}
+
+function pickNodeStatus(raw: unknown): Record<string, any> {
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, any>;
+    if (typeof obj.state === 'string') return obj;
+    for (const key of ['status', 'node', 'managedNode', 'dkgNode', 'data']) {
+      const nested = obj[key];
+      if (nested && typeof nested === 'object' && typeof (nested as Record<string, any>).state === 'string') {
+        return nested as Record<string, any>;
+      }
+    }
+  }
+  return raw as Record<string, any>;
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+describe('DkgNodeSupervisor', () => {
+  let dataDir: string;
+  const supervisors: DkgNodeSupervisor[] = [];
+
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-node-sup-'));
+  });
+
+  afterEach(async () => {
+    for (const sup of supervisors.splice(0)) {
+      try {
+        await sup.close();
+      } catch {
+        /* best effort */
+      }
+    }
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    vi.useRealTimers();
+  });
+
+  function makeSupervisor(options: Record<string, unknown> & { store: MemoryStore }): DkgNodeSupervisor {
+    const sup = new DkgNodeSupervisor({
+      dataDir,
+      spawnFn: undefined,
+      probeFn: undefined,
+      ...options,
+    } as any);
+    supervisors.push(sup);
+    return sup;
+  }
+
+  it('stay in zero-network standby on a fresh install (no spawns, no probes)', async () => {
+    const store = new MemoryStore();
+    const { spawnFn } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+    const installFn = vi.fn(async () => undefined);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, installFn });
+
+    // Constructing the supervisor must be inert.
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(probeFn).not.toHaveBeenCalled();
+    expect(installFn).not.toHaveBeenCalled();
+
+    // Enabled is unset -> standby.
+    await sup.autoStartIfEnabled();
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(probeFn).not.toHaveBeenCalled();
+    expect(installFn).not.toHaveBeenCalled();
+
+    const status = sup.getStatus() as any;
+    expect(status.state).toBe('not_installed');
+    expect(status.enabled).toBe(false);
+    expect(status.installed).toBe(false);
+    expect(status.nodeDir).toBe(path.join(dataDir, 'dkg-node'));
+    expect(status.nodeHomeDir).toBe(path.join(dataDir, 'dkg-node-home'));
+    expect(typeof status.updatedAt).toBe('string');
+
+    // Enabled but not installed -> still standby (privacy-first, issue #116).
+    store.setSetting(ENABLED_SETTING, 'true');
+    await sup.autoStartIfEnabled();
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(probeFn).not.toHaveBeenCalled();
+    expect((sup.getStatus() as any).state).toBe('not_installed');
+  });
+
+  it('fails closed on a tarball checksum mismatch (no spawn, no enable)', async () => {
+    const store = new MemoryStore();
+    const tarballPath = path.join(dataDir, 'dkg-node.tgz');
+    fs.writeFileSync(tarballPath, 'this is not a real tarball');
+    const { spawnFn } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+    const installFn = vi.fn(async () => undefined);
+    const entrypointPath = entrypointPathFor(dataDir);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, installFn, entrypointPath });
+
+    await expect(
+      sup.installAndStart({ tarballPath, expectedSha256: 'f'.repeat(64) } as any),
+    ).rejects.toBeTruthy();
+
+    expect(installFn).not.toHaveBeenCalled();
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(probeFn).not.toHaveBeenCalled();
+    expect((sup.getStatus() as any).state).toBe('error');
+    expect(store.getSetting(ENABLED_SETTING)).not.toBe('true');
+  });
+
+  it('verifies a matching checksum, installs, and reaches state running', async () => {
+    const store = new MemoryStore();
+    const tarballPath = path.join(dataDir, 'dkg-node.tgz');
+    fs.writeFileSync(tarballPath, 'pretend package tarball bytes');
+    const expectedSha256 = crypto.createHash('sha256').update(fs.readFileSync(tarballPath)).digest('hex');
+
+    const entrypointPath = entrypointPathFor(dataDir);
+    const installFn = vi.fn(async () => {
+      writeEntrypoint(entrypointPath);
+    });
+    const { spawnFn, nodeCalls } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, installFn, entrypointPath });
+
+    await sup.installAndStart({ tarballPath, expectedSha256 } as any);
+
+    expect(installFn).toHaveBeenCalledTimes(1);
+    expect(store.getSetting(ENABLED_SETTING)).toBe('true');
+
+    const nodeCallsSeen = nodeCalls();
+    expect(nodeCallsSeen.length).toBe(1);
+    expect(nodeCallsSeen[0]!.args).toContain('start');
+
+    const status = sup.getStatus() as any;
+    expect(status.state).toBe('running');
+    expect(status.installed).toBe(true);
+    expect(status.enabled).toBe(true);
+    expect(typeof status.pid).toBe('number');
+  });
+
+  it('is single-flight: concurrent installAndStart() calls install once', async () => {
+    const store = new MemoryStore();
+    const entrypointPath = entrypointPathFor(dataDir);
+    const installFn = vi.fn(async () => {
+      await delay(10);
+      writeEntrypoint(entrypointPath);
+    });
+    const { spawnFn } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, installFn, entrypointPath });
+
+    await Promise.all([sup.installAndStart() as any, sup.installAndStart() as any]);
+
+    expect(installFn).toHaveBeenCalledTimes(1);
+    expect(spawnFn.mock.calls.length).toBeLessThanOrEqual(1);
+    expect((sup.getStatus() as any).state).toBe('running');
+  });
+
+  it('spawns with windowsHide and the managed DKG_HOME', async () => {
+    const store = new MemoryStore();
+    const entrypointPath = entrypointPathFor(dataDir);
+    // The real installer runs through the injected spawnFn; emulate a successful
+    // npm run by creating the entrypoint the supervisor will launch afterwards.
+    const { spawnFn, calls, installCalls, nodeCalls } = makeSpawnFn({
+      onInstallSpawn: () => writeEntrypoint(entrypointPath),
+    });
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    await sup.installAndStart();
+
+    const installs = installCalls();
+    expect(installs.length).toBeGreaterThanOrEqual(1);
+    for (const call of calls) {
+      expect(call.options.windowsHide).toBe(true);
+    }
+
+    const nodes = nodeCalls();
+    expect(nodes.length).toBe(1);
+    const nodeCall = nodes[0]!;
+    expect(nodeCall.options.windowsHide).toBe(true);
+    const env = (nodeCall.options.env ?? {}) as Record<string, string>;
+    expect(env.DKG_HOME).toBe(path.join(dataDir, 'dkg-node-home'));
+    expect(nodeCall.args).toContain('start');
+    expect(nodeCall.args.join(' ')).toContain('--foreground');
+  });
+
+  it('caps and rotates the managed node log file', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({
+      store,
+      spawnFn,
+      probeFn,
+      entrypointPath,
+      maxLogBytes: 128,
+    });
+    await sup.start();
+
+    const logFilePath = path.join(dataDir, 'logs', 'dkg-node.log');
+    const rotatedPath = `${logFilePath}.1`;
+
+    const nodeChild = lastChild();
+    nodeChild.stdout.emit('data', Buffer.from('A'.repeat(90)));
+    nodeChild.stderr.emit('data', Buffer.from('B'.repeat(90)));
+    nodeChild.stdout.emit('data', Buffer.from('NEWEST-CHUNK'));
+
+    await waitFor(() => fs.existsSync(rotatedPath), 3000);
+    await delay(50);
+
+    expect(fs.existsSync(logFilePath)).toBe(true);
+    const rotated = fs.readFileSync(rotatedPath, 'utf8');
+    const current = fs.readFileSync(logFilePath, 'utf8');
+
+    expect(rotated).toContain('A'.repeat(50));
+    expect(rotated).not.toContain('NEWEST-CHUNK');
+    expect(current).toContain('NEWEST-CHUNK');
+    expect(fs.statSync(logFilePath).size).toBeLessThanOrEqual(128);
+  });
+
+  it('stop() kills the child, cancels restarts and disables the setting', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath, backoffMs: [30, 30, 30, 30] });
+    await sup.start();
+    expect((sup.getStatus() as any).state).toBe('running');
+
+    const nodeChild = lastChild();
+
+    // Simulate an unexpected exit so a restart timer is armed, then stop before it fires.
+    nodeChild.exitCode = 1;
+    nodeChild.emit('exit', 1, null);
+    await delay(1);
+
+    await sup.stop();
+    await delay(120);
+
+    expect(nodeChild.kill).toHaveBeenCalled();
+    expect(spawnFn.mock.calls.length).toBe(1);
+    expect((sup.getStatus() as any).state).toBe('stopped');
+    expect(store.getSetting(ENABLED_SETTING)).toBe('false');
+  });
+
+  it('close() kills the child without changing the enabled setting', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    await sup.start();
+
+    const nodeChild = lastChild();
+    await sup.close();
+    await delay(20);
+
+    expect(nodeChild.kill).toHaveBeenCalled();
+    expect(store.getSetting(ENABLED_SETTING)).toBe('true');
+    expect(spawnFn.mock.calls.length).toBe(1);
+  });
+
+  it('restarts an unexpectedly exited node with bounded backoff', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath, backoffMs: [10, 40, 40, 40] });
+    await sup.start();
+    expect(spawnFn.mock.calls.length).toBe(1);
+
+    // First crash: restarted after the first (shortest) backoff step.
+    const first = lastChild();
+    first.exitCode = 1;
+    first.emit('exit', 1, null);
+    await waitFor(() => spawnFn.mock.calls.length === 2, 3000);
+
+    // Second crash: the backoff index has advanced to the next step (>= 40ms).
+    const second = lastChild();
+    second.exitCode = 1;
+    const startedAt = Date.now();
+    second.emit('exit', 1, null);
+    await waitFor(() => spawnFn.mock.calls.length === 3, 3000);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30);
+
+    expect((sup.getStatus() as any).state).toBe('running');
+    await sup.stop();
+  });
+
+  it('repair() restarts a broken node when enabled and installed', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    await sup.start();
+
+    const first = lastChild();
+    first.exitCode = 0;
+    first.emit('exit', 0, null);
+    await delay(5);
+
+    const repaired = await (sup.repair() as any);
+    expect(typeof repaired).toBe('boolean');
+    expect(spawnFn.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    await sup.stop();
+  });
+
+  it('repair() is a no-op when the managed node is disabled', async () => {
+    const store = new MemoryStore();
+    const { spawnFn } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    await (sup.repair() as any);
+
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect((sup.getStatus() as any).state).toBe('not_installed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HTTP API tests
+// ---------------------------------------------------------------------------
+
+describe('managed DKG node HTTP API', () => {
+  let daemon: SpawnedDaemon | undefined;
+  let cwd = '';
+  let home = '';
+
+  afterEach(async () => {
+    if (daemon) {
+      try {
+        await daemon.stop();
+      } catch {
+        /* best effort */
+      }
+      daemon = undefined;
+    }
+    if (cwd) fs.rmSync(cwd, { recursive: true, force: true });
+    if (home) fs.rmSync(home, { recursive: true, force: true });
+    cwd = '';
+    home = '';
+  });
+
+  it(
+    'serves node status, tolerates install/start/stop on a fresh install and keeps repair working',
+    async () => {
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-node-http-cwd-'));
+      home = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-node-http-home-'));
+
+      const tarballPath = path.join(cwd, 'dkg-node.tgz');
+      fs.writeFileSync(tarballPath, 'deliberately-not-a-real-package');
+
+      daemon = spawnDaemon({
+        cwd,
+        home,
+        env: {
+          // Even if the install route reaches the supervisor it must fail closed
+          // instead of touching the real registry: the checksum is wrong on purpose.
+          DKG_NODE_TARBALL: tarballPath,
+          DKG_NODE_SHA256: 'a'.repeat(64),
+          DEVICE_BEARER_TOKEN: 'dkg-node-http-test-token',
+        },
+      });
+
+      const base = await daemon.ready;
+      const port = Number(new URL(base).port);
+      const authHeaders = { authorization: 'Bearer dkg-node-http-test-token' };
+      const postHeaders = { ...authHeaders, origin: base, 'content-type': 'application/json' };
+
+      // --- GET /api/dkg/node/status ---------------------------------------
+      const statusRes = await rawRequest({ port, path: '/api/dkg/node/status', headers: authHeaders });
+      expect(statusRes.status).toBe(200);
+      const statusBody = JSON.parse(statusRes.body);
+      const node = pickNodeStatus(statusBody);
+
+      expect(node.state).toBe('not_installed');
+      expect(node.enabled).toBe(false);
+      expect(node.installed).toBe(false);
+      expect(typeof node.nodeDir).toBe('string');
+      expect(typeof node.nodeHomeDir).toBe('string');
+      expect(path.basename(node.nodeDir)).toBe('dkg-node');
+      expect(path.basename(node.nodeHomeDir)).toBe('dkg-node-home');
+
+      // --- start/stop on a not-installed node must not crash the daemon ----
+      const startRes = await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/dkg/node/start',
+        headers: postHeaders,
+        body: '{}',
+      });
+      expect(startRes.status).toBeGreaterThanOrEqual(200);
+
+      const stopRes = await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/dkg/node/stop',
+        headers: postHeaders,
+        body: '{}',
+      });
+      expect(stopRes.status).toBeGreaterThanOrEqual(200);
+
+      // --- install fails closed (bad checksum) but never takes the daemon down
+      const installRes = await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/dkg/node/install',
+        headers: postHeaders,
+        body: '{}',
+      });
+      expect(installRes.status).toBeGreaterThanOrEqual(200);
+
+      const afterInstall = await rawRequest({ port, path: '/api/dkg/node/status', headers: authHeaders });
+      expect(afterInstall.status).toBe(200);
+      const afterNode = pickNodeStatus(JSON.parse(afterInstall.body));
+      expect(['not_installed', 'error', 'stopped']).toContain(afterNode.state);
+
+      // --- /api/services/repair still works with the managed-node hook wired
+      const repairRes = await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/services/repair',
+        headers: postHeaders,
+        body: '{}',
+      });
+      expect(repairRes.status).toBeGreaterThanOrEqual(200);
+      expect(repairRes.status).toBeLessThan(300);
+
+      // The daemon process is still healthy after the whole dance.
+      const finalRes = await rawRequest({ port, path: '/api/dkg/node/status', headers: authHeaders });
+      expect(finalRes.status).toBe(200);
+    },
+    60_000,
+  );
+});

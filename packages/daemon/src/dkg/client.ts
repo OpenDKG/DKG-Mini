@@ -318,10 +318,16 @@ export class DkgBridge {
     this.fetchFn = options.fetchFn ?? fetch;
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.passphraseResolver = options.passphraseResolver;
+    const envNodeHome = process.env.DKG_HOME?.trim();
+    const managedNodeHome = path.join(this.config.dataDir, 'dkg-node-home');
     this.nodeHomeDir =
-      options.nodeHomeDir === undefined
-        ? process.env.DKG_HOME?.trim() || path.join(os.homedir(), '.dkg')
-        : options.nodeHomeDir;
+      options.nodeHomeDir !== undefined
+        ? options.nodeHomeDir
+        : envNodeHome
+          ? envNodeHome
+          : fs.existsSync(path.join(managedNodeHome, 'api.port'))
+            ? managedNodeHome
+            : path.join(os.homedir(), '.dkg');
     this.lastStatus = DkgStatusSchema.parse({
       connected: false,
       url: this.getApiUrl(),

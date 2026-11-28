@@ -28,6 +28,7 @@ import {
   type DaemonWsEvent,
   type GuardScanResult,
   type GuardSource,
+  type ManagedDkgNodeStatus,
   type RecipientRef,
   type TrustLevel,
   type WorkspaceItem,
@@ -55,6 +56,7 @@ import {
 } from './config.js';
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
+import { DkgNodeSupervisor } from './dkg/node-supervisor.js';
 import { detectHarnesses } from './harnesses.js';
 import { ServiceHealthSupervisor } from './health-supervisor.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
@@ -199,6 +201,12 @@ const ServicesRepairSchema = z.object({
   target: z.enum(['all', 'blackbox', 'dkg']).optional(),
 });
 
+/** #219: optional local tarball + expected checksum for an offline/air-gapped install. */
+const DkgNodeInstallRequestSchema = z.object({
+  tarballPath: z.string().min(1).optional(),
+  expectedSha256: z.string().min(1).optional(),
+});
+
 const AddTeamMemberSchema = z.object({
   actorId: z.string().min(1),
 });
@@ -272,6 +280,7 @@ export interface DaemonApp {
   guard: BlackboxGuard;
   antiSpam: SwmAntiSpamGuard;
   dkg: DkgBridge;
+  managedDkgNode: DkgNodeSupervisor;
   healthSupervisor: ServiceHealthSupervisor;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
@@ -379,6 +388,10 @@ const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ['PUT', '/api/settings'],
   ['PATCH', '/api/wiki/settings'],
   ['PATCH', '/api/updates/settings'],
+  // #219: installing/starting/stopping the managed DKG node is a desktop-only action.
+  ['POST', '/api/dkg/node/install'],
+  ['POST', '/api/dkg/node/start'],
+  ['POST', '/api/dkg/node/stop'],
 ];
 
 function isInstallOnlyRoute(method: string, pathname: string): boolean {
@@ -651,10 +664,31 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     },
   });
 
+  /** #219: DKG node API URL, from settings when set, else the bridge's configured endpoint. */
+  const resolveManagedNodeApiUrl = (): string | undefined => {
+    const settings = store.getRuntimeSettings(config) as unknown as { dkgApiUrl?: unknown };
+    if (typeof settings.dkgApiUrl === 'string' && settings.dkgApiUrl.trim()) {
+      return settings.dkgApiUrl.trim();
+    }
+    const cached = dkg.getCachedStatus().url;
+    return typeof cached === 'string' && cached.trim() ? cached.trim() : undefined;
+  };
+
+  // #219: post-install bootstrapper. Constructing it is side-effect free: nothing is spawned
+  // and no network call is made until the owner enabled and installed the node.
+  const managedNodeApiUrl = resolveManagedNodeApiUrl();
+  const managedDkgNode = new DkgNodeSupervisor({
+    dataDir,
+    store,
+    ...(managedNodeApiUrl ? { apiUrl: managedNodeApiUrl } : {}),
+  });
+
   const healthSupervisor = new ServiceHealthSupervisor({
     guard,
     bridge: dkg,
     getGuardMode: () => store.getRuntimeSettings(config).guardMode,
+    // #219: restart the managed node (when enabled + installed) before re-probing DKG.
+    onRepairManagedNode: async () => Boolean(await managedDkgNode.repair()),
     onHealthChanged: (snapshot) => {
       broadcast({
         type: 'services_health',
@@ -2012,6 +2046,63 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      // -----------------------------------------------------------------------
+      // #219 Managed DKG V10 node: on-demand install / start / stop + status
+      // -----------------------------------------------------------------------
+      /** The status is the body itself; it is also exposed under `status` for envelope clients. */
+      const nodeStatusBody = (status: ManagedDkgNodeStatus) => ({ ...status, status });
+
+      if (method === 'GET' && pathname === '/api/dkg/node/status') {
+        sendJson(res, 200, nodeStatusBody(managedDkgNode.getStatus()));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/node/install') {
+        const input = DkgNodeInstallRequestSchema.parse(await readJsonBody(req, 8192));
+        const installOpts: { tarballPath?: string; expectedSha256?: string } = {};
+        if (input.tarballPath) installOpts.tarballPath = input.tarballPath;
+        if (input.expectedSha256) installOpts.expectedSha256 = input.expectedSha256;
+        try {
+          await managedDkgNode.installAndStart(installOpts);
+          const status = managedDkgNode.getStatus();
+          // 202: a long install/start may still be in progress; the client polls /status.
+          sendJson(
+            res,
+            status.state === 'error' ? 502 : status.state === 'running' ? 200 : 202,
+            nodeStatusBody(status),
+          );
+        } catch (err) {
+          // A checksum mismatch or failed install fails closed: never report success.
+          const message = err instanceof Error ? err.message : String(err);
+          sendJson(res, 502, { error: message, ...nodeStatusBody(managedDkgNode.getStatus()) });
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/node/start') {
+        try {
+          await managedDkgNode.start();
+          const status = managedDkgNode.getStatus();
+          sendJson(res, status.state === 'error' ? 502 : 200, nodeStatusBody(status));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          sendJson(res, 502, { error: message, ...nodeStatusBody(managedDkgNode.getStatus()) });
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/node/stop') {
+        try {
+          await managedDkgNode.stop();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          sendJson(res, 502, { error: message, ...nodeStatusBody(managedDkgNode.getStatus()) });
+          return;
+        }
+        sendJson(res, 200, nodeStatusBody(managedDkgNode.getStatus()));
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/services/health') {
         sendJson(res, 200, { ok: true, health: healthSupervisor.getSnapshot() });
         return;
@@ -2479,6 +2570,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         console.error(`[dkg-mini/daemon] initial DKG status check failed: ${String(err)}`);
       });
       healthSupervisor.start();
+      // #219: boots the node only when the owner enabled it AND it is installed. On a fresh
+      // install this makes zero spawns and zero network calls (#116, no-outbound-on-first-run).
+      void managedDkgNode.autoStartIfEnabled().catch((err: unknown) => {
+        console.error(
+          `[dkg-mini/daemon] managed DKG node auto-start failed: ${String(err)}`,
+        );
+      });
     }
 
     const addr = server.address();
@@ -2500,6 +2598,12 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     scheduler.stop();
     healthSupervisor.stop();
     dkg.stopPolling();
+    // #219: stop a supervised node process on shutdown without clearing the enabled setting.
+    try {
+      await managedDkgNode.close();
+    } catch (err) {
+      console.error(`[dkg-mini/daemon] managed DKG node shutdown failed: ${String(err)}`);
+    }
     wsHub.closeAll();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -2517,6 +2621,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     antiSpam,
     dkg,
+    managedDkgNode,
     healthSupervisor,
     runner: runnerRef,
     scheduler,

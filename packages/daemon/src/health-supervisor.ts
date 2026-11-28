@@ -42,6 +42,12 @@ export interface ServiceHealthSupervisorOptions {
   onHealthChanged?: (snapshot: ServicesHealthSnapshot) => void;
   /** Optional kill-switch for the silent background auto-repair loop (defaults to enabled). */
   autoRepairEnabled?: boolean;
+  /**
+   * Optional hook invoked by `repair('dkg')` before the bridge-level repair re-check.
+   * Returns `true` when the managed DKG node was (re)started, `false` otherwise.
+   * Failures are swallowed and treated as `false` (#219).
+   */
+  onRepairManagedNode?: () => Promise<boolean>;
 }
 
 /** Structural view of the (optional) health surface exposed by BlackboxGuard. */
@@ -101,6 +107,7 @@ export class ServiceHealthSupervisor {
   private readonly getGuardMode: () => GuardMode;
   private readonly onHealthChanged?: (snapshot: ServicesHealthSnapshot) => void;
   private readonly autoRepairEnabled: boolean;
+  private readonly onRepairManagedNode?: () => Promise<boolean>;
 
   private lastBlackboxEntry: ServiceHealthEntry = buildPlaceholderEntry('blackbox');
   private lastDkgEntry: ServiceHealthEntry = buildPlaceholderEntry('dkg');
@@ -116,6 +123,7 @@ export class ServiceHealthSupervisor {
     this.getGuardMode = options.getGuardMode;
     this.onHealthChanged = options.onHealthChanged;
     this.autoRepairEnabled = options.autoRepairEnabled !== false;
+    this.onRepairManagedNode = options.onRepairManagedNode;
     this.lastBlackboxEntry = { ...this.lastBlackboxEntry, autoRepairEnabled: this.autoRepairEnabled };
     this.lastDkgEntry = { ...this.lastDkgEntry, autoRepairEnabled: this.autoRepairEnabled };
   }
@@ -356,6 +364,16 @@ export class ServiceHealthSupervisor {
   }
 
   private async repairDkg(startedAt: string): Promise<void> {
+    // Give the managed DKG node supervisor a chance to (re)start the node before the
+    // bridge-level repair re-check runs, so a freshly bootstrapped node is reflected (#219).
+    if (this.onRepairManagedNode) {
+      try {
+        await this.onRepairManagedNode();
+      } catch {
+        // Swallow: a failed managed-node repair must never break the existing repair path.
+      }
+    }
+
     let report: DkgRepairReport;
     try {
       report = await this.runDkgRepair();
