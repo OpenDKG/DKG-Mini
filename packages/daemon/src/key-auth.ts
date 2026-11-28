@@ -84,6 +84,26 @@ export interface RecoveryPhraseStatus {
   message: string;
 }
 
+/**
+ * Register signature text (auth worker #208 / #45). v2 covers every field sent:
+ * `opendkg-auth:v2:register:` + JSON.stringify({challengeId, nonce, publicKey, handle,
+ * displayName, email}) in that key order, with `null` for a field that is not sent.
+ */
+export function registerSignatureMessage(
+  version: 1 | 2,
+  f: { challengeId: string; nonce: string; publicKey: string; handle: string; displayName: string | null; email: string | null },
+): string {
+  if (version === 1) return `opendkg-auth:v1:register:${f.challengeId}:${f.nonce}:${f.handle}:${f.publicKey}`;
+  return `opendkg-auth:v2:register:${JSON.stringify({
+    challengeId: f.challengeId,
+    nonce: f.nonce,
+    publicKey: f.publicKey,
+    handle: f.handle,
+    displayName: f.displayName,
+    email: f.email,
+  })}`;
+}
+
 export class KeyAuthError extends Error {
   public readonly status: number;
   public readonly code?: string;
@@ -376,27 +396,48 @@ export class KeyAuthService {
     const recoveryPhrase = generateRecoveryPhrase();
     const { privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(recoveryPhrase);
 
-    const challenge = await this.postAuthJson(
-      '/v1/key/challenge',
-      { purpose: 'register', publicKey: publicKeyHex },
-      RemoteChallengeResponseSchema,
-    );
-
-    const message = `opendkg-auth:v1:register:${challenge.challengeId}:${challenge.nonce}:${normalizedHandle}:${publicKeyHex}`;
-    const signature = signEd25519Hex(privateKey, message);
-
-    const regResult = await this.postAuthJson(
-      '/v1/key/register',
-      {
+    const body = {
+      publicKey: publicKeyHex,
+      handle: normalizedHandle,
+      ...(displayName ? { displayName } : {}),
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
+    };
+    const registerWith = async (version: 1 | 2) => {
+      const challenge = await this.postAuthJson(
+        '/v1/key/challenge',
+        { purpose: 'register', publicKey: publicKeyHex },
+        RemoteChallengeResponseSchema,
+      );
+      const message = registerSignatureMessage(version, {
         challengeId: challenge.challengeId,
+        nonce: challenge.nonce,
         publicKey: publicKeyHex,
         handle: normalizedHandle,
-        ...(displayName ? { displayName } : {}),
-        ...(normalizedEmail ? { email: normalizedEmail } : {}),
-        signature,
-      },
-      RemoteKeyRegisterResponseSchema,
-    );
+        displayName: displayName ?? null,
+        email: normalizedEmail ?? null,
+      });
+      return this.postAuthJson(
+        '/v1/key/register',
+        {
+          challengeId: challenge.challengeId,
+          ...body,
+          signature: signEd25519Hex(privateKey, message),
+          ...(version === 2 ? { signatureVersion: 2 } : {}),
+        },
+        RemoteKeyRegisterResponseSchema,
+      );
+    };
+
+    // #45: sign v2 (covers displayName and email). An auth service without #208 ignores the
+    // version marker and checks v1, so it answers INVALID_SIGNATURE; then sign v1 on a fresh
+    // challenge. Drop the fallback once every deployed service accepts v2.
+    let regResult: Awaited<ReturnType<typeof registerWith>>;
+    try {
+      regResult = await registerWith(2);
+    } catch (err) {
+      if (!(err instanceof KeyAuthError) || err.code !== 'INVALID_SIGNATURE') throw err;
+      regResult = await registerWith(1);
+    }
 
     const { session, self, inviteCard } = this.persistKeySession(regResult.account, publicKeyHex);
 
