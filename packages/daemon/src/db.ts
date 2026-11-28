@@ -395,18 +395,41 @@ export class DaemonStore {
       this.dbPath = path.join(dataDirOrMemory, 'dkg-mini.sqlite');
     }
 
-    this.db = new DatabaseSync(this.dbPath, {
-      enableForeignKeyConstraints: true,
-      timeout: 5000,
-    });
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(this.dbPath, {
+        enableForeignKeyConstraints: true,
+        timeout: 5000,
+      });
+      this.db = db;
+      this.configureDatabase();
+      this.migrate();
+    } catch (err) {
+      if (this.dbPath === ':memory:' || !this.isCorruptSqliteError(err)) {
+        throw err;
+      }
 
-    if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
+      try {
+        db?.close();
+      } catch {
+        // The database handle may not have opened before the corruption was detected.
+      }
+
+      const backupPath = this.quarantineCorruptDatabaseFiles();
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[dkg-mini/daemon] SQLite database was damaged (${reason}); preserved it as ${backupPath} and created a fresh database`,
+      );
+
+      db = new DatabaseSync(this.dbPath, {
+        enableForeignKeyConstraints: true,
+        timeout: 5000,
+      });
+      this.db = db;
+      this.configureDatabase();
+      this.migrate();
     }
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
 
-    this.migrate();
     this.seedDefaultIdentity();
     try {
       this.finishRecoveryCleanup();
@@ -415,6 +438,35 @@ export class DaemonStore {
       // Keep the marker for the next confirmation or restart.
       console.warn('[dkg-mini/daemon] Legacy recovery database cleanup is still pending');
     }
+  }
+
+  private configureDatabase(): void {
+    if (this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+  }
+
+  private isCorruptSqliteError(err: unknown): boolean {
+    const message = err instanceof Error ? err.message : String(err);
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    return /not a database|malformed|corrupt|SQLITE_NOTADB|SQLITE_CORRUPT/i.test(
+      `${message} ${code}`,
+    );
+  }
+
+  private quarantineCorruptDatabaseFiles(): string {
+    const suffix = `.corrupt.${Date.now()}`;
+    const candidates = [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`];
+    for (const candidate of candidates) {
+      if (!fs.existsSync(candidate)) continue;
+      fs.renameSync(candidate, `${candidate}${suffix}`);
+    }
+    return `${this.dbPath}${suffix}`;
   }
 
   public close(): void {
