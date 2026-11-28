@@ -152,6 +152,31 @@ describe('#9 receiver-side approval policy', { timeout: 30_000 }, () => {
     }
   });
 
+  it('a remote item is trusted only through its senderId, never through a claimed handle (review S1)', async () => {
+    const { store, runner, executed } = setup();
+    try {
+      const partner = store.addContact({ kind: 'human', handle: '@partner', displayName: 'Partner', trustLevel: 'trusted', autoAcceptHandoffs: true, capabilities: [] });
+      // unknown id, trusted handle (and the same handle in upper case)
+      for (const handle of ['@partner', '@PARTNER']) {
+        const run = runner.startRun(remoteHandoff(store, { actorId: 'dkgm_h_unknown99', handle }, { requireApproval: false }));
+        expect(run.status).toBe('awaiting_approval');
+        expect(run.pendingApproval?.senderTrust).toBe('external');
+      }
+      // the trusted contact's id with somebody else's handle
+      const mismatched = runner.startRun(remoteHandoff(store, { actorId: partner.actorId, handle: '@mallory' }, { requireApproval: false }));
+      expect(mismatched.status).toBe('awaiting_approval');
+      expect(mismatched.pendingApproval?.senderTrust).toBe('external');
+      expect(executed()).toBe(0);
+      // control: the real contact (id and handle, handle case-folded) still auto-starts
+      const real = runner.startRun(remoteHandoff(store, { actorId: partner.actorId, handle: '@Partner' }, { requireApproval: false }));
+      expect(real.status).toBe('running');
+      await runner.waitForRun(real.runId);
+      expect(executed()).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
   it('local handoffs follow the receiver setting autoStartSelf', async () => {
     const { store, runner } = setup();
     try {

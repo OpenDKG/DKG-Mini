@@ -321,8 +321,15 @@ export class AgentRunner {
     autoAccept: boolean;
   } {
     const remote = item.swmSynced === true;
-    const actor =
-      this.store.getActorById(item.senderId) ?? this.store.findActorByHandleOrId(item.senderHandle);
+    // A remote item is trusted only through the contact its senderId names, and
+    // only when that contact's handle is the item's senderHandle. A handle on
+    // its own proves nothing: anyone can claim one (review S1).
+    const byId = this.store.getActorById(item.senderId);
+    const actor = remote
+      ? byId && byId.handle.toLowerCase() === (item.senderHandle ?? '').toLowerCase()
+        ? byId
+        : undefined
+      : (byId ?? this.store.findActorByHandleOrId(item.senderHandle));
     let trust: TrustLevel = this.store.isSelfOrOwnedActor(item.senderId) ? 'self' : (actor?.trustLevel ?? 'external');
     if (actor?.blocked) trust = 'external';
     if (remote) {
