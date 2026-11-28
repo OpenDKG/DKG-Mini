@@ -1,3 +1,6 @@
+-- Full current schema. Safe to run on an empty or an existing database.
+-- Existing deployments should use `wrangler d1 migrations apply` (see migrations/).
+
 CREATE TABLE IF NOT EXISTS accounts (
   email_normalized TEXT PRIMARY KEY,
   email TEXT NOT NULL,
@@ -51,3 +54,7 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- #41: rate-limit keys are now HMAC values prefixed `v2:`. Older keys hold raw email
+-- and IP addresses. They are short-lived counters, so removing them only resets limits.
+DELETE FROM rate_limits WHERE bucket NOT LIKE 'v2:%';

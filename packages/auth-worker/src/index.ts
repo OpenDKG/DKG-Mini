@@ -56,6 +56,11 @@ export interface AuthWorkerEnv {
   MAIL_FROM?: string;
   CF_MAIL_FROM?: string;
   DEV_RETURN_OTP?: string;
+  /**
+   * Secret (`wrangler secret put AUTH_PEPPER`), at least 32 characters. Keys the hashes of
+   * rate-limit identifiers. Required unless the request resolves to `local_dev`.
+   */
+  AUTH_PEPPER?: string;
   /** Maximum real verification emails per 24 hours, across all users. */
   MAIL_DAILY_CAP?: string;
 }
@@ -165,6 +170,9 @@ const MAX_IP_REQUESTS_PER_WINDOW = 15;
 const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
 const MAX_OTP_ATTEMPTS = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_PEPPER_LENGTH = 32;
+// Only for `local_dev`, which is refused on the production host. Not a secret.
+const LOCAL_DEV_PEPPER = 'opendkg-local-dev-pepper-not-for-production';
 const DEFAULT_MAIL_DAILY_CAP = 1000;
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -298,6 +306,49 @@ async function sha256Hex(input: string): Promise<string> {
     hex += bytes[i]!.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(message))));
+}
+
+function requirePepper(env: AuthWorkerEnv, hostname: string): string {
+  const pepper = env.AUTH_PEPPER?.trim() ?? '';
+  if (pepper.length >= MIN_PEPPER_LENGTH) return pepper;
+  if (!pepper && resolveMailProvider(env, hostname) === 'local_dev') return LOCAL_DEV_PEPPER;
+  throw new HttpError(503, 'The authentication service is not fully configured yet', 'AUTH_UNCONFIGURED');
+}
+
+/** Rate-limit keys never contain the email or IP address itself. */
+async function rateLimitBucket(
+  pepper: string,
+  kind: 'ip' | 'email' | 'key_ip',
+  value: string
+): Promise<string> {
+  return `v2:${kind}:${await hmacSha256Hex(pepper, `rate-limit:${kind}:${value}`)}`;
+}
+
+/**
+ * Deletes expired email codes and key challenges, and rate-limit counters older than the
+ * longest window. Runs from the cron trigger in wrangler.jsonc.
+ */
+export async function purgeExpiredData(db: D1Database, nowMs: number): Promise<void> {
+  const nowIso = new Date(nowMs).toISOString();
+  await db.prepare('DELETE FROM otp_challenges WHERE expires_at <= ?').bind(nowIso).run();
+  await db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').bind(nowIso).run();
+  await db.prepare('DELETE FROM rate_limits WHERE window_start_ms <= ?').bind(nowMs - DAY_MS).run();
 }
 
 function hexToBytes(hex: string, expectedBytes: number): Uint8Array<ArrayBuffer> | null {
@@ -687,14 +738,20 @@ async function handleOtpRequest(
     );
   }
 
-  const clientIp = getClientIp(request);
+  const pepper = requirePepper(env, new URL(request.url).hostname);
 
   const nowMs = Date.now();
   await enforceRateLimits(
     env.DB,
     [
-      { bucket: `ip:${ipRateLimitKey(clientIp)}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
-      { bucket: `email:${mailboxRateLimitKey(emailNormalized)}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
+      {
+        bucket: await rateLimitBucket(pepper, 'ip', ipRateLimitKey(getClientIp(request))),
+        limit: MAX_IP_REQUESTS_PER_WINDOW,
+      },
+      {
+        bucket: await rateLimitBucket(pepper, 'email', mailboxRateLimitKey(emailNormalized)),
+        limit: MAX_EMAIL_REQUESTS_PER_WINDOW,
+      },
     ],
     nowMs
   );
@@ -725,7 +782,7 @@ async function handleOtpRequest(
 
   if (
     mailProvider !== 'local_dev' &&
-    !(await consumeRateLimit(env.DB, 'mail:global', resolveMailDailyCap(env), DAY_MS, nowMs))
+    !(await consumeRateLimit(env.DB, 'v2:mail_global', resolveMailDailyCap(env), DAY_MS, nowMs))
   ) {
     throw new HttpError(
       429,
@@ -1023,10 +1080,16 @@ async function handleKeyChallenge(request: Request, env: AuthWorkerEnv): Promise
     }
   }
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
   await enforceRateLimits(
     env.DB,
-    [{ bucket: `key_ip:${ipRateLimitKey(getClientIp(request))}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
+    [
+      {
+        bucket: await rateLimitBucket(pepper, 'key_ip', ipRateLimitKey(getClientIp(request))),
+        limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW,
+      },
+    ],
     nowMs
   );
 
@@ -1274,5 +1337,8 @@ export async function handleRequest(
 export default {
   async fetch(request: Request, env: AuthWorkerEnv): Promise<Response> {
     return handleRequest(request, env);
+  },
+  async scheduled(_controller: unknown, env: AuthWorkerEnv): Promise<void> {
+    await purgeExpiredData(env.DB, Date.now());
   },
 };

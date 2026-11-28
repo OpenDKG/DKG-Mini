@@ -6,6 +6,8 @@ import workerDefault, {
 } from '../index.js';
 import { SqliteD1 } from './helpers/sqlite-d1.js';
 
+const TEST_PEPPER = 'test-only-pepper-0123456789abcdef0123456789';
+
 function insertAccount(db: SqliteD1, email: string, actorId: string, handle: string, displayName: string, at: string) {
   db.sqlite
     .prepare(
@@ -279,7 +281,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const smtpRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'bob@opendkg.org' } }),
-      { DB: db, SMTP2GO_API_KEY: 'smtp2go-key' },
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, SMTP2GO_API_KEY: 'smtp2go-key' },
       { fetchFn: smtpFetch as unknown as typeof fetch }
     );
     expect(smtpRes.status).toBe(200);
@@ -293,7 +295,7 @@ describe('@dkg-mini/auth-worker', () => {
         method: 'POST',
         body: { challengeId: smtpJson.challengeId, code: capturedCode },
       }),
-      { DB: db, SMTP2GO_API_KEY: 'smtp2go-key' }
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, SMTP2GO_API_KEY: 'smtp2go-key' }
     );
     expect(verifySmtp.status).toBe(200);
 
@@ -310,7 +312,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const resendRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'carol@opendkg.org' } }),
-      { DB: db, RESEND_API_KEY: 'resend-key', MAIL_FROM: 'Auth <auth@opendkg.org>' },
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, RESEND_API_KEY: 'resend-key', MAIL_FROM: 'Auth <auth@opendkg.org>' },
       { fetchFn: resendFetch as unknown as typeof fetch }
     );
     expect(resendRes.status).toBe(200);
@@ -325,7 +327,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const cfRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'dave@opendkg.org' } }),
-      { DB: db, EMAIL: { send: cfSend }, CF_MAIL_FROM: 'noreply@auth.opendkg.org' }
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, EMAIL: { send: cfSend }, CF_MAIL_FROM: 'noreply@auth.opendkg.org' }
     );
     expect(cfRes.status).toBe(200);
     expect(cfSend).toHaveBeenCalledTimes(2);

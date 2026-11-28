@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleRequest, type AuthWorkerEnv } from '../index.js';
-import { SqliteD1 } from './helpers/sqlite-d1.js';
+import worker, { handleRequest, type AuthWorkerEnv } from '../index.js';
+import { SqliteD1, readWorkerSql } from './helpers/sqlite-d1.js';
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
 const BASE_URL = 'https://auth.dev.test';
+const TEST_PEPPER = 'test-only-pepper-0123456789abcdef0123456789';
 
 function post(path: string, body: unknown, ip = '203.0.113.5', headers: Record<string, string> = {}): Request {
   return new Request(`${BASE_URL}${path}`, {
@@ -24,7 +25,7 @@ function mailEnv(db: SqliteD1, extra: Partial<AuthWorkerEnv> = {}) {
     sent.push({ to: payload.to[0]!, code: /\b\d{6}\b/.exec(payload.text)![0], text: payload.text });
     return new Response(JSON.stringify({ id: 'email_1' }), { status: 200 });
   }) as unknown as typeof fetch;
-  const env: AuthWorkerEnv = { DB: db, RESEND_API_KEY: 're_test', ...extra };
+  const env: AuthWorkerEnv = { DB: db, RESEND_API_KEY: 're_test', AUTH_PEPPER: TEST_PEPPER, ...extra };
   const call = (request: Request) => handleRequest(request, env, { fetchFn });
   return { env, sent, call };
 }
@@ -158,7 +159,7 @@ describe('#33 DEV_RETURN_OTP never leaks a code', () => {
   ])('omits devCode when %s is configured', async (_name, provider) => {
     const fetchFn = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
     const { status, body } = await requestCode(
-      { DB: new SqliteD1(), DEV_RETURN_OTP: '1', ...provider },
+      { DB: new SqliteD1(), DEV_RETURN_OTP: '1', AUTH_PEPPER: TEST_PEPPER, ...provider },
       BASE_URL,
       fetchFn
     );
@@ -326,5 +327,88 @@ describe('#46 client IP and browser access', () => {
       })
     );
     expect(response.status).toBe(200);
+  });
+});
+
+describe('#41 retention', () => {
+  const HOUR = 60 * 60 * 1000;
+
+  it('stores no raw email or IP address in rate-limit keys', async () => {
+    const db = new SqliteD1();
+    const { call } = mailEnv(db);
+    await call(post('/v1/otp/request', { email: 'private.person+tag@gmail.com' }, '203.0.113.77'));
+    await call(post('/v1/key/challenge', { purpose: 'login' }, '2001:db8:aa:bb::1'));
+    const buckets = db.rows<{ bucket: string }>('SELECT bucket FROM rate_limits').map((r) => r.bucket);
+    expect(buckets.length).toBeGreaterThanOrEqual(4);
+    const all = buckets.join('\n');
+    for (const secret of ['private', 'person', 'gmail', '203.0.113.77', '2001:db8', '@']) {
+      expect(all).not.toContain(secret);
+    }
+  });
+
+  it('keys the hashes with the pepper, so another pepper gives other keys', async () => {
+    const keys = async (pepper: string) => {
+      const db = new SqliteD1();
+      await mailEnv(db, { AUTH_PEPPER: pepper }).call(post('/v1/key/challenge', { purpose: 'login' }));
+      return db.rows<{ bucket: string }>('SELECT bucket FROM rate_limits')[0]!.bucket;
+    };
+    expect(await keys(TEST_PEPPER)).toBe(await keys(TEST_PEPPER));
+    expect(await keys(TEST_PEPPER)).not.toBe(await keys(`${TEST_PEPPER}-other`));
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['shorter than 32 characters', 'too-short'],
+  ])('fails closed when AUTH_PEPPER is %s outside local_dev', async (_name, pepper) => {
+    const db = new SqliteD1();
+    const { sent, call } = mailEnv(db, { AUTH_PEPPER: pepper });
+    for (const request of [
+      post('/v1/otp/request', { email: 'a@example.com' }),
+      post('/v1/key/challenge', { purpose: 'login' }),
+    ]) {
+      const response = await call(request);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: 'AUTH_UNCONFIGURED' });
+    }
+    expect(sent).toHaveLength(0);
+    expect(db.count('rate_limits') + db.count('otp_challenges') + db.count('auth_challenges')).toBe(0);
+  });
+
+  it('purges expired codes, unused key challenges and stale buckets on the cron trigger', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-28T10:00:00.000Z'));
+    const db = new SqliteD1();
+    const { env, call } = mailEnv(db);
+    await call(post('/v1/otp/request', { email: 'never-signed-up@example.com', displayName: 'Nobody' }));
+    await call(post('/v1/key/challenge', { purpose: 'register' }));
+
+    await worker.scheduled({}, env);
+    expect(db.count('otp_challenges')).toBe(1);
+    expect(db.count('auth_challenges')).toBe(1);
+    expect(db.count('rate_limits')).toBeGreaterThan(0);
+
+    vi.advanceTimersByTime(HOUR);
+    await call(post('/v1/otp/request', { email: 'fresh@example.com' }, '203.0.113.200'));
+    await worker.scheduled({}, env);
+    expect(db.rows('SELECT email FROM otp_challenges')).toEqual([{ email: 'fresh@example.com' }]);
+    expect(db.count('auth_challenges')).toBe(0);
+
+    vi.advanceTimersByTime(25 * HOUR);
+    await worker.scheduled({}, env);
+    expect(db.count('otp_challenges') + db.count('auth_challenges') + db.count('rate_limits')).toBe(0);
+  });
+
+  it('declares the cron trigger in wrangler.jsonc', () => {
+    const config = JSON.parse(readWorkerSql('wrangler.jsonc')) as { triggers?: { crons?: string[] } };
+    expect(config.triggers?.crons?.length).toBeGreaterThan(0);
+  });
+
+  it('migration 0002 removes the raw email and IP keys of an existing database', () => {
+    const db = new SqliteD1(['migrations/0001_baseline.sql']);
+    for (const bucket of ['email:old@example.com', 'ip:203.0.113.9', 'key_ip:203.0.113.9', 'v2:ip:abc']) {
+      db.sqlite.prepare('INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, 1, 0)').run(bucket);
+    }
+    db.sqlite.exec(readWorkerSql('migrations/0002_purge_raw_rate_limit_keys.sql'));
+    expect(db.rows('SELECT bucket FROM rate_limits')).toEqual([{ bucket: 'v2:ip:abc' }]);
   });
 });
