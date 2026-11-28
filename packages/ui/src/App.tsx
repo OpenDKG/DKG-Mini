@@ -1777,7 +1777,33 @@ export function App() {
         await handleOpenCaptures();
         break;
       case 'clear_history': {
-        const target = result.commandArg || selectedRecipient.handle || 'all';
+        // Never fall back to the active recipient or 'all': the target must be named.
+        const target = result.commandArg?.trim();
+        if (!target) {
+          showBanner('Nothing deleted. Name a target, e.g. /clear @handle or /clear all');
+          break;
+        }
+        // Count what would go, using the same match rules as the daemon's clear.
+        const pending = items.filter(
+          (i) =>
+            (i.mode === 'message' || i.mode === 'handoff') &&
+            (target === 'all' ||
+              i.recipient?.handle === target ||
+              i.recipient?.actorId === target ||
+              i.senderHandle === target ||
+              i.senderId === target),
+        ).length;
+        if (pending === 0) {
+          showBanner(`Nothing to clear for ${target}`);
+          break;
+        }
+        const confirmed = window.confirm(
+          `Delete ${pending} chat and handoff item(s) for ${target}? This cannot be undone.`,
+        );
+        if (!confirmed) {
+          showBanner('Clear cancelled. Nothing deleted.');
+          break;
+        }
         const count = await handleClearHistory(target);
         showBanner(`Cleared ${count} item(s) for ${target}`);
         break;
