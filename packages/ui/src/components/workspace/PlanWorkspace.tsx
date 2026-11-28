@@ -38,6 +38,8 @@ import {
 import { SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -79,6 +81,7 @@ interface PlanWorkspaceProps {
     },
   ) => Promise<void>;
   onUpdateChecklist: (itemId: string, checklist: ChecklistStep[]) => Promise<void>;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onAnchorVm: (itemId: string) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
@@ -95,6 +98,7 @@ export function PlanWorkspace({
   onCreatePlan,
   onUpdatePlan,
   onUpdateChecklist,
+  onRetrySync,
   onAnchorVm,
   onReorderItems,
   onDelete,
@@ -546,10 +550,16 @@ export function PlanWorkspace({
                           >
                             {completedCount}/{steps.length} · {pct}%
                           </span>
+                          {item.visibility !== 'private' && (
+                            <DeliveryBadge
+                              state={deliveryState(item, ownActorKeys(selfIdentity, localAgents))}
+                              onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                            />
+                          )}
                           {justShared ? (
                             <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                               <Check size={9} />
-                              <span>Shared on DKG!</span>
+                              <span>Saved</span>
                             </span>
                           ) : (
                             item.visibility !== 'private' && (

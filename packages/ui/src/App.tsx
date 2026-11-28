@@ -2491,6 +2491,43 @@ export function App() {
     }
   };
 
+  const handleRetrySync = async (itemId: string) => {
+    try {
+      await daemonApi.syncDkg();
+      const fresh = await daemonApi.getItems();
+      setItems(fresh);
+      const item = fresh.find((i) => i.id === itemId);
+      if (item && deliveryState(item, ownActorKeys(selfIdentity, localAgents)).kind === 'waiting') {
+        const status = await daemonApi.getDkgStatus().catch(() => null);
+        showBanner(
+          `Still waiting to sync${status?.lastError ? `: ${status.lastError}` : ''}`,
+          'warning',
+        );
+      }
+    } catch (err) {
+      showBanner(describeActionFailure('Could not sync', err), 'warning');
+    }
+  };
+
+  // The daemon sends no event when an item's sync flag changes, so look while one is
+  // waiting. The wait grows to a minute; a newly waiting item starts it again.
+  const waitingKey = useMemo(() => {
+    const own = ownActorKeys(selfIdentity, localAgents);
+    return items
+      .filter((i) => deliveryState(i, own).kind === 'waiting')
+      .map((i) => i.id)
+      .sort()
+      .join(',');
+  }, [items, selfIdentity, localAgents]);
+  const queuedSyncCount = dkgStatus?.queuedSyncCount;
+  useEffect(() => {
+    if (!daemonOnline || !waitingKey) return;
+    return startBackoffLoop(() => daemonApi.getItems().then(setItems), {
+      baseMs: 1_500,
+      maxMs: 60_000,
+    });
+  }, [daemonOnline, waitingKey, queuedSyncCount]);
+
   const handleContextMenu = (e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -3423,6 +3460,7 @@ export function App() {
                       >
                         {activeMode === 'note' && (
                         <NoteWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3439,6 +3477,7 @@ export function App() {
                       )}
                       {activeMode === 'sticky' && (
                         <StickyWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3459,6 +3498,7 @@ export function App() {
                       )}
                       {activeMode === 'reminder' && (
                         <ReminderWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           activeAlerts={activeAlerts}
                           selfIdentity={selfIdentity}
@@ -3478,6 +3518,7 @@ export function App() {
                       )}
                       {activeMode === 'plan' && (
                         <PlanWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3497,6 +3538,8 @@ export function App() {
                         <MessageWorkspace
                           items={modeItems}
                           selfIdentity={selfIdentity}
+                          localAgents={localAgents}
+                          onRetrySync={handleRetrySync}
                           daemonOnline={daemonOnline}
                           onAckItem={handleAckInbox}
                           onReplyTo={(recipient) => {

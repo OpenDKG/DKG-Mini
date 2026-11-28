@@ -120,7 +120,7 @@ const VISIBILITY_OPTIONS: Array<{
   icon: typeof Lock;
 }> = [
   { value: 'private', label: 'Private', hint: 'Local SQLite + WM only', icon: Lock },
-  { value: 'team_swm', label: 'Team SWM', hint: 'AES-256-GCM P2P sync', icon: Globe },
+  { value: 'team_swm', label: 'Team SWM', hint: 'Shared through your DKG node', icon: Globe },
   { value: 'verifiable_vm', label: 'Verifiable VM', hint: 'SWM + On-chain UAL', icon: ShieldCheck },
 ];
 
@@ -234,7 +234,7 @@ export function MagicInput({
     sticky: 'Quick desk sticky — color & pin it to your board…',
     reminder: 'Remind me in 1m (or tomorrow at 10:00) to review auth PR…',
     plan: 'Draft a checklist: 1. Audit endpoints 2. Run tests…',
-    message: 'Write encrypted team mail to @human or @agent…',
+    message: 'Write a message to @human or @agent…',
     handoff: 'Delegate a task to @owner/opencode with guardrails…',
   };
 

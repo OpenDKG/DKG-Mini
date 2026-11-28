@@ -36,6 +36,8 @@ import {
 import { SPRING_COZY } from '../../lib/theme';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -51,6 +53,7 @@ interface ReminderWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onCreateReminder: (
     title: string,
     dueAt: string,
@@ -112,6 +115,7 @@ export function ReminderWorkspace({
   teams = [],
   daemonOnline = true,
   onCreateReminder,
+  onRetrySync,
   onSendReminder,
   onDismissAlert,
   onSnoozeAlert,
@@ -684,17 +688,23 @@ export function ReminderWorkspace({
                               </span>
                             </span>
                           )}
+                          {item.visibility !== 'private' && (
+                            <DeliveryBadge
+                              state={deliveryState(item, ownActorKeys(selfIdentity, localAgents))}
+                              onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                            />
+                          )}
                           {justSent ? (
                             <span className="font-mono-axiom inline-flex items-center gap-0.5 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                               <Check size={9} />
-                              <span>Sent!</span>
+                              <span>Saved</span>
                             </span>
                           ) : (
                             item.visibility !== 'private' && (
                               <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-amber-300">
                                 <Users size={9} />
                                 <span>
-                                  Shared · {formatRecipientSummary(item.visibility, itemRecipients)}
+                                  For {formatRecipientSummary(item.visibility, itemRecipients)}
                                 </span>
                               </span>
                             )

@@ -26,6 +26,8 @@ import {
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -56,6 +58,7 @@ interface NoteWorkspaceProps {
     },
   ) => Promise<void>;
   onAnchorVm: (id: string) => Promise<void>;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
@@ -82,6 +85,7 @@ export function NoteWorkspace({
   onCreateNote,
   onUpdateNote,
   onAnchorVm,
+  onRetrySync,
   onReorderItems,
   onDelete,
   onPopoverOpenChange,
@@ -106,6 +110,7 @@ export function NoteWorkspace({
   const [dragDisabled, setDragDisabled] = useState(false);
 
   const theme = MODE_THEMES.note;
+  const ownKeys = ownActorKeys(selfIdentity, localAgents);
 
   useEffect(() => {
     const resetDragLock = () => setDragDisabled(false);
@@ -273,7 +278,7 @@ export function NoteWorkspace({
             {query ? 'No matching notes' : 'Working Memory is quiet'}
           </p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-            Type any note in Magic Input below to store in SQLite + DKG Working Memory.
+            Type a note in the box below. It appears here once it is saved on this device.
           </p>
         </div>
       ) : (
@@ -342,26 +347,16 @@ export function NoteWorkspace({
                             className="font-mono-axiom rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
                             style={{ background: theme.softTintRgba, color: theme.accentHex }}
                           >
-                            {item.visibility === 'verifiable_vm'
-                              ? 'VM'
-                              : item.visibility === 'team_swm'
-                                ? 'SWM'
-                                : 'WM'}
+                            {item.visibility === 'private' ? 'Private' : 'Shared'}
                           </span>
+                          <DeliveryBadge
+                            state={deliveryState(item, ownKeys)}
+                            onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                          />
                           {item.visibility !== 'private' && (
                             <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-emerald-300">
                               <Users size={9} />
                               <span>{formatRecipientSummary(item.visibility, itemRecipients)}</span>
-                            </span>
-                          )}
-                          {item.swmSynced && (
-                            <span className="font-mono-axiom text-[9px] text-emerald-400">
-                              ● synced
-                            </span>
-                          )}
-                          {item.dkgUal && (
-                            <span className="font-mono-axiom text-[9px] text-emerald-400">
-                              ● VM
                             </span>
                           )}
                           <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
@@ -433,8 +428,8 @@ export function NoteWorkspace({
                             <span className="truncate">{item.dkgUal}</span>
                           </button>
                         ) : (
-                          <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
-                            Local SQLite + WM
+                          <span className="font-mono-axiom min-w-0 text-[10px] text-[var(--text-muted)]">
+                            {deliveryState(item, ownKeys).detail}
                           </span>
                         )}
 
