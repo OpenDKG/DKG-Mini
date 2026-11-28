@@ -119,6 +119,24 @@ OriginTrail DKG V10 `SWM` cryptographically signs gossip envelopes (`GossipEnvel
 - Only routing metadata (`packetId`, `mode`, `subGraph`, `senderId`, `senderHandle`, `recipientId`, `recipientHandle`, `timestamp`) stays unencrypted in the wire header so receiving nodes can filter and route packets.
 - Decrypted packets received from `SWM` are immediately persisted into local SQLite before the SWM TTL expires. If the DKG node (`127.0.0.1:9200`) is offline, writes queue in `sync_queue` and flush when connectivity returns.
 
+### Saved secrets and the vault key
+
+Your AI API key, Wiki token, team passphrase and identity keys are stored encrypted (AES-256-GCM) in the data folder. The key that unlocks them is **not** in the data folder. It is in your operating system's key store:
+
+| System | Where the key is |
+| :--- | :--- |
+| Windows | Protected with DPAPI for your Windows account (`%LOCALAPPDATA%\DKG Mini\keys`) |
+| macOS | Your login Keychain (service `dkg-mini`) |
+| Linux desktop | Your keyring (GNOME Keyring, KWallet or KeePassXC via Secret Service) |
+| No key store (e.g. a headless server) | A file only your user can read, in `~/.local/state/dkg-mini/keys`, outside the data folder |
+
+What this protects against, in plain words:
+- Someone who gets a **copy of the data folder** (a backup, a synced folder, a copied disk, another user account that can read it) **cannot read your secrets**. They also need your logged-in account or your keyring.
+- A program that runs **as you, while you are logged in** can still ask the key store for the key, just like DKG Mini does. No app-level vault can stop that. Keep untrusted software off your account.
+- On the headless fallback, anyone who can read both the data folder and the key folder as your user can decrypt the secrets. `GET /api/health` shows `vaultKey.backend: "file"` and the daemon log says so at start.
+
+The first start after an update moves an old `local-vault.key` out of the data folder into the key store. It checks that the moved key works before it deletes the old file, so an interrupted start loses nothing. If the key store that holds the key cannot be reached (for example a copied data folder on another machine), the vault reports `locked` and refuses to overwrite anything. Details: [docs/VAULT.md](docs/VAULT.md).
+
 ---
 
 ## Ban-Safe AI & Hard Sandbox Guardrails

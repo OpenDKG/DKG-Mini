@@ -59,7 +59,7 @@ import { DkgBridge } from './dkg/client.js';
 import { detectHarnesses } from './harnesses.js';
 import { ServiceHealthSupervisor } from './health-supervisor.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
-import { LocalSecretVault } from './vault.js';
+import { LocalSecretVault, vaultKeyHealth } from './vault.js';
 import {
   KeyAuthError,
   KeyAuthService,
@@ -705,6 +705,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           principal: principal.kind,
           host: config.host,
           port: config.port,
+          vaultKey: vaultKeyHealth(secretVault.status),
         });
         return;
       }
