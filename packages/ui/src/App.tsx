@@ -262,6 +262,14 @@ export function App() {
     displayName: 'Only Me',
   });
   const [selectedRecipients, setSelectedRecipients] = useState<RecipientRef[]>([]);
+  // Keep the "Only Me" recipient on the loaded identity (the first render uses DEFAULT_SELF).
+  useEffect(() => {
+    setSelectedRecipient((prev) => {
+      if (prev.kind !== 'self') return prev;
+      if (prev.actorId === selfIdentity.actorId && prev.handle === selfIdentity.handle) return prev;
+      return { ...prev, actorId: selfIdentity.actorId, handle: selfIdentity.handle };
+    });
+  }, [selfIdentity.actorId, selfIdentity.handle]);
   const [visibility, setVisibility] = useState<Visibility>('private');
 
   const [identityOpen, setIdentityOpen] = useState(false);
