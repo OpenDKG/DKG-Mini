@@ -143,11 +143,38 @@ export function readConnectionFile(file: string): ConnectionFileContents | null 
   return null;
 }
 
-/** First readable connection file among the candidates. */
+/**
+ * Whether `pid` is a running process of this user that looks like the daemon. A connection
+ * file left by a crash names a dead pid; trusting it would send the token to whatever process
+ * now holds that port. EPERM means another user's process, which is not our daemon either. On
+ * Linux the command line must also look like the daemon (a `dkg-mini*` binary or an `index.js`/
+ * `index.ts` entry argument).
+ */
+export function isDaemonProcessAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const [exe = '', ...args] = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+      const looksLikeDaemon =
+        /^dkg-mini/i.test(path.basename(exe)) || args.some((a) => /(^|[\\/])index\.(js|ts|mjs)$/.test(a));
+      if (exe && !looksLikeDaemon) return false;
+    } catch {
+      // /proc not readable: the signal check above is all we have
+    }
+  }
+  return true;
+}
+
+/** First connection file among the candidates whose daemon process is still running. */
 export function findConnection(env: NodeJS.ProcessEnv = process.env): ConnectionFileContents | null {
   for (const file of connectionFileCandidates(env)) {
     const c = readConnectionFile(file);
-    if (c) return c;
+    if (c && isDaemonProcessAlive(c.pid)) return c;
   }
   return null;
 }

@@ -22,11 +22,22 @@ function connectionFileCandidates(): string[] {
   return out;
 }
 
+/** A connection file left by a crash names a dead pid: never send its token anywhere. */
+function pidAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readDaemonConnection(): { url: string; token: string } | null {
   for (const file of connectionFileCandidates()) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { url?: unknown; token?: unknown };
-      if (typeof parsed.url === 'string' && typeof parsed.token === 'string' && parsed.token) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { url?: unknown; token?: unknown; pid?: unknown };
+      if (typeof parsed.url === 'string' && typeof parsed.token === 'string' && parsed.token && pidAlive(parsed.pid)) {
         return { url: parsed.url.replace(/\/+$/, ''), token: parsed.token };
       }
     } catch {
