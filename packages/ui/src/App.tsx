@@ -258,6 +258,14 @@ export function App() {
     displayName: 'Only Me',
   });
   const [selectedRecipients, setSelectedRecipients] = useState<RecipientRef[]>([]);
+  // Keep the "Only Me" recipient on the loaded identity (the first render uses DEFAULT_SELF).
+  useEffect(() => {
+    setSelectedRecipient((prev) => {
+      if (prev.kind !== 'self') return prev;
+      if (prev.actorId === selfIdentity.actorId && prev.handle === selfIdentity.handle) return prev;
+      return { ...prev, actorId: selfIdentity.actorId, handle: selfIdentity.handle };
+    });
+  }, [selfIdentity.actorId, selfIdentity.handle]);
   const [visibility, setVisibility] = useState<Visibility>('private');
 
   const [identityOpen, setIdentityOpen] = useState(false);
@@ -1719,7 +1727,23 @@ export function App() {
         await handleOpenCaptures();
         break;
       case 'clear_history': {
-        const target = result.commandArg || selectedRecipient.handle || 'all';
+        // Never fall back to the active recipient or 'all': the target must be named.
+        const target = result.commandArg?.trim();
+        if (!target) {
+          showBanner('Nothing deleted. Name a target, e.g. /clear @handle or /clear all');
+          break;
+        }
+        // The count shown before deleting can be wrong: the UI holds only part of the history, and the
+        // daemon matches more (case, recipients, handoffs). So the prompt names the target and says
+        // plainly what goes, without a number (#101 review, S5). The daemon's count is shown afterwards.
+        const scope = target === 'all' ? 'all chat and handoff history' : `all chats and handoffs involving ${target}`;
+        const confirmed = window.confirm(
+          `Delete ${scope}? This includes items not shown on screen and cannot be undone.`,
+        );
+        if (!confirmed) {
+          showBanner('Clear cancelled. Nothing deleted.');
+          break;
+        }
         const count = await handleClearHistory(target);
         showBanner(`Cleared ${count} item(s) for ${target}`);
         break;
@@ -1773,6 +1797,7 @@ export function App() {
             recipients: effectiveRecipients,
             visibility: effectiveVisibility,
             autoSave: false,
+            utcOffsetMinutes: -new Date().getTimezoneOffset(),
           });
           const createdItem = await daemonApi.createItem({
             mode: parsedRes.parsed.mode,
@@ -1794,6 +1819,7 @@ export function App() {
           setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
           setActiveMode(createdItem.mode);
           setAttachedIds([]);
+          if (parsedRes.parsed.dueAtWarning) showBanner(parsedRes.parsed.dueAtWarning);
         } else {
           const res = await daemonApi.parseIntent({
             text,
@@ -1802,7 +1828,9 @@ export function App() {
             recipients: effectiveRecipients,
             visibility: effectiveVisibility,
             autoSave: true,
+            utcOffsetMinutes: -new Date().getTimezoneOffset(),
           });
+          if (res.parsed.dueAtWarning) showBanner(res.parsed.dueAtWarning);
           setBotMood('sending');
           playChimeIfAllowed(playSendChime);
           if (res.item) {
@@ -2927,21 +2955,18 @@ export function App() {
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      aria-label="Close application"
-                      title="Close Application"
-                      onClick={() => {
-                        if (inTauri) {
-                          void quitTauriApp();
-                        } else {
-                          collapseToPill();
-                        }
-                      }}
-                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-rose-400/50 hover:bg-rose-500/20 hover:text-rose-300"
-                    >
-                      <X size={13} />
-                    </button>
+                    {/* Desktop-only: in a browser tab the tab itself is the close control. */}
+                    {inTauri && (
+                      <button
+                        type="button"
+                        aria-label="Close application"
+                        title="Close Application"
+                        onClick={() => void quitTauriApp()}
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:border-rose-400/50 hover:bg-rose-500/20 hover:text-rose-300"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
 
                     {/* Portaled Window Actions Dropdown */}
                     {typeof document !== 'undefined' &&

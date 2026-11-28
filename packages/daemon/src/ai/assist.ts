@@ -816,6 +816,24 @@ async function callOllamaAssist(
   }
 }
 
+/** Thrown when an action needs a real AI provider and none answered. */
+export class AiProviderRequiredError extends Error {
+  public readonly code = 'AI_PROVIDER_REQUIRED';
+  /** 503: a provider must be configured before this action can run (#114 review, S4). */
+  public readonly status = 503;
+
+  constructor(action: string) {
+    super(
+      `${action === 'translate' ? 'Translate' : 'This action'} needs an AI provider. ` +
+        'Choose one in Settings, then try again.',
+    );
+    this.name = 'AiProviderRequiredError';
+  }
+}
+
+/** Actions the offline heuristic cannot do. Returning the input unchanged would look like a result. */
+const PROVIDER_ONLY_ACTIONS = new Set<string>(['translate']);
+
 export async function runAiAssist(
   request: AiAssistRequest,
   options: AiAssistOptions,
@@ -827,8 +845,10 @@ export async function runAiAssist(
   const ollamaModel = options.ollamaModelOverride ?? options.config.ollamaModel;
   const apiKey = options.apiKeyOverride ?? options.config.aiProviderApiKey;
   const now = options.now ?? new Date();
+  const providerOnly = PROVIDER_ONLY_ACTIONS.has(request.action);
 
   if (provider === 'heuristic') {
+    if (providerOnly) throw new AiProviderRequiredError(request.action);
     return runAiAssistHeuristic(request, now);
   }
 
@@ -865,5 +885,6 @@ export async function runAiAssist(
     }
   }
 
+  if (providerOnly) throw new AiProviderRequiredError(request.action);
   return runAiAssistHeuristic(request, now);
 }

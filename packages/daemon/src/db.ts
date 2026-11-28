@@ -74,6 +74,7 @@ import {
   type WorkspaceItem,
   type WorkspaceMode,
   ACTIVE_HANDOFF_RUN_STATUSES,
+  normalizeDueAt,
 } from '@dkg-mini/shared';
 import {
   generateSwmEncryptionKeypair,
@@ -84,6 +85,12 @@ import {
 } from '@dkg-mini/shared/crypto';
 import type { DaemonConfig } from './config.js';
 import { LocalSecretVault } from './vault.js';
+
+/** Stored reminder times are canonical UTC. Unreadable values are not scheduled (stored as null). */
+function storedDueAt(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  return normalizeDueAt(value) ?? undefined;
+}
 
 export const RECOVERY_BACKUP_PENDING_PREFIX = 'recovery_backup_pending:';
 const RECOVERY_CLEANUP_PREFIX = 'recovery_sqlite_cleanup_pending:';
@@ -693,6 +700,7 @@ export class DaemonStore {
     this.migrateSyncQueue();
     this.migrateSwmSecurity();
     this.migrateHandoffRuns();
+    this.canonicalizeStoredDueAts();
   }
 
   /** Creates SWM v2 actor keys, peer key pinning, and sender replay-window tables (#17, #18, #83). */
@@ -794,6 +802,42 @@ export class DaemonStore {
          ON handoff_runs(item_id, ${RUN_TARGET_KEY_SQL})
          WHERE status IN (${ACTIVE_RUN_STATUS_SQL});`,
     );
+  }
+
+  /**
+   * Rewrites every readable reminder time to canonical UTC, in one transaction (#113 review, S1).
+   * A value that cannot be read keeps its original text; it never fires (see getDueReminders).
+   */
+  private canonicalizeStoredDueAts(): void {
+    const candidates = this.db
+      .prepare(
+        `SELECT id, due_at FROM items
+         WHERE due_at IS NOT NULL AND due_at NOT GLOB '????-??-??T??:??:??.???Z'`,
+      )
+      .all() as Array<{ id: string; due_at: string }>;
+    if (candidates.length === 0) return;
+    const update = this.db.prepare(`UPDATE items SET due_at = ? WHERE id = ?`);
+    let unreadable = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of candidates) {
+        const canonical = normalizeDueAt(row.due_at);
+        if (!canonical) {
+          unreadable += 1;
+          continue;
+        }
+        update.run(canonical, row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    if (unreadable > 0) {
+      console.warn(
+        `[dkg-mini] ${unreadable} reminder(s) have a due time that cannot be read. They will not fire; their text is kept.`,
+      );
+    }
   }
 
   private seedDefaultIdentity(): void {
@@ -2055,7 +2099,7 @@ export class DaemonStore {
       mode: input.mode,
       title: input.title,
       body: input.body,
-      dueAt: input.dueAt,
+      dueAt: storedDueAt(input.dueAt),
       senderId: sender.actorId,
       senderHandle: sender.handle,
       senderKind: sender.kind,
@@ -2083,8 +2127,12 @@ export class DaemonStore {
   ): { item: WorkspaceItem; created: boolean; rejected?: string } {
     const parsed = WorkspaceItemSchema.parse(itemInput);
     // Remote items can never claim local VM confirmation or non-SWM visibility on import.
+    // Synced items follow the same time rule; unreadable text is kept as it came.
     const item: WorkspaceItem = {
       ...parsed,
+      dueAt: parsed.dueAt
+        ? (normalizeDueAt(parsed.dueAt) ?? parsed.dueAt)
+        : undefined,
       visibility: 'team_swm',
       dkgUal: undefined,
       swmSynced: true,
@@ -2097,7 +2145,12 @@ export class DaemonStore {
 
     const existingMs = Date.parse(existing.updatedAt);
     const incomingMs = Date.parse(item.updatedAt);
-    if (!Number.isFinite(incomingMs) || (Number.isFinite(existingMs) && incomingMs <= existingMs)) {
+    // An equal timestamp may still need its reminder time canonicalized (#186).
+    const staleOrEqual =
+      !Number.isFinite(incomingMs) ||
+      (Number.isFinite(existingMs) &&
+        (incomingMs < existingMs || (incomingMs === existingMs && item.dueAt === existing.dueAt)));
+    if (staleOrEqual) {
       return { item: existing, created: false, rejected: 'stale_or_equal_timestamp' };
     }
 
@@ -2314,8 +2367,14 @@ export class DaemonStore {
       Number.isFinite(existingMs) && nowMs <= existingMs
         ? new Date(existingMs + 1).toISOString()
         : new Date(nowMs).toISOString();
-    const nextDueAt = input.dueAt === null ? undefined : (input.dueAt ?? existing.dueAt);
-    const dueAtChanged = input.dueAt !== undefined && input.dueAt !== existing.dueAt;
+    // An edit that does not touch the date keeps the stored text, even if it cannot be read (#113 review, S3).
+    const nextDueAt =
+      input.dueAt === undefined
+        ? existing.dueAt
+        : input.dueAt === null
+          ? undefined
+          : storedDueAt(input.dueAt);
+    const dueAtChanged = input.dueAt !== undefined && nextDueAt !== existing.dueAt;
     const nextRecipient =
       input.recipient !== undefined ? this.resolveRecipient(input.recipient) : existing.recipient;
     const nextRecipients =
@@ -2399,6 +2458,7 @@ export class DaemonStore {
          WHERE mode = 'reminder'
            AND status = 'active'
            AND due_at IS NOT NULL
+           AND due_at GLOB '????-??-??T??:??:??.???Z'
            AND reminder_notified_at IS NULL
            AND due_at <= ?
          ORDER BY due_at ASC`,

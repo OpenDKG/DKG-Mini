@@ -346,7 +346,7 @@ DKG Mini/
 **DKG Mini** is free software licensed under the **GNU General Public License v3.0 (`GPL-3.0`)**.
 
 - **OpenDKG Website:** <https://opendkg.org/>
-- **DKG Mini Repository:** <https://github.com/a-51-50/DKG-Mini>
+- **DKG Mini Repository:** <https://github.com/OpenDKG/DKG-Mini>
 - **OpenDKG GitHub:** <https://github.com/OpenDKG>
 - **Support / Donate:** <https://opendkg.org/donate/>
 - **ETH Donation Address:** `0xFac745f39D832BC6A7B6D7F306928aBDC2C6a8ED`
