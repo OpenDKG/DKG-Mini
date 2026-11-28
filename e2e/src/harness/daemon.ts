@@ -136,6 +136,7 @@ export class Daemon {
       env: this.childEnv(),
       cwd: this.home,
       stdio: ['ignore', log, log],
+      windowsHide: true,
     });
     this.proc.once('exit', (code, signal) => {
       if (this.stopping) return;

@@ -74,7 +74,7 @@ describe('mcp: protocol', () => {
 
 /** Sends JSON-RPC lines to the stdio bridge and returns the lines it prints. */
 async function bridge(env: Record<string, string>, requests: unknown[]): Promise<any[]> {
-  const child = spawn(process.execPath, [MCP_STDIO_ENTRY], { env: { PATH: process.env.PATH, HOME: s.daemon.home, ...env }, stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(process.execPath, [MCP_STDIO_ENTRY], { env: { PATH: process.env.PATH, HOME: s.daemon.home, ...env }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (chunk) => (out += chunk));
   for (const request of requests) child.stdin.write(`${JSON.stringify(request)}\n`);

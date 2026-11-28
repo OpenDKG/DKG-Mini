@@ -199,7 +199,10 @@ export function defineJourneys(name: ViewportProfile['name']): void {
     });
 
     journey('command-palette-search', 'find a note with the command palette', async (r, page) => {
+      // Loaded with the app: a note that arrives during the startup reload can be lost from the
+      // screen, which has its own row (live-item-survives-slow-reload).
       await daemon.ok('POST', '/api/items', { mode: 'note', title: 'palette needle note' });
+      await page.reload({ waitUntil: 'networkidle' });
       expect(await see(page, /palette needle note/), 'set-up: the open app shows the new note').toContain('palette needle note');
       await page.keyboard.press('Control+k');
       await page.getByPlaceholder(/Jump to mode/).fill('needle');
@@ -218,6 +221,28 @@ export function defineJourneys(name: ViewportProfile['name']): void {
   });
 
   describe(`ui ${name}: safety and truthfulness`, () => {
+    journey('live-item-survives-slow-reload', 'a note that arrives while the startup reload is still in flight stays on screen', async (r, page) => {
+      // Hold one request of the reload that is not the item list, so the timing is forced.
+      let held = 0;
+      let released = 0;
+      await page.route('**/api/updates/status', async (route) => {
+        held += 1;
+        await sleep(6_000);
+        await route.continue().catch(() => {});
+        released += 1;
+      });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('textarea').last().waitFor();
+      await sleep(2_000); // the item list has loaded and the live connection is open
+      expect(held, 'set-up: a startup request is being held').toBeGreaterThan(0);
+      expect(released, 'set-up: the reload is still in flight').toBe(0);
+      await daemon.ok('POST', '/api/items', { mode: 'note', title: 'arrived during reload' });
+      expect(await see(page, /arrived during reload/, 3_500), 'set-up: the live event shows it').toContain('arrived during reload');
+      await until(() => held - released, (pending) => pending === 0, 20_000);
+      await sleep(2_000);
+      await r.expect('still on screen', async () => expect(await bodyText(page)).toContain('arrived during reload'));
+    });
+
     journey('clear-command-asks-first', 'typing /clear does not delete anything without a confirmation', async (r, page) => {
       await daemon.ok('POST', '/api/items', { mode: 'message', title: 'keep this chat', recipient: { kind: 'team', handle: '@team' } });
       await sleep(600);

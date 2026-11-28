@@ -53,15 +53,27 @@ describe('api: settings and offline node', () => {
 });
 
 describe('api: uploads, clipboard, history, tools', () => {
-  row('api.staging.limits', '25 MB is accepted, one byte more and 40 MB are 413, bad base64 is 400', {}, async (r) => {
-    const got = [
-      (await upload('ok.bin', Buffer.alloc(25 * MB, 1).toString('base64'))).status,
-      (await upload('over.bin', Buffer.alloc(25 * MB + 1, 2).toString('base64'))).status,
-      (await upload('huge.bin', Buffer.alloc(40 * MB, 3).toString('base64'))).status,
-      (await upload('bad.bin', '@@@@')).status,
-      (await upload('empty.bin', '')).status,
-    ];
-    await r.expect('statuses', () => expect(got).toEqual([201, 413, 413, 400, 400]));
+  row('api.staging.limits', '25 MB is accepted; one byte more and 40 MB are refused and not stored; bad base64 is 400', {}, async (r) => {
+    // The daemon refuses an oversize body while it is still being sent, so the client sees either the
+    // 413 or a closed connection, depending on timing (the early close belongs to #120). Both refuse.
+    const oversize = (name: string, bytes: number) =>
+      upload(name, Buffer.alloc(bytes, 2).toString('base64')).then(
+        (x) => x.status,
+        (err: Error) => {
+          if (/got no reply \((EPIPE|ECONNRESET|UND_ERR_SOCKET)\); daemon \S+ is still running/.test(err.message)) return 'closed';
+          throw err;
+        },
+      );
+    const accepted = (await upload('ok.bin', Buffer.alloc(25 * MB, 1).toString('base64'))).status;
+    const over = [await oversize('over.bin', 25 * MB + 1), await oversize('huge.bin', 40 * MB)];
+    const bad = [(await upload('bad.bin', '@@@@')).status, (await upload('empty.bin', '')).status];
+    const staged = JSON.stringify(await s.daemon.ok('GET', '/api/staging'));
+    await r.expect('statuses and what is stored', () => {
+      expect([accepted, ...bad]).toEqual([201, 400, 400]);
+      for (const outcome of over) expect([413, 'closed']).toContain(outcome);
+      expect(staged).toContain('ok.bin');
+      expect(staged).not.toMatch(/over\.bin|huge\.bin/);
+    });
   });
 
   row('api.staging.manage', 'text is extracted, traversal names are cleaned, delete works', {}, async (r) => {

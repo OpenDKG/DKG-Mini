@@ -35,7 +35,7 @@ const run = spawnSync(
     ...(realNode ? ['--no-file-parallelism'] : []),
     ...options,
   ],
-  { cwd: e2eDir, stdio: 'inherit', env: { ...process.env, E2E_ARTIFACTS_DIR: artifacts } },
+  { cwd: e2eDir, stdio: 'inherit', windowsHide: true, env: { ...process.env, E2E_ARTIFACTS_DIR: artifacts } },
 );
 
 const problems = summarize({ e2eDir, artifacts, realNode, full, suites, seconds: Math.round((Date.now() - started) / 1000) });
