@@ -166,6 +166,20 @@ export async function forwardJsonRpcOverHttp(
       body: JSON.stringify(parsed),
     });
 
+    if (!response.ok) {
+      if (reqId === undefined) {
+        return null;
+      }
+      return JSON.stringify({
+        jsonrpc: '2.0',
+        id: reqId,
+        error: {
+          code: response.status === 401 ? -32001 : -32000,
+          message: `DKG-Mini daemon rejected the request (HTTP ${response.status})`,
+        },
+      });
+    }
+
     if (response.status === 204) {
       return null;
     }

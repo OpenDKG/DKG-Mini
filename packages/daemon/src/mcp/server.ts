@@ -687,6 +687,13 @@ export class DkgMiniMcpServer {
     const priority = priorityRaw === 'urgent' ? 'urgent' : 'normal';
 
     const senderOverride = this.resolveSenderOverride(fromAgent);
+    if (!senderOverride) {
+      return toolError(
+        `Unknown sender "${fromAgent}": no registered agent or contact matches this handle. Message was not sent.`,
+        { code: 'unknown_sender', fromAgent },
+      );
+    }
+
     const resolvedTarget = this.resolveTargetRecipient(toAgent, true);
     if (resolvedTarget.blocked) {
       return toolError(`Recipient ${resolvedTarget.recipient.handle} is blocked`);
