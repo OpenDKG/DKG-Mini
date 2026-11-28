@@ -58,7 +58,7 @@ describe('#8 benign coding words', { timeout: 30_000 }, () => {
       for (const [i, text] of BENIGN.entries()) {
         const res = await fetch(`${base}/api/items`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
           body: JSON.stringify({
             mode: 'handoff',
             title: text,
@@ -80,7 +80,10 @@ describe('#8 benign coding words', { timeout: 30_000 }, () => {
         });
         expect(res.status, text).toBe(201);
         const { item } = (await res.json()) as { item: WorkspaceItem };
-        const runRes = await fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' });
+        const runRes = await fetch(`${base}/api/handoffs/${item.id}/run`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${app.authToken}` },
+        });
         const { run } = (await runRes.json()) as { run: HandoffRun };
         expect(run.status, text).toBe('running');
         const finished = await app.runner.waitForRun(run.runId);

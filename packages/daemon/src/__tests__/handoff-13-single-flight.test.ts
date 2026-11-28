@@ -59,19 +59,30 @@ describe('#13 one active run per handoff', { timeout: 30_000 }, () => {
         visibility: 'private',
       });
 
-      const first = await fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' });
+      const first = await fetch(`${base}/api/handoffs/${item.id}/run`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(first.status).toBe(202);
       const firstRun = ((await first.json()) as { run: HandoffRun }).run;
       expect(firstRun.status).toBe('running');
 
-      const second = await fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' });
+      const second = await fetch(`${base}/api/handoffs/${item.id}/run`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(second.status).toBe(409);
       const secondBody = (await second.json()) as { run: HandoffRun; error: string };
       expect(secondBody.run.runId).toBe(firstRun.runId);
 
       // Concurrent burst: still one run
       const burst = await Promise.all(
-        Array.from({ length: 5 }, () => fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' })),
+        Array.from({ length: 5 }, () =>
+          fetch(`${base}/api/handoffs/${item.id}/run`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${app.authToken}` },
+          }),
+        ),
       );
       expect(burst.every((r) => r.status === 409)).toBe(true);
 
@@ -82,7 +93,10 @@ describe('#13 one active run per handoff', { timeout: 30_000 }, () => {
       expect(app.store.listHandoffRuns(item.id)).toHaveLength(1);
 
       // After a terminal state a new run is allowed again
-      const rerun = await fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' });
+      const rerun = await fetch(`${base}/api/handoffs/${item.id}/run`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(rerun.status).toBe(202);
     } finally {
       release();

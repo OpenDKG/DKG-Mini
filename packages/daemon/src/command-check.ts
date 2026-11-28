@@ -456,11 +456,25 @@ function classifyPath(arg: string, ctx: CommandContext): PathClass | undefined {
     return { kind: 'relative', shown: a };
   }
 
-  const norm = path.resolve(unixLike.replace(/\/\*$/, ''));
+  const trimmedUnix = unixLike.replace(/\/\*$/, '');
+  const norm = path.resolve(trimmedUnix);
+  const posixNorm = unixLike.startsWith('/')
+    ? path.posix.normalize(trimmedUnix.replace(/\/+$/, '') || '/')
+    : undefined;
   if (inDataDirOutsideWorkspace(norm, ctx)) return { kind: 'sensitive', shown: `${a} (DKG Mini data folder)` };
   if (norm === path.resolve(home)) return { kind: 'home', shown: a };
-  if (SYSTEM_DIRS_POSIX.includes(norm)) return { kind: 'system', shown: a };
-  if (SYSTEM_DIRS_POSIX.some((d) => d !== '/' && d !== '/home' && d !== '/Users' && (norm === d || norm.startsWith(`${d}/`))) && !norm.startsWith('/tmp/') && !norm.startsWith('/var/tmp/') && !norm.startsWith('/var/folders/')) {
+  const matchesPosixSystemDir = (candidate: string | undefined): boolean =>
+    Boolean(
+      candidate &&
+        (SYSTEM_DIRS_POSIX.includes(candidate) ||
+          (SYSTEM_DIRS_POSIX.some(
+            (d) => d !== '/' && d !== '/home' && d !== '/Users' && (candidate === d || candidate.startsWith(`${d}/`)),
+          ) &&
+            !candidate.startsWith('/tmp/') &&
+            !candidate.startsWith('/var/tmp/') &&
+            !candidate.startsWith('/var/folders/'))),
+    );
+  if (matchesPosixSystemDir(norm) || matchesPosixSystemDir(posixNorm)) {
     return { kind: 'system', shown: a };
   }
   if (ctx.workspaceDir && isInside(ctx.workspaceDir, norm)) return { kind: 'inside', shown: a };

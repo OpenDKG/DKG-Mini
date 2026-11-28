@@ -224,24 +224,44 @@ describe('#9 receiver-side approval policy', { timeout: 30_000 }, () => {
     const addr = await app.listen();
     const base = `http://${addr.host}:${addr.port}`;
     try {
-      const get = await fetch(`${base}/api/handoffs/policy`);
+      const get = await fetch(`${base}/api/handoffs/policy`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(get.status).toBe(200);
       const def = ((await get.json()) as { policy: HandoffPolicy }).policy;
       expect(def).toEqual({ autoStartSelf: true, autoStartTrustedContacts: true, allowEditsWithoutAsking: false, workspaceRoots: [] });
 
       for (const bad of ['/', os.homedir(), 'relative/path', '/definitely/not/here']) {
-        const res = await fetch(`${base}/api/handoffs/policy`, { method: 'PUT', body: JSON.stringify({ workspaceRoots: [bad] }) });
+        const res = await fetch(`${base}/api/handoffs/policy`, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${app.authToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspaceRoots: [bad] }),
+        });
         expect(res.status).toBe(400);
       }
-      const ok = await fetch(`${base}/api/handoffs/policy`, { method: 'PUT', body: JSON.stringify({ workspaceRoots: [root] }) });
+      const ok = await fetch(`${base}/api/handoffs/policy`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${app.authToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceRoots: [root] }),
+      });
       expect(ok.status).toBe(200);
 
       const inside = remoteHandoff(app.store, { actorId: 'dkgm_h_stranger02', handle: '@stranger2' }, { requireApproval: false, repoPath: path.join(root, 'project') });
-      const run1 = (await (await fetch(`${base}/api/handoffs/${inside.id}/run`, { method: 'POST' })).json()) as { run: HandoffRun };
+      const run1 = (await (
+        await fetch(`${base}/api/handoffs/${inside.id}/run`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${app.authToken}` },
+        })
+      ).json()) as { run: HandoffRun };
       expect(run1.run.workspaceDir).toBe(fs.realpathSync(path.join(root, 'project')));
 
       const outside = remoteHandoff(app.store, { actorId: 'dkgm_h_stranger03', handle: '@stranger3' }, { requireApproval: false, repoPath: '/etc' });
-      const run2 = (await (await fetch(`${base}/api/handoffs/${outside.id}/run`, { method: 'POST' })).json()) as { run: HandoffRun };
+      const run2 = (await (
+        await fetch(`${base}/api/handoffs/${outside.id}/run`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${app.authToken}` },
+        })
+      ).json()) as { run: HandoffRun };
       expect(run2.run.workspaceDir).not.toBe('/etc');
       expect(run2.run.workspaceDir).toContain('handoff-workspaces');
       expect(run2.run.requiresApprovalReason).toContain('not inside your workspace roots');

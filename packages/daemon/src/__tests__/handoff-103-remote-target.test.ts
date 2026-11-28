@@ -60,12 +60,18 @@ describe('#103 remote targets never execute on the sender', { timeout: 30_000 },
       expect(record.output).toContain('another machine');
       expect(() => app.runner.approveRun(record.runId)).toThrow(/another machine/);
 
-      const res = await fetch(`${base}/api/handoffs/${item.id}/run`, { method: 'POST' });
+      const res = await fetch(`${base}/api/handoffs/${item.id}/run`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(res.status).toBe(409);
       const body = (await res.json()) as { run: HandoffRun; remoteTarget: boolean };
       expect(body.remoteTarget).toBe(true);
       expect(body.run.runId).toBe(record.runId);
-      const approve = await fetch(`${base}/api/handoffs/${record.runId}/approve`, { method: 'POST' });
+      const approve = await fetch(`${base}/api/handoffs/${record.runId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(approve.status).toBe(409);
 
       await new Promise((r) => setTimeout(r, 100));

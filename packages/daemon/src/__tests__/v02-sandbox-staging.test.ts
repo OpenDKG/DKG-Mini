@@ -142,12 +142,16 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
 
     try {
       // 1. Health version 1.2.0 & sandbox policy
-      const healthRes = await fetch(`${baseUrl}/api/health`);
+      const healthRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { version: string };
       expect(health.version).toBe('1.2.0');
 
-      const policyRes = await fetch(`${baseUrl}/api/sandbox/policy`);
+      const policyRes = await fetch(`${baseUrl}/api/sandbox/policy`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(policyRes.status).toBe(200);
       const policy = (await policyRes.json()) as SandboxPolicy;
       expect(policy.forbiddenOperations).toContain('Remove-Item');
@@ -160,7 +164,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
 
       const uploadRes = await fetch(`${baseUrl}/api/staging/upload`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
         body: JSON.stringify({
           name: 'release-notes.md',
           mimeType: 'text/markdown',
@@ -177,7 +181,9 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       const expectedFilePath = path.join(dir, 'staging', `${expectedSha}.md`);
       expect(fs.existsSync(expectedFilePath)).toBe(true);
 
-      const listRes = await fetch(`${baseUrl}/api/staging`);
+      const listRes = await fetch(`${baseUrl}/api/staging`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(listRes.status).toBe(200);
       const listBody = (await listRes.json()) as { attachments: StagedAttachment[] };
       expect(listBody.attachments.map((a) => a.id)).toEqual([attachment.id]);
@@ -185,7 +191,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // Attach staged file to a WorkspaceItem
       const createItemRes = await fetch(`${baseUrl}/api/items`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
         body: JSON.stringify({
           mode: 'note',
           title: 'Note with attachment',
@@ -204,6 +210,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // Delete staged attachment -> removes DB record and file
       const delStageRes = await fetch(`${baseUrl}/api/staging/${attachment.id}`, {
         method: 'DELETE',
+        headers: { Authorization: `Bearer ${app.authToken}` },
       });
       expect(delStageRes.status).toBe(200);
       expect(fs.existsSync(expectedFilePath)).toBe(false);
@@ -211,7 +218,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // 3. Clipboard history 20-item ring cap + sensitivity filter
       const secretRes = await fetch(`${baseUrl}/api/clipboard/history`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
         body: JSON.stringify({
           text: ['ghp', '1234567890abcdefghijklmnopqr'].join('_'),
           source: 'clipboard',
@@ -224,7 +231,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       for (let i = 1; i <= 25; i++) {
         const res = await fetch(`${baseUrl}/api/clipboard/history`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
           body: JSON.stringify({ text: `Clipboard snippet #${i}`, source: 'ui' }),
         });
         expect(res.status).toBe(201);
@@ -232,12 +239,14 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // Consecutive identical text should deduplicate
       const dupRes = await fetch(`${baseUrl}/api/clipboard/history`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
         body: JSON.stringify({ text: 'Clipboard snippet #25', source: 'ui' }),
       });
       expect(dupRes.status).toBe(200);
 
-      const clipListRes = await fetch(`${baseUrl}/api/clipboard/history`);
+      const clipListRes = await fetch(`${baseUrl}/api/clipboard/history`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       const clipList = (await clipListRes.json()) as {
         entries: Array<{ text: string }>;
       };
@@ -247,9 +256,14 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
 
       const clipClearRes = await fetch(`${baseUrl}/api/clipboard/history`, {
         method: 'DELETE',
+        headers: { Authorization: `Bearer ${app.authToken}` },
       });
       expect(clipClearRes.status).toBe(200);
-      const clipAfterClear = (await (await fetch(`${baseUrl}/api/clipboard/history`)).json()) as {
+      const clipAfterClear = (await (
+        await fetch(`${baseUrl}/api/clipboard/history`, {
+          headers: { Authorization: `Bearer ${app.authToken}` },
+        })
+      ).json()) as {
         entries: unknown[];
       };
       expect(clipAfterClear.entries).toHaveLength(0);
@@ -257,7 +271,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // 4. Open Captures endpoint ensures Captures dir without spawning explorer in test env
       const capturesRes = await fetch(`${baseUrl}/api/tools/open-captures`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
         body: JSON.stringify({ open: false }),
       });
       expect(capturesRes.status).toBe(200);
@@ -337,6 +351,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // Clear @ana history
       const clearAnaRes = await fetch(`${baseUrl}/api/history/${encodeURIComponent('@ana')}`, {
         method: 'DELETE',
+        headers: { Authorization: `Bearer ${app.authToken}` },
       });
       expect(clearAnaRes.status).toBe(200);
       const clearAnaJson = (await clearAnaRes.json()) as { target: string; deletedCount: number };
@@ -348,7 +363,7 @@ describe('v0.2 Staging, Clipboard Ring, Captures, and Selective History Clear', 
       // Clear @owner/opencode history -> deletes handoff + handoff_runs + agent_logs, keeps note & @marko
       const clearAgentRes = await fetch(
         `${baseUrl}/api/history/${encodeURIComponent('@owner/opencode')}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', headers: { Authorization: `Bearer ${app.authToken}` } },
       );
       expect(clearAgentRes.status).toBe(200);
       const clearAgentJson = (await clearAgentRes.json()) as { deletedCount: number };
