@@ -169,6 +169,9 @@ const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
 const MAX_IP_REQUESTS_PER_WINDOW = 15;
 const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
 const MAX_OTP_ATTEMPTS = 5;
+// Across all codes of one address: past this, verification is locked until the window ends.
+const MAX_OTP_GUESSES_PER_EMAIL = 10;
+const OTP_GUESS_WINDOW_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_PEPPER_LENGTH = 32;
 // Only for `local_dev`, which is refused on the production host. Not a secret.
@@ -339,7 +342,7 @@ function otpCodeHash(pepper: string, challengeId: string, code: string): Promise
 /** Rate-limit keys never contain the email or IP address itself. */
 async function rateLimitBucket(
   pepper: string,
-  kind: 'ip' | 'email' | 'key_ip',
+  kind: 'ip' | 'email' | 'key_ip' | 'otp_fail',
   value: string
 ): Promise<string> {
   return `v2:${kind}:${await hmacSha256Hex(pepper, `rate-limit:${kind}:${value}`)}`;
@@ -803,8 +806,14 @@ async function handleOtpRequest(
   const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
   const effectiveDesiredHandle = existingHandle ?? normalizedDesiredHandle;
 
+  // One live code per address: a new code replaces the previous one in a single statement.
   await env.DB.prepare(
-    'INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
+    `INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+     ON CONFLICT(email_normalized) DO UPDATE SET
+       challenge_id = excluded.challenge_id, email = excluded.email, desired_handle = excluded.desired_handle,
+       display_name = excluded.display_name, code_hash = excluded.code_hash, attempts = 0,
+       expires_at = excluded.expires_at, created_at = excluded.created_at`
   )
     .bind(
       challengeId,
@@ -918,10 +927,22 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     );
   }
 
+  // Counted before the comparison, so parallel guesses cannot slip past the budget.
+  const guessBucket = await rateLimitBucket(pepper, 'otp_fail', challenge.email_normalized);
+  if (!(await consumeRateLimit(env.DB, guessBucket, MAX_OTP_GUESSES_PER_EMAIL, OTP_GUESS_WINDOW_MS, nowMs))) {
+    throw new HttpError(
+      429,
+      'Too many failed verification attempts for this address. Please try again in an hour.',
+      'OTP_ATTEMPTS_EXCEEDED'
+    );
+  }
+
   const candidateHash = await otpCodeHash(pepper, challenge.challenge_id, rawCode);
   if (!timingSafeEqual(candidateHash, challenge.code_hash)) {
     throw new HttpError(400, 'Invalid 6-digit verification code', 'INVALID_OTP');
   }
+  // Only failures count: a correct code clears the budget.
+  await env.DB.prepare('DELETE FROM rate_limits WHERE bucket = ?').bind(guessBucket).run();
 
   const nowIso = new Date(nowMs).toISOString();
   const explicitDisplayName =

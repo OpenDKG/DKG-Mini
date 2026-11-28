@@ -451,3 +451,103 @@ describe('#44 stored OTP codes cannot be recovered from the database', () => {
     expect(await response.json()).toMatchObject({ code: 'INVALID_OTP' });
   });
 });
+
+async function requestOtp(
+  harness: ReturnType<typeof mailEnv>,
+  email: string,
+  extra: Record<string, unknown> = {},
+  ip = '203.0.113.5'
+): Promise<{ challengeId: string; code: string }> {
+  const response = await harness.call(post('/v1/otp/request', { email, ...extra }, ip));
+  expect(response.status).toBe(200);
+  const { challengeId } = (await response.json()) as { challengeId: string };
+  return { challengeId, code: harness.sent.at(-1)!.code };
+}
+
+async function verifyOtp(
+  harness: ReturnType<typeof mailEnv>,
+  body: Record<string, unknown>
+): Promise<{ status: number; body: any }> {
+  const response = await harness.call(post('/v1/otp/verify', body));
+  return { status: response.status, body: await response.json() };
+}
+
+const wrong = (code: string) => (code === '123456' ? '654321' : '123456');
+
+describe('#32 one live code per address and a failed-attempt budget', () => {
+  it('cancels the older code when a new one is issued', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const first = await requestOtp(h, 'c@example.com');
+    const second = await requestOtp(h, 'c@example.com');
+    expect(db.count('otp_challenges')).toBe(1);
+
+    const byId = await verifyOtp(h, { challengeId: first.challengeId, code: first.code });
+    expect(byId).toMatchObject({ status: 400, body: { code: 'CHALLENGE_NOT_FOUND' } });
+    if (first.code !== second.code) {
+      expect((await verifyOtp(h, { email: 'c@example.com', code: first.code })).status).toBe(400);
+    }
+    expect((await verifyOtp(h, { challengeId: second.challengeId, code: second.code })).status).toBe(200);
+  });
+
+  it('keeps a single live code when requests for one address arrive together', async () => {
+    const db = new SqliteD1();
+    db.latencyMs = 3;
+    const h = mailEnv(db);
+    await Promise.all(Array.from({ length: 5 }, () => h.call(post('/v1/otp/request', { email: 'c@example.com' }))));
+    expect(db.count('otp_challenges')).toBe(1);
+  });
+
+  it('locks the address for an hour after 10 wrong guesses spread over several codes', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-28T10:00:00.000Z'));
+    const h = mailEnv(new SqliteD1());
+    for (let round = 0; round < 2; round++) {
+      const issued = await requestOtp(h, 'c@example.com');
+      for (let i = 0; i < 5; i++) {
+        const guess = await verifyOtp(h, { challengeId: issued.challengeId, code: wrong(issued.code) });
+        expect(guess.body.code).toBe('INVALID_OTP');
+      }
+    }
+    const third = await requestOtp(h, 'c@example.com');
+    const locked = await verifyOtp(h, { challengeId: third.challengeId, code: third.code });
+    expect(locked).toMatchObject({ status: 429, body: { code: 'OTP_ATTEMPTS_EXCEEDED' } });
+
+    // another address is unaffected
+    const other = await requestOtp(h, 'd@example.com');
+    expect((await verifyOtp(h, { challengeId: other.challengeId, code: other.code })).status).toBe(200);
+
+    vi.advanceTimersByTime(60 * 60 * 1000);
+    const later = await requestOtp(h, 'c@example.com');
+    expect((await verifyOtp(h, { challengeId: later.challengeId, code: later.code })).status).toBe(200);
+  });
+
+  it('clears the budget after a correct code', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    for (let round = 0; round < 3; round++) {
+      const issued = await requestOtp(h, 'c@example.com');
+      for (let i = 0; i < 4; i++) {
+        await verifyOtp(h, { challengeId: issued.challengeId, code: wrong(issued.code) });
+      }
+      expect((await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code })).status).toBe(200);
+    }
+    expect(db.rows("SELECT bucket FROM rate_limits WHERE bucket LIKE 'v2:otp_fail:%'")).toEqual([]);
+  });
+
+  it('migration 0003 keeps only the newest code per address in an existing database', () => {
+    const db = new SqliteD1(['migrations/0001_baseline.sql']);
+    const insert = db.sqlite.prepare(
+      "INSERT INTO otp_challenges (challenge_id, email_normalized, email, code_hash, expires_at, created_at) VALUES (?, ?, 'x', 'h', 'z', ?)"
+    );
+    insert.run('newest', 'a@x.test', '2026-11-28T10:00:02.000Z');
+    insert.run('oldest', 'a@x.test', '2026-11-28T10:00:01.000Z');
+    insert.run('only', 'b@x.test', '2026-11-28T09:00:00.000Z');
+    db.sqlite.exec(readWorkerSql('migrations/0003_one_live_otp.sql'));
+    expect(db.rows('SELECT challenge_id FROM otp_challenges ORDER BY challenge_id')).toEqual([
+      { challenge_id: 'newest' },
+      { challenge_id: 'only' },
+    ]);
+    expect(() => insert.run('again', 'b@x.test', 'now')).toThrow(/UNIQUE/);
+  });
+});
