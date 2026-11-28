@@ -40,6 +40,7 @@ import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
 import {
   AccessDeniedError,
   OriginPolicy,
+  isHttpsOrLoopbackUrl,
   isJsonContentType,
   isLoopbackHostname,
 } from './access-control.js';
@@ -112,6 +113,20 @@ const PairingCompleteSchema = z.object({
   deviceName: z.string().trim().max(64).optional(),
 });
 
+/**
+ * Service URLs set through the API (#21): https, or http on loopback only. A remote http
+ * endpoint can still be configured by the machine owner in .env (DKG_API_URL, OPENCODE_URL,
+ * OLLAMA_HOST), which an API caller cannot change.
+ */
+function serviceUrl(field: string) {
+  return z
+    .string()
+    .url()
+    .refine((v) => isHttpsOrLoopbackUrl(v), {
+      message: `${field} must use https, or http on this machine (127.0.0.1/localhost/::1)`,
+    });
+}
+
 /** Minimum accepted by the settings API (#14). The shared crypto layer itself needs >= 8. */
 export const MIN_TEAM_PASSPHRASE_LENGTH = 12;
 const KNOWN_TEAM_PASSPHRASES = new Set(
@@ -135,8 +150,8 @@ const UpdateSettingsSchema = z.object({
   aiProvider: z
     .enum(['auto', 'opencode', 'openrouter', 'anthropic', 'gemini', 'ollama', 'heuristic'])
     .optional(),
-  opencodeUrl: z.string().url().optional(),
-  ollamaHost: z.string().url().optional(),
+  opencodeUrl: serviceUrl('opencodeUrl').optional(),
+  ollamaHost: serviceUrl('ollamaHost').optional(),
   ollamaModel: z.string().min(1).optional(),
   aiProviderApiKey: z.string().max(512).optional(),
   teamSwmPassphrase: z
@@ -147,7 +162,7 @@ const UpdateSettingsSchema = z.object({
       if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
     })
     .optional(),
-  dkgApiUrl: z.string().url().optional(),
+  dkgApiUrl: serviceUrl('dkgApiUrl').optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
   guardMode: GuardModeSchema.optional(),

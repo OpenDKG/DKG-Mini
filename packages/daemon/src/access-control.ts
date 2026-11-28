@@ -172,3 +172,17 @@ export function isJsonContentType(contentType: string | undefined): boolean {
   const mime = contentType.split(';')[0]!.trim().toLowerCase();
   return mime === 'application/json' || /^application\/[a-z0-9.+-]+\+json$/.test(mime);
 }
+
+/**
+ * Service URLs that receive credentials or user content (#21): https anywhere, or plain http
+ * only on a loopback host. Plain http to another machine would send tokens in clear text.
+ */
+export function isHttpsOrLoopbackUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'https:') return true;
+    return u.protocol === 'http:' && isLoopbackHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}

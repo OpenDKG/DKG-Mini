@@ -1,5 +1,6 @@
 import type { WorkspaceItem } from '@dkg-mini/shared';
 import type { DaemonStore } from './db.js';
+import { isHttpsOrLoopbackUrl } from './access-control.js';
 import { LocalSecretVault } from './vault.js';
 
 export const DEFAULT_DKG_WIKI_URL = 'http://127.0.0.1:3929';
@@ -7,6 +8,8 @@ export const DKG_WIKI_REPO_URL = 'https://github.com/OpenDKG/DKG-Wiki';
 
 const SETTING_WIKI_URL = 'dkgWikiUrl';
 const SETTING_WIKI_TOKEN_ENC = 'dkgWikiTokenEnc';
+/** Origin the stored token was saved for; the token is never sent anywhere else (#21). */
+const SETTING_WIKI_TOKEN_ORIGIN = 'dkgWikiTokenOrigin';
 
 export interface DkgWikiStatus {
   url: string;
@@ -57,7 +60,18 @@ function validateWikiHttpUrl(rawUrl: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`DKG-Wiki URL must use http or https protocol: "${rawUrl}"`);
   }
+  if (!isHttpsOrLoopbackUrl(parsed.toString())) {
+    throw new Error(`Invalid DKG-Wiki URL: use https, or http only on this machine: "${rawUrl}"`);
+  }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
 }
 
 function formatItemBodyForWiki(item: WorkspaceItem): string {
@@ -114,12 +128,20 @@ export class DkgWikiBridge {
   }
 
   public hasToken(): boolean {
-    return Boolean(this.store.getSetting(SETTING_WIKI_TOKEN_ENC));
+    return this.resolveToken() !== undefined;
   }
 
   private resolveToken(): string | undefined {
     const encrypted = this.store.getSetting(SETTING_WIKI_TOKEN_ENC);
     if (!encrypted) return undefined;
+    const currentOrigin = originOf(this.getConfiguredUrl());
+    const boundOrigin = this.store.getSetting(SETTING_WIKI_TOKEN_ORIGIN);
+    if (!boundOrigin) {
+      // Token saved by an older build: bind it to the URL it is used with now.
+      if (currentOrigin) this.store.setSetting(SETTING_WIKI_TOKEN_ORIGIN, currentOrigin);
+    } else if (boundOrigin !== currentOrigin) {
+      return undefined;
+    }
     try {
       const decrypted = this.vault.decrypt(encrypted).trim();
       return decrypted || undefined;
@@ -179,20 +201,33 @@ export class DkgWikiBridge {
     }
   }
 
+  private clearToken(): void {
+    this.store.deleteSetting(SETTING_WIKI_TOKEN_ENC);
+    this.store.deleteSetting(SETTING_WIKI_TOKEN_ORIGIN);
+  }
+
   public async updateSettings(input: UpdateDkgWikiSettingsInput): Promise<DkgWikiStatus> {
     if (input.url !== undefined) {
+      const before = originOf(this.getConfiguredUrl());
       const cleanUrl = validateWikiHttpUrl(input.url);
       this.store.setSetting(SETTING_WIKI_URL, cleanUrl);
+      // A token belongs to the server it was issued by. Repointing the URL drops it
+      // unless a new token comes with the same request (#21).
+      if (originOf(cleanUrl) !== before && input.token === undefined) {
+        this.clearToken();
+      }
     }
 
     if (input.clearToken) {
-      this.store.deleteSetting(SETTING_WIKI_TOKEN_ENC);
+      this.clearToken();
     } else if (input.token !== undefined) {
       const trimmed = input.token.trim();
       if (trimmed) {
         this.store.setSetting(SETTING_WIKI_TOKEN_ENC, this.vault.encrypt(trimmed));
+        const origin = originOf(this.getConfiguredUrl());
+        if (origin) this.store.setSetting(SETTING_WIKI_TOKEN_ORIGIN, origin);
       } else {
-        this.store.deleteSetting(SETTING_WIKI_TOKEN_ENC);
+        this.clearToken();
       }
     }
 
