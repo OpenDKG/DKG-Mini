@@ -331,6 +331,11 @@ function requirePepper(env: AuthWorkerEnv, hostname: string): string {
   throw new HttpError(503, 'The authentication service is not fully configured yet', 'AUTH_UNCONFIGURED');
 }
 
+/** Keyed with the pepper, so a database copy alone cannot be searched for the 6-digit code. */
+function otpCodeHash(pepper: string, challengeId: string, code: string): Promise<string> {
+  return hmacSha256Hex(pepper, `otp:v2:${challengeId}:${code}`);
+}
+
 /** Rate-limit keys never contain the email or IP address itself. */
 async function rateLimitBucket(
   pepper: string,
@@ -792,8 +797,8 @@ async function handleOtpRequest(
   }
 
   const code = generateSixDigitCode();
-  const codeHash = await sha256Hex(code);
   const challengeId = crypto.randomUUID();
+  const codeHash = await otpCodeHash(pepper, challengeId, code);
   const createdAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
   const effectiveDesiredHandle = existingHandle ?? normalizedDesiredHandle;
@@ -882,6 +887,7 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     throw new HttpError(400, 'Verification challenge does not match email address', 'CHALLENGE_EMAIL_MISMATCH');
   }
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
   if (Date.parse(challenge.expires_at) <= nowMs) {
     await env.DB.prepare('DELETE FROM otp_challenges WHERE challenge_id = ?')
@@ -912,7 +918,7 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     );
   }
 
-  const candidateHash = await sha256Hex(rawCode);
+  const candidateHash = await otpCodeHash(pepper, challenge.challenge_id, rawCode);
   if (!timingSafeEqual(candidateHash, challenge.code_hash)) {
     throw new HttpError(400, 'Invalid 6-digit verification code', 'INVALID_OTP');
   }

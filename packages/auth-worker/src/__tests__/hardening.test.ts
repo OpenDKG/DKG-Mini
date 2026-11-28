@@ -412,3 +412,42 @@ describe('#41 retention', () => {
     expect(db.rows('SELECT bucket FROM rate_limits')).toEqual([{ bucket: 'v2:ip:abc' }]);
   });
 });
+
+describe('#44 stored OTP codes cannot be recovered from the database', () => {
+  async function sha256(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  const storedHash = (db: SqliteD1) =>
+    db.rows<{ code_hash: string }>('SELECT code_hash FROM otp_challenges')[0]!.code_hash;
+
+  it('does not store the unsalted SHA-256 of the code, and the code still verifies', async () => {
+    const db = new SqliteD1();
+    const { sent, call } = mailEnv(db);
+    const requested = (await (await call(post('/v1/otp/request', { email: 'h@example.com' }))).json()) as {
+      challengeId: string;
+    };
+    const stored = storedHash(db);
+    expect(stored).not.toBe(await sha256(sent[0]!.code));
+    // Bound to the challenge: the same code under another challenge hashes differently.
+    expect(stored).not.toBe(await sha256(`${requested.challengeId}:${sent[0]!.code}`));
+    const verified = await call(
+      post('/v1/otp/verify', { challengeId: requested.challengeId, code: sent[0]!.code })
+    );
+    expect(verified.status).toBe(200);
+  });
+
+  it('cannot verify a stored code under a different pepper', async () => {
+    const db = new SqliteD1();
+    const first = mailEnv(db);
+    const requested = (await (await first.call(post('/v1/otp/request', { email: 'h@example.com' }))).json()) as {
+      challengeId: string;
+    };
+    const other = mailEnv(db, { AUTH_PEPPER: `${TEST_PEPPER}-other` });
+    const response = await other.call(
+      post('/v1/otp/verify', { challengeId: requested.challengeId, code: first.sent[0]!.code })
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: 'INVALID_OTP' });
+  });
+});
