@@ -42,7 +42,8 @@ export function spawnDaemon(options: {
     DAEMON_PORT: '0',
     ...options.env,
   };
-  const child = spawn(process.execPath, ['--import', tsxLoader, entry], {
+  // Same source condition as vitest.config.ts and `pnpm dev`, so a clean checkout needs no build.
+  const child = spawn(process.execPath, ['--conditions=@dkg-mini/source', '--import', tsxLoader, entry], {
     cwd: options.cwd,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
