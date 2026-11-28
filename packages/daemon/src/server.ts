@@ -329,6 +329,14 @@ class HttpError extends Error {
   }
 }
 
+/** Handles are identity keys: reject whitespace and symbols that break handles/invites. */
+function assertValidHandle(handle: string | undefined, field = 'handle'): void {
+  if (handle === undefined) return;
+  if (!/^@?[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9._-]+)*$/.test(handle)) {
+    throw new HttpError(400, `Invalid ${field}`);
+  }
+}
+
 /** CORS headers for an Origin that already passed OriginPolicy. Never reflects an unchecked Origin. */
 function setCorsHeaders(res: ServerResponse, allowedOrigin: string): void {
   res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
@@ -395,6 +403,9 @@ async function readJsonBody(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalSize += buf.length;
     if (totalSize > maxBytes) {
+      // Drain what the client is still sending; the request-level handler closes the
+      // connection so the next keep-alive request cannot receive a reset (#413).
+      req.resume();
       throw new HttpError(413, 'Request payload too large');
     }
     chunks.push(buf);
@@ -984,7 +995,15 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const limitRaw = url.searchParams.get('limit');
         const mode = modeRaw ? WorkspaceModeSchema.parse(modeRaw) : undefined;
         const status = statusRaw ? ItemStatusSchema.parse(statusRaw) : undefined;
-        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+        let limit: number | undefined;
+        if (limitRaw !== null && limitRaw !== '') {
+          if (!/^\d+$/.test(limitRaw)) throw new HttpError(400, 'Invalid limit parameter');
+          const parsedLimit = Number(limitRaw);
+          if (!Number.isSafeInteger(parsedLimit) || parsedLimit <= 0) {
+            throw new HttpError(400, 'Invalid limit parameter');
+          }
+          limit = parsedLimit;
+        }
         const items = store.listItems({ mode, status, q, limit });
         sendJson(res, 200, { items });
         return;
@@ -1376,6 +1395,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'PUT' && pathname === '/api/identity/self') {
         const rawBody = await readJsonBody(req);
         const input = UpdateSelfSchema.parse(rawBody);
+        assertValidHandle(input.handle);
         const self = store.updateSelfIdentity(input);
         const agents = store.listLocalAgents();
         broadcast({ type: 'identity_updated', self });
@@ -1390,7 +1410,26 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/identity/agents') {
         const rawBody = await readJsonBody(req);
         const input = RegisterAgentRequestSchema.parse(rawBody);
-        const agent = store.registerLocalAgent(input);
+        assertValidHandle(input.handle);
+        const duplicate = store
+          .listLocalAgents()
+          .find(
+            (existingAgent) =>
+              existingAgent.handle.toLowerCase() === input.handle.trim().toLowerCase(),
+          );
+        if (duplicate) {
+          throw new HttpError(409, `Local agent ${input.handle} already exists`);
+        }
+        let agent: ReturnType<typeof store.registerLocalAgent>;
+        try {
+          agent = store.registerLocalAgent(input);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (/unique|constraint|already exists|duplicate/i.test(message)) {
+            throw new HttpError(409, `Local agent ${input.handle} already exists`);
+          }
+          throw err;
+        }
         broadcast({ type: 'identity_updated', self: store.getSelfIdentity() });
         sendJson(res, 201, {
           agent,
@@ -1420,7 +1459,25 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/contacts') {
         const rawBody = await readJsonBody(req);
         const input = AddContactRequestSchema.parse(rawBody);
-        const contact = store.addContact(input);
+        const duplicate = store
+          .listContacts()
+          .find(
+            (existingContact) =>
+              existingContact.handle.toLowerCase() === input.handle.trim().toLowerCase(),
+          );
+        if (duplicate) {
+          throw new HttpError(409, `Contact ${input.handle} already exists`);
+        }
+        let contact: ReturnType<typeof store.addContact>;
+        try {
+          contact = store.addContact(input);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (/unique|constraint|already exists|duplicate/i.test(message)) {
+            throw new HttpError(409, `Contact ${input.handle} already exists`);
+          }
+          throw err;
+        }
         sendJson(res, 201, {
           contact,
           inviteCard: encodeInviteCard(contact),
@@ -2054,7 +2111,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'PATCH' && pathname === '/api/wiki/settings') {
         const rawBody = await readJsonBody(req);
         const input = UpdateWikiSettingsSchema.parse(rawBody);
-        const status = await wikiBridge.updateSettings(input);
+        let status: Awaited<ReturnType<DkgWikiBridge['updateSettings']>>;
+        try {
+          status = await wikiBridge.updateSettings(input);
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          if (/DKG-Wiki URL|must use http or https/i.test(message)) {
+            throw new HttpError(400, message);
+          }
+          throw err;
+        }
         sendJson(res, 200, status);
         return;
       }
@@ -2111,6 +2178,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
       if (err instanceof HttpError) {
+        if (err.status === 413) {
+          // A keep-alive client may still be sending chunks after the size check rejects
+          // the body. Drain them and close the connection instead of resetting its next
+          // request on the same socket (#413).
+          req.resume();
+          res.setHeader('Connection', 'close');
+        }
         sendJson(res, err.status, { error: err.message });
         return;
       }
@@ -2124,6 +2198,10 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
       if (err instanceof StagingValidationError) {
         sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err instanceof URIError) {
+        sendJson(res, 400, { error: 'Malformed URL encoding' });
         return;
       }
       if (err instanceof z.ZodError) {

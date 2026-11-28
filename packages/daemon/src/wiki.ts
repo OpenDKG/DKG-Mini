@@ -50,20 +50,46 @@ export interface DkgWikiBridgeOptions {
   vault?: LocalSecretVault;
 }
 
+/**
+ * Thrown by {@link validateWikiHttpUrl} when a user-supplied DKG-Wiki URL is
+ * rejected. Carries `status`/`statusCode` = 400 so the HTTP layer can map this
+ * to a `400 Bad Request` (rather than a generic `500`) without needing to
+ * import the server's `HttpError` into this module (which would create an
+ * import cycle: server.ts -> wiki.ts).
+ */
+export class WikiUrlValidationError extends Error {
+  public readonly status: number = 400;
+  public readonly statusCode: number = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WikiUrlValidationError';
+  }
+}
+
 function validateWikiHttpUrl(rawUrl: string): string {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    throw new Error(`Invalid DKG-Wiki URL: "${rawUrl}"`);
+    throw new WikiUrlValidationError(`Invalid DKG-Wiki URL: "${rawUrl}"`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`DKG-Wiki URL must use http or https protocol: "${rawUrl}"`);
+    throw new WikiUrlValidationError(`DKG-Wiki URL must use http or https protocol: "${rawUrl}"`);
   }
   if (!isHttpsOrLoopbackUrl(parsed.toString())) {
-    throw new Error(`Invalid DKG-Wiki URL: use https, or http only on this machine: "${rawUrl}"`);
+    throw new WikiUrlValidationError(
+      `Invalid DKG-Wiki URL: use https, or http only on this machine: "${rawUrl}"`,
+    );
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+export function isWikiUrlValidationError(err: unknown): err is WikiUrlValidationError {
+  return (
+    err instanceof WikiUrlValidationError ||
+    (err instanceof Error && err.name === 'WikiUrlValidationError')
+  );
 }
 
 function originOf(url: string): string | null {
