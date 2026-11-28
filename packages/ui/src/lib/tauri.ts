@@ -146,36 +146,43 @@ export async function setTauriPillSize(width: number, height: number): Promise<v
   }
 }
 
-export interface CaptureScreenRegion {
+/** A selection in 0..1 units of the monitor the overlay covers (see lib/capture.ts). */
+export interface NativeCaptureRegion {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-export interface TauriCaptureScreenResult {
-  path: string;
+export interface TauriCaptureResult {
+  /** File name inside the shared Captures folder. No pixels cross the IPC boundary. */
   fileName: string;
-  base64Png: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
 }
 
-export async function captureTauriScreenPng(
-  region?: CaptureScreenRegion,
-): Promise<TauriCaptureScreenResult | null> {
+/**
+ * Takes a native screenshot of the monitor the window is on (optionally one
+ * region of it) and writes it straight into Captures/. Returns null when this
+ * platform has no native backend yet, so the caller can use getDisplayMedia.
+ * `keepHidden` leaves the window hidden afterwards (the caller switches mode).
+ */
+export async function captureTauriScreen(
+  region?: NativeCaptureRegion,
+  keepHidden = false,
+): Promise<TauriCaptureResult | null> {
   if (!isTauriRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const res = await invoke<{ path: string; file_name: string; base64_png: string }>(
-      'capture_screen_png',
-      { region: region ?? null },
+    const res = await invoke<{ file_name: string; width: number; height: number; size_bytes: number }>(
+      'capture_screen',
+      { region: region ?? null, keepHidden },
     );
-    return {
-      path: res.path,
-      fileName: res.file_name,
-      base64Png: res.base64_png,
-    };
-  } catch {
-    return null;
+    return { fileName: res.file_name, width: res.width, height: res.height, sizeBytes: res.size_bytes };
+  } catch (err) {
+    if (String(err).includes('USE_WEBVIEW_CAPTURE')) return null;
+    throw err instanceof Error ? err : new Error(String(err));
   }
 }
 

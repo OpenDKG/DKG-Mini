@@ -24,19 +24,13 @@ const EXPANDED_HEIGHT: f64 = 696.0;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
 const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 160.0;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CaptureRegion {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Result of a native screenshot: the file is already in Captures/, so only its name crosses IPC (#60).
+#[derive(Debug, Clone, Serialize)]
 struct CaptureScreenResult {
-    path: String,
     file_name: String,
-    base64_png: String,
+    width: u32,
+    height: u32,
+    size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1134,123 +1128,103 @@ fn write_clipboard_text(app: tauri::AppHandle, text: String) -> Result<(), Strin
         .map_err(|e| format!("Failed to write clipboard text: {e}"))
 }
 
-#[cfg(target_os = "windows")]
-fn encode_base64(data: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
-        out.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            CHARS[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            CHARS[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+/// Captures folder shared with the daemon (`<data dir>/Captures`).
+/// Bridge until `crate::paths::captures_dir` lands with the bundled-daemon work (#54/#55).
+fn captures_dir(_app: &tauri::AppHandle) -> PathBuf {
+    resolve_captures_dir(None)
 }
 
-/// Captures a PNG screenshot (full active monitor or cropped logical/physical region) and saves it to Captures/.
-#[tauri::command]
-fn capture_screen_png(
-    window: WebviewWindow,
-    region: Option<CaptureRegion>,
-) -> Result<CaptureScreenResult, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let monitor = active_monitor(&window)?
-            .ok_or_else(|| "USE_WEBVIEW_CAPTURE".to_string())?;
-        let mon_pos = monitor.position();
-        let mon_size = monitor.size();
-        let scale = monitor.scale_factor();
-
-        let (cap_x, cap_y, cap_w, cap_h) = if let Some(r) = region {
-            let rx = mon_pos.x + (r.x as f64 * scale).round() as i32;
-            let ry = mon_pos.y + (r.y as f64 * scale).round() as i32;
-            let rw = ((r.width.max(8) as f64) * scale).round() as i32;
-            let rh = ((r.height.max(8) as f64) * scale).round() as i32;
-            (rx, ry, rw.max(8), rh.max(8))
+/// Reserves a fresh `screenshot-<ms>[-n].png` in `dir` without replacing an existing file.
+fn reserve_capture_file(dir: &std::path::Path) -> Result<(String, PathBuf), String> {
+    let ts = now_epoch_ms();
+    for n in 1..1000u32 {
+        let file_name = if n == 1 {
+            format!("screenshot-{ts}.png")
         } else {
-            (
-                mon_pos.x,
-                mon_pos.y,
-                (mon_size.width as i32).max(32),
-                (mon_size.height as i32).max(32),
-            )
+            format!("screenshot-{ts}-{n}.png")
         };
-
-        let captures_dir = resolve_captures_dir(None);
-        std::fs::create_dir_all(&captures_dir)
-            .map_err(|e| format!("Failed to prepare Captures directory: {e}"))?;
-
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let file_name = format!("screenshot-{ts}.png");
-        let out_path = captures_dir.join(&file_name);
-        let out_str = out_path.to_string_lossy().to_string();
-
-        let was_visible = window.is_visible().unwrap_or(true);
-        if was_visible {
-            let _ = window.hide();
-            std::thread::sleep(std::time::Duration::from_millis(140));
-        }
-
-        let ps_script = concat!(
-            "Add-Type -AssemblyName System.Drawing; ",
-            "$x = [int]$env:DKG_CAP_X; $y = [int]$env:DKG_CAP_Y; ",
-            "$w = [int]$env:DKG_CAP_W; $h = [int]$env:DKG_CAP_H; ",
-            "$bmp = New-Object System.Drawing.Bitmap($w, $h); ",
-            "$g = [System.Drawing.Graphics]::FromImage($bmp); ",
-            "$g.CopyFromScreen($x, $y, 0, 0, $bmp.Size); ",
-            "$bmp.Save($env:DKG_CAP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); ",
-            "$g.Dispose(); $bmp.Dispose()"
-        );
-
-        let status = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .env("DKG_CAP_X", cap_x.to_string())
-            .env("DKG_CAP_Y", cap_y.to_string())
-            .env("DKG_CAP_W", cap_w.to_string())
-            .env("DKG_CAP_H", cap_h.to_string())
-            .env("DKG_CAP_OUT", &out_str)
-            .status();
-
-        if was_visible {
-            let _ = window.show();
-        }
-
-        match status {
-            Ok(s) if s.success() => {
-                let bytes = std::fs::read(&out_path)
-                    .map_err(|e| format!("Failed to read captured PNG: {e}"))?;
-                Ok(CaptureScreenResult {
-                    path: out_str,
-                    file_name,
-                    base64_png: encode_base64(&bytes),
-                })
-            }
-            _ => Err("USE_WEBVIEW_CAPTURE".to_string()),
+        let path = dir.join(&file_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok((file_name, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create capture file: {e}")),
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (window, region);
-        Err("USE_WEBVIEW_CAPTURE".to_string())
+    Err("No free capture file name".to_string())
+}
+
+/// Takes a native screenshot of the window's monitor (or `region` of it, in
+/// monitor fractions) and writes the PNG into Captures/.
+///
+/// Async, so Tauri runs it on its async runtime instead of the main thread;
+/// the blocking OS capture runs in `spawn_blocking` (#60). Returns
+/// `USE_WEBVIEW_CAPTURE` when this OS has no native backend or it failed, so
+/// the UI can fall back to `getDisplayMedia`. With `keep_hidden` the window
+/// stays hidden on success because the caller is about to change its mode.
+#[tauri::command]
+async fn capture_screen(
+    window: WebviewWindow,
+    region: Option<platform::capture::NormalizedRegion>,
+    keep_hidden: Option<bool>,
+) -> Result<CaptureScreenResult, String> {
+    use platform::capture::{capture_png, region_to_rect, CaptureError, PhysRect};
+
+    if !platform::capture::SUPPORTED {
+        return Err("USE_WEBVIEW_CAPTURE".to_string());
+    }
+    let monitor = active_monitor(&window)?.ok_or_else(|| "USE_WEBVIEW_CAPTURE".to_string())?;
+    let mon_rect = PhysRect {
+        x: monitor.position().x,
+        y: monitor.position().y,
+        width: monitor.size().width,
+        height: monitor.size().height,
+    };
+    let rect = region_to_rect(region.as_ref(), mon_rect);
+
+    let dir = captures_dir(window.app_handle());
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to prepare Captures directory: {e}"))?;
+    let (file_name, out_path) = reserve_capture_file(&dir)?;
+
+    let was_visible = window.is_visible().unwrap_or(true);
+    if was_visible {
+        let _ = window.hide();
+    }
+    let job_path = out_path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        // Give the compositor time to drop the hidden window from the screen.
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        capture_png(rect, &job_path)
+    })
+    .await
+    .map_err(|e| CaptureError::Failed(format!("capture task failed: {e}")))
+    .and_then(|r| r);
+
+    match result {
+        Ok(()) => {
+            if was_visible && !keep_hidden.unwrap_or(false) {
+                let _ = window.show();
+            }
+            let size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            Ok(CaptureScreenResult {
+                file_name,
+                width: rect.width,
+                height: rect.height,
+                size_bytes,
+            })
+        }
+        Err(err) => {
+            if was_visible {
+                let _ = window.show();
+            }
+            let _ = std::fs::remove_file(&out_path);
+            eprintln!("[dkg-mini] {err}");
+            Err("USE_WEBVIEW_CAPTURE".to_string())
+        }
     }
 }
 
@@ -1475,7 +1449,7 @@ pub fn run() {
             hide_to_tray,
             read_clipboard_text,
             write_clipboard_text,
-            capture_screen_png,
+            capture_screen,
             open_captures_folder,
             notify_user
         ])

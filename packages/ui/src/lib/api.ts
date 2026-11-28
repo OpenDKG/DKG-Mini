@@ -371,7 +371,7 @@ export async function buildWsUrl(): Promise<string> {
   return `${proto}//${window.location.host}/ws${query}`;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const { url, token } = await buildUrl(path);
   const headers = new Headers(init?.headers);
   if (!headers.has('Content-Type') && init?.body) {
@@ -735,23 +735,6 @@ export const daemonApi = {
     apiFetch<{ path: string; opened: boolean }>('/api/tools/open-captures', {
       method: 'POST',
       body: JSON.stringify({ open }),
-    }),
-
-  saveCapture: (payload: {
-    name: string;
-    kind: 'screenshot' | 'recording';
-    mimeType: string;
-    base64Data: string;
-    stageToDropShelf?: boolean;
-  }) =>
-    apiFetch<{
-      path: string;
-      fileName: string;
-      sizeBytes: number;
-      attachment?: StagedAttachment;
-    }>('/api/tools/save-capture', {
-      method: 'POST',
-      body: JSON.stringify(payload),
     }),
 
   // v0.5 Umanitek Blackbox Guard

@@ -68,6 +68,17 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { connectDaemonWs, daemonApi, type UpdateStatusResponse, type WikiPromoteResponse } from './lib/api';
+import {
+  captureDisplayFramePng,
+  captureFileStamp,
+  createRecordingSink,
+  downloadBlob,
+  registerNativeCapture,
+  uploadCaptureBlob,
+  type NormalizedRegion,
+  type RecordingSink,
+  type RecordingSinkResult,
+} from './lib/capture';
 import { cn } from './lib/cn';
 import {
   isSoundMuted,
@@ -82,7 +93,7 @@ import {
   stopReminderAlarmLoop,
 } from './lib/sound';
 import {
-  captureTauriScreenPng,
+  captureTauriScreen,
   getTauriWindowAnchorState,
   hideTauriToTray,
   isCursorInsideTauriWindow,
@@ -99,7 +110,6 @@ import {
   setTauriWindowMode,
   snapTauriAfterDrag,
   startTauriWindowDrag,
-  writeTauriClipboardText,
   type DockSide,
 } from './lib/tauri';
 import {
@@ -157,21 +167,6 @@ const SettingsModal = lazy(() =>
 const AboutModal = lazy(() =>
   import('./components/workspace/AboutModal').then((m) => ({ default: m.AboutModal })),
 );
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => {
-      reject(reader.error ?? new Error('Failed to read recording blob'));
-    };
-    reader.readAsDataURL(blob);
-  });
-}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -294,7 +289,7 @@ export function App() {
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recChunksRef = useRef<Blob[]>([]);
+  const recordingSinkRef = useRef<RecordingSink | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
   const lastTauriDockSideRef = useRef<DockSide>(dockSide);
@@ -1215,113 +1210,38 @@ export function App() {
     showBanner('Captures folder available in desktop/daemon runtime.');
   }, [daemonOnline, showBanner]);
 
-  const captureWebDisplayFrame = useCallback(
-    async (region?: { x: number; y: number; width: number; height: number }): Promise<string | null> => {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
-        return null;
-      }
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: false,
-      });
-      try {
-        const video = document.createElement('video');
-        video.srcObject = stream;
-        video.muted = true;
-        await video.play();
-        await new Promise((r) => setTimeout(r, 120));
-
-        const vw = video.videoWidth || window.innerWidth;
-        const vh = video.videoHeight || window.innerHeight;
-        const canvas = document.createElement('canvas');
-
-        if (region && region.width >= 4 && region.height >= 4) {
-          const scaleX = vw / Math.max(1, window.innerWidth);
-          const scaleY = vh / Math.max(1, window.innerHeight);
-          const sx = Math.max(0, Math.round(region.x * scaleX));
-          const sy = Math.max(0, Math.round(region.y * scaleY));
-          const sw = Math.max(1, Math.min(vw - sx, Math.round(region.width * scaleX)));
-          const sh = Math.max(1, Math.min(vh - sy, Math.round(region.height * scaleY)));
-          canvas.width = sw;
-          canvas.height = sh;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
-        } else {
-          canvas.width = vw;
-          canvas.height = vh;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(video, 0, 0, vw, vh);
-        }
-        const dataUrl = canvas.toDataURL('image/png');
-        return dataUrl.split(',')[1] ?? null;
-      } finally {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-    },
-    [],
-  );
-
-  const persistCapturedAsset = useCallback(
-    async (
-      kind: 'screenshot' | 'recording',
-      mimeType: string,
-      base64Data: string,
-      fileNameHint?: string,
-    ) => {
-      const ext = kind === 'screenshot' ? 'png' : 'webm';
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const name = fileNameHint ?? `dkg-${kind}-${stamp}.${ext}`;
+  const saveScreenshotBlob = useCallback(
+    async (blob: Blob): Promise<void> => {
+      const name = `dkg-screenshot-${captureFileStamp()}.png`;
       if (daemonOnline) {
-        const res = await daemonApi.saveCapture({
+        const res = await uploadCaptureBlob(blob, {
           name,
-          kind,
-          mimeType,
-          base64Data,
-          stageToDropShelf: kind === 'screenshot',
+          kind: 'screenshot',
+          mimeType: 'image/png',
+          stageToDropShelf: true,
         });
         if (res.attachment) {
-          setStagedAttachments((prev) => [
-            res.attachment!,
-            ...prev.filter((a) => a.id !== res.attachment!.id),
-          ]);
+          const att = res.attachment;
+          setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         }
-        void writeTauriClipboardText(res.path);
-        if (kind === 'screenshot') {
-          const opened = await openTauriCapturesFolder(res.path);
-          if (!opened && daemonOnline) {
-            void daemonApi.openCaptures(true).catch(() => {});
-          }
-        }
-        showBanner(`Saved ${res.fileName} to Captures/`);
+        showBanner(`Screenshot saved to Captures: ${res.fileName}`);
         return;
       }
-      const bin = atob(base64Data);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showBanner('Captured media downloaded.');
+      downloadBlob(blob, name);
+      showBanner('Screenshot downloaded.');
     },
     [daemonOnline, showBanner],
   );
 
-  const stageNativeScreenshot = useCallback(
-    (fileName: string, base64Png: string) => {
-      if (!daemonOnline || !base64Png) return;
-      void daemonApi
-        .uploadStaging({
-          name: fileName,
-          mimeType: 'image/png',
-          base64Data: base64Png,
-          exifStripped: false,
-        })
-        .then((att) => {
-          setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+  // The shell already wrote the file into the shared Captures folder; the daemon
+  // only adds a Drop Shelf entry that points at it (no second copy, #60).
+  const registerNativeScreenshot = useCallback(
+    (fileName: string) => {
+      if (!daemonOnline) return;
+      void registerNativeCapture(fileName, true)
+        .then((res) => {
+          const att = res.attachment;
+          if (att) setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         })
         .catch(() => {});
     },
@@ -1337,38 +1257,32 @@ export function App() {
         await new Promise((r) => setTimeout(r, 150));
       }
       if (isTauriRuntime()) {
-        const native = await captureTauriScreenPng();
-        if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
-          void writeTauriClipboardText(native.path);
-          void openTauriCapturesFolder(native.path).then((opened) => {
-            if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
-          });
-          stageNativeScreenshot(native.fileName, native.base64Png);
+        const native = await captureTauriScreen();
+        if (native) {
+          registerNativeScreenshot(native.fileName);
           flashMood('happy', 1500);
           playChimeIfAllowed(playSuccessChime);
-          showBanner(`Screenshot saved: ${native.fileName}`);
+          showBanner(`Screenshot saved to Captures: ${native.fileName}`);
           return;
         }
       }
-      const b64 = await captureWebDisplayFrame();
-      if (!b64) {
+      const blob = await captureDisplayFramePng();
+      if (!blob) {
         showBanner('Screen capture canceled or unavailable.');
         return;
       }
-      await persistCapturedAsset('screenshot', 'image/png', b64);
+      await saveScreenshotBlob(blob);
       flashMood('happy', 1500);
       playChimeIfAllowed(playSuccessChime);
     } catch (err) {
       showBanner(err instanceof Error ? err.message : 'Screenshot failed');
     }
   }, [
-    captureWebDisplayFrame,
-    daemonOnline,
     flashMood,
-    persistCapturedAsset,
     playChimeIfAllowed,
+    registerNativeScreenshot,
+    saveScreenshotBlob,
     showBanner,
-    stageNativeScreenshot,
     windowMode,
   ]);
 
@@ -1422,7 +1336,9 @@ export function App() {
     mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
     mediaStreamRef.current = null;
     mediaRecorderRef.current = null;
-    recChunksRef.current = [];
+    const orphanSink = recordingSinkRef.current;
+    recordingSinkRef.current = null;
+    if (orphanSink) void orphanSink.finish({ partial: true });
     setCapturePillMode('idle');
     setRecordingPaused(false);
     void restoreRecordingPrevMode();
@@ -1448,50 +1364,44 @@ export function App() {
   }, []);
 
   const handleCaptureRegion = useCallback(
-    async (region: { x: number; y: number; width: number; height: number }) => {
-      handleCancelAreaSelection();
-      await new Promise((r) => setTimeout(r, 160));
+    async (region: NormalizedRegion) => {
       try {
         if (isTauriRuntime()) {
-          const native = await captureTauriScreenPng({
-            x: Math.round(region.x),
-            y: Math.round(region.y),
-            width: Math.max(1, Math.round(region.width)),
-            height: Math.max(1, Math.round(region.height)),
-          });
-          if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
-            void writeTauriClipboardText(native.path);
-            void openTauriCapturesFolder(native.path).then((opened) => {
-              if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
-            });
-            stageNativeScreenshot(native.fileName, native.base64Png);
+          // Capture while the overlay still covers the selected monitor so the
+          // fractions map onto that monitor; the shell hides the window first
+          // and leaves it hidden until the mode is restored below.
+          const native = await captureTauriScreen(region, true);
+          if (native) {
+            handleCancelAreaSelection();
+            registerNativeScreenshot(native.fileName);
             flashMood('happy', 1500);
             playChimeIfAllowed(playSuccessChime);
-            showBanner(`Area screenshot saved: ${native.fileName}`);
+            showBanner(`Area screenshot saved to Captures: ${native.fileName}`);
             return;
           }
         }
-        const b64 = await captureWebDisplayFrame(region);
-        if (!b64) {
+        handleCancelAreaSelection();
+        await new Promise((r) => setTimeout(r, 160));
+        const blob = await captureDisplayFramePng(region);
+        if (!blob) {
           showBanner('Area capture canceled.');
           return;
         }
-        await persistCapturedAsset('screenshot', 'image/png', b64);
+        await saveScreenshotBlob(blob);
         flashMood('happy', 1500);
         playChimeIfAllowed(playSuccessChime);
       } catch (err) {
+        handleCancelAreaSelection();
         showBanner(err instanceof Error ? err.message : 'Area capture failed');
       }
     },
     [
-      captureWebDisplayFrame,
-      daemonOnline,
       flashMood,
       handleCancelAreaSelection,
-      persistCapturedAsset,
       playChimeIfAllowed,
+      registerNativeScreenshot,
+      saveScreenshotBlob,
       showBanner,
-      stageNativeScreenshot,
     ],
   );
 
@@ -1589,9 +1499,26 @@ export function App() {
         : { videoBitsPerSecond: 2_500_000 };
 
       const recorder = new MediaRecorder(activeStream, recorderOptions);
+      const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
+      // Chunks go to the daemon as they arrive (#57); at most
+      // MAX_PENDING_RECORDING_BYTES of unsaved video is kept in the webview.
+      const sink = await createRecordingSink(daemonOnline, {
+        name: `dkg-recording-${captureFileStamp()}.webm`,
+        mimeType: finalMimeType,
+        onOverLimit: (reason) => {
+          showBanner(
+            reason === 'local'
+              ? 'Recording stopped: memory limit reached without the daemon. Saving what was recorded.'
+              : 'Recording stopped: the daemon is not accepting data. Saving what was recorded.',
+            'warning',
+          );
+          handleStopScreenRecording();
+        },
+        onWarning: (message) => showBanner(message, 'warning'),
+      });
       mediaStreamRef.current = activeStream;
       mediaRecorderRef.current = recorder;
-      recChunksRef.current = [];
+      recordingSinkRef.current = sink;
       setRecordingDurationSec(0);
       setRecordingPaused(false);
 
@@ -1610,9 +1537,7 @@ export function App() {
       }, 1000);
 
       recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          recChunksRef.current.push(ev.data);
-        }
+        if (ev.data && ev.data.size > 0) sink.push(ev.data);
       };
 
       let endedTriggered = false;
@@ -1624,64 +1549,78 @@ export function App() {
         });
       });
 
-      recorder.onerror = () => {
+      const finishRecording = (partial: boolean) => {
         if (recTimerRef.current) {
           clearInterval(recTimerRef.current);
           recTimerRef.current = null;
         }
         activeStream.getTracks().forEach((t) => t.stop());
-        recChunksRef.current = [];
         mediaRecorderRef.current = null;
         mediaStreamRef.current = null;
+        if (recordingSinkRef.current === sink) recordingSinkRef.current = null;
         setCapturePillMode('idle');
         setRecordingPaused(false);
         void restoreRecordingPrevMode();
-        flashMood('error', 2000);
-        playChimeIfAllowed(playErrorChime);
-        showBanner('Screen recorder encountered a media encoding error.');
-      };
-
-      recorder.onstop = () => {
-        if (recTimerRef.current) {
-          clearInterval(recTimerRef.current);
-          recTimerRef.current = null;
-        }
-        activeStream.getTracks().forEach((t) => t.stop());
-        const chunks = recChunksRef.current;
-        recChunksRef.current = [];
-        const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
-        mediaRecorderRef.current = null;
-        mediaStreamRef.current = null;
-        setCapturePillMode('idle');
-        setRecordingPaused(false);
-        void restoreRecordingPrevMode();
-
-        if (chunks.length === 0) {
-          showBanner('Recording was empty - keep recording for at least 1 second.');
-          return;
-        }
-
-        void (async () => {
-          try {
-            const blob = new Blob(chunks, { type: finalMimeType });
-            const b64 = await blobToBase64(blob);
-            if (!b64) {
-              showBanner('Recording produced empty video data.');
-              return;
-            }
-            await persistCapturedAsset('recording', finalMimeType, b64);
-            flashMood('happy', 1600);
-            playChimeIfAllowed(playSuccessChime);
-          } catch (saveErr) {
+        void sink
+          .finish({ partial })
+          .then((result) => reportRecordingResult(result, partial))
+          .catch((saveErr) => {
             flashMood('error', 2000);
             playChimeIfAllowed(playErrorChime);
             showBanner(
-              saveErr instanceof Error
-                ? `Save recording failed: ${saveErr.message}`
-                : 'Save recording failed',
+              saveErr instanceof Error ? `Save recording failed: ${saveErr.message}` : 'Save recording failed',
+              'warning',
             );
+          });
+      };
+
+      const reportRecordingResult = (result: RecordingSinkResult, partial: boolean) => {
+        switch (result.kind) {
+          case 'saved': {
+            const recovered = result.recovered.length
+              ? ` Also recovered: ${result.recovered.join(', ')}.`
+              : '';
+            showBanner(
+              `${partial ? 'Recording ended on an error; saved what was recorded' : 'Recording saved'} to Captures: ${result.capture.fileName}.${recovered}`,
+              partial ? 'warning' : 'default',
+            );
+            if (partial) {
+              flashMood('error', 2000);
+              playChimeIfAllowed(playErrorChime);
+            } else {
+              flashMood('happy', 1600);
+              playChimeIfAllowed(playSuccessChime);
+            }
+            return;
           }
-        })();
+          case 'partial-local':
+            showBanner(
+              `${result.capture ? `Recording partly saved to Captures: ${result.capture.fileName}.` : 'Recording partly saved by the daemon.'} The unsaved end was downloaded as ${result.localFileName}.`,
+              'warning',
+            );
+            return;
+          case 'downloaded':
+            showBanner(`Recording downloaded as ${result.localFileName}.`);
+            return;
+          case 'kept-by-daemon':
+            showBanner(
+              'Recording data is on disk; the daemon finishes saving it as a "-recovered" file on its next start.',
+              'warning',
+            );
+            return;
+          case 'empty':
+            showBanner('Recording was empty - keep recording for at least 1 second.');
+            return;
+        }
+      };
+
+      recorder.onerror = () => {
+        showBanner('Screen recorder encountered a media encoding error.', 'warning');
+        finishRecording(true);
+      };
+
+      recorder.onstop = () => {
+        finishRecording(false);
       };
 
       recorder.start(1000);
@@ -1691,7 +1630,9 @@ export function App() {
         clearInterval(recTimerRef.current);
         recTimerRef.current = null;
       }
-      recChunksRef.current = [];
+      const startedSink = recordingSinkRef.current;
+      recordingSinkRef.current = null;
+      if (startedSink) void startedSink.finish({ partial: true });
       mediaRecorderRef.current = null;
       mediaStreamRef.current = null;
       setCapturePillMode('idle');
@@ -1716,8 +1657,8 @@ export function App() {
     closeTransientMenus,
     dockSide,
     flashMood,
+    daemonOnline,
     handleStopScreenRecording,
-    persistCapturedAsset,
     playChimeIfAllowed,
     restoreRecordingPrevMode,
     showBanner,

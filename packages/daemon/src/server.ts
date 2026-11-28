@@ -17,7 +17,6 @@ import {
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
   ReorderItemsRequestSchema,
-  SaveCaptureRequestSchema,
   TrustLevelSchema,
   UpdateContactRequestSchema,
   UpdateItemRequestSchema,
@@ -76,11 +75,11 @@ import {
   StagingValidationError,
   ensureCapturesDir,
   getSandboxPolicy,
-  isPathInsideDir,
   openCapturesFolder,
   removeStagedFileSafely,
   stageUploadedFile,
 } from './sandbox.js';
+import { CaptureStore, handleCaptureRoute } from './captures.js';
 import { ReminderScheduler } from './scheduler.js';
 import { SwmAntiSpamGuard } from './security/antispam.js';
 import {
@@ -547,6 +546,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       await dkg.publishHandoffStatusToSwm(run, item);
     },
   });
+
+  const captures = new CaptureStore(() => ensureCapturesDir(dataDir));
 
   const scheduler = new ReminderScheduler({
     store,
@@ -1931,51 +1932,23 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/tools/save-capture') {
-        const rawBody = await readJsonBody(req, 120 * 1024 * 1024);
-        const input = SaveCaptureRequestSchema.parse(rawBody);
-        const rawBase = path
-          .basename(input.name)
-          .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
-          .trim();
-        const fallbackExt = input.kind === 'screenshot' ? '.png' : '.webm';
-        const hasExt = /\.(png|jpe?g|webp|webm|mp4)$/i.test(rawBase);
-        const safeName = `${rawBase && rawBase !== '.' && rawBase !== '..' ? rawBase : `capture-${Date.now()}`}${hasExt ? '' : fallbackExt}`;
-
-        const stripped = input.base64Data.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
-        if (!stripped || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(stripped)) {
-          throw new HttpError(400, 'Invalid base64Data payload');
-        }
-        const buf = Buffer.from(stripped.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-        const capturesDir = ensureCapturesDir(dataDir);
-        const targetPath = path.resolve(capturesDir, safeName);
-        if (!isPathInsideDir(capturesDir, targetPath)) {
-          throw new HttpError(400, 'Unsafe capture target path');
-        }
-        fs.writeFileSync(targetPath, buf);
-
-        let attachment;
-        if (input.stageToDropShelf) {
-          try {
-            const staged = stageUploadedFile(dataDir, {
-              name: safeName,
-              mimeType: input.mimeType,
-              base64Data: input.base64Data,
-              exifStripped: false,
-            });
-            attachment = store.addStagedAttachment(staged);
+      // Captures (#57/#25): streamed uploads, chunked recordings, native registration.
+      if (
+        await handleCaptureRoute({
+          req,
+          res,
+          method,
+          pathname,
+          url,
+          captures,
+          sendJson,
+          stageByReference: (ref) => {
+            const attachment = store.addStagedAttachment({ ...ref, exifStripped: false });
             broadcast({ type: 'staging_updated', attachments: store.listStagedAttachments() });
-          } catch {
-            // Skip DropShelf staging when capture exceeds 25 MB staging limit; Captures file is saved safely
-          }
-        }
-
-        sendJson(res, 201, {
-          path: targetPath,
-          fileName: safeName,
-          sizeBytes: buf.length,
-          ...(attachment ? { attachment } : {}),
-        });
+            return attachment;
+          },
+        })
+      ) {
         return;
       }
 
