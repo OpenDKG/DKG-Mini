@@ -387,13 +387,14 @@ export class AgentRunner {
    */
   private remoteTargetOf(handoff: AgentHandoffPayload): string | undefined {
     const ids = [handoff.targetActorId, handoff.targetHandle].filter((x): x is string => Boolean(x));
-    let remote: string | undefined;
     for (const id of ids) {
       if (this.store.isSelfOrOwnedActor(id)) return undefined;
       const actor = this.store.getActorById(id) ?? this.store.findActorByHandleOrId(id);
-      if (actor) remote = actor.handle;
+      if (actor) {
+        return this.store.isSelfOrOwnedActor(actor.actorId) ? undefined : actor.handle;
+      }
     }
-    return remote;
+    return undefined;
   }
 
   /** A record that the handoff went to another machine. It never executes and is not recovered. */

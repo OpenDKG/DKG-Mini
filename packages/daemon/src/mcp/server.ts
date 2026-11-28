@@ -116,6 +116,15 @@ export interface DkgMiniMcpServerOptions {
     item: WorkspaceItem,
     run?: HandoffRun,
   ) => Promise<HandoffRun | void> | HandoffRun | void;
+  onInboxAck?: (
+    item: WorkspaceItem,
+    ack: {
+      actorId: string;
+      status: ItemStatus;
+      message?: string;
+      output?: string;
+    },
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 interface McpToolCallResult {
@@ -347,6 +356,15 @@ export class DkgMiniMcpServer {
     item: WorkspaceItem,
     run?: HandoffRun,
   ) => Promise<HandoffRun | void> | HandoffRun | void;
+  private readonly onInboxAck?: (
+    item: WorkspaceItem,
+    ack: {
+      actorId: string;
+      status: ItemStatus;
+      message?: string;
+      output?: string;
+    },
+  ) => Promise<boolean | void> | boolean | void;
 
   constructor(options: DkgMiniMcpServerOptions) {
     this.store = options.store;
@@ -356,6 +374,7 @@ export class DkgMiniMcpServer {
     this.broadcast = options.broadcast;
     this.onItemCreated = options.onItemCreated;
     this.onHandoffCreated = options.onHandoffCreated;
+    this.onInboxAck = options.onInboxAck;
   }
 
   public getInfo(baseUrl: string): McpServerInfo {
@@ -699,6 +718,13 @@ export class DkgMiniMcpServer {
       return toolError(`Recipient ${resolvedTarget.recipient.handle} is blocked`);
     }
 
+    const targetIsLocal =
+      resolvedTarget.recipient.kind !== 'team' &&
+      resolvedTarget.recipient.handle.toLowerCase() !== '@team' &&
+      (resolvedTarget.recipient.actorId
+        ? this.store.isSelfOrOwnedActor(resolvedTarget.recipient.actorId)
+        : this.store.isSelfOrOwnedActor(resolvedTarget.recipient.handle));
+
     const explicitTitle = toNonEmptyString(args.title);
     const title = deriveMessageTitle(explicitTitle, message, resolvedTarget.recipient.handle);
     const threadId =
@@ -767,7 +793,7 @@ export class DkgMiniMcpServer {
               requireApproval: true,
             })
           : undefined,
-      visibility: 'private',
+      visibility: targetIsLocal ? 'private' : 'team_swm',
     };
 
     const item = this.store.createItem(createReq, senderOverride);
@@ -888,6 +914,25 @@ export class DkgMiniMcpServer {
 
     this.broadcast?.({ type: 'item_updated', item: result.item });
 
+    if (result.item.visibility !== 'private' && this.onInboxAck) {
+      try {
+        const ackPayload: {
+          actorId: string;
+          status: ItemStatus;
+          message?: string;
+          output?: string;
+        } = {
+          actorId: result.ack.actorId,
+          status: statusRaw,
+          ...(message !== undefined ? { message } : {}),
+          ...(output !== undefined ? { output } : {}),
+        };
+        void Promise.resolve(this.onInboxAck(result.item, ackPayload)).catch(() => {});
+      } catch {
+        // Ack delivery failures must never break the tool result.
+      }
+    }
+
     return toolOk({
       ok: true,
       itemId: result.item.id,
@@ -919,6 +964,13 @@ export class DkgMiniMcpServer {
     if (resolvedTarget.blocked) {
       return toolError(`Target agent ${resolvedTarget.recipient.handle} is blocked`);
     }
+
+    const targetIsLocal =
+      resolvedTarget.recipient.kind !== 'team' &&
+      resolvedTarget.recipient.handle.toLowerCase() !== '@team' &&
+      (resolvedTarget.recipient.actorId
+        ? this.store.isSelfOrOwnedActor(resolvedTarget.recipient.actorId)
+        : this.store.isSelfOrOwnedActor(resolvedTarget.recipient.handle));
 
     const combinedBody = instructions ? `${goal}\n\n${instructions}` : goal;
     const guardCheck = this.checkGuard(
@@ -980,31 +1032,36 @@ export class DkgMiniMcpServer {
           stepTimeoutMs: 60_000,
           requireApproval: true,
         }),
-        visibility: 'private',
+        visibility: targetIsLocal ? 'private' : 'team_swm',
       },
       senderOverride,
     );
 
     let handoffRun: HandoffRun | undefined;
-    if (this.onHandoffCreated) {
-      const hookResult = await this.onHandoffCreated(item);
-      if (hookResult) {
-        handoffRun = hookResult;
-      } else {
-        handoffRun = this.store.listHandoffRuns(item.id)[0];
+    if (targetIsLocal) {
+      if (this.onHandoffCreated) {
+        const hookResult = await this.onHandoffCreated(item);
+        if (hookResult) {
+          handoffRun = hookResult;
+        } else {
+          handoffRun = this.store.listHandoffRuns(item.id)[0];
+        }
+      }
+
+      if (!handoffRun) {
+        handoffRun = this.store.createHandoffRun({
+          itemId: item.id,
+          taskId,
+          targetActorId: resolvedTarget.recipient.actorId,
+          targetHandle: resolvedTarget.recipient.handle,
+          status: 'queued',
+          maxSteps: 15,
+        });
       }
     }
-
-    if (!handoffRun) {
-      handoffRun = this.store.createHandoffRun({
-        itemId: item.id,
-        taskId,
-        targetActorId: resolvedTarget.recipient.actorId,
-        targetHandle: resolvedTarget.recipient.handle,
-        status: 'queued',
-        maxSteps: 15,
-      });
-    }
+    // A remote target executes the handoff on its own machine, so the sender must not
+    // create any executable run (queued/awaiting_approval/running/completed) for it
+    // (#103 delivery.handoff.mcp.not-run-on-sender). Delivery happens over SWM instead.
 
     this.broadcast?.({ type: 'item_created', item });
     this.broadcast?.({
@@ -1012,7 +1069,9 @@ export class DkgMiniMcpServer {
       recipientHandle: resolvedTarget.recipient.handle,
       item,
     });
-    this.broadcast?.({ type: 'handoff_status', run: handoffRun });
+    if (handoffRun) {
+      this.broadcast?.({ type: 'handoff_status', run: handoffRun });
+    }
 
     if (this.onItemCreated) {
       await this.onItemCreated(item);
@@ -1021,12 +1080,11 @@ export class DkgMiniMcpServer {
     return toolOk({
       itemId: item.id,
       taskId,
-      runId: handoffRun.runId,
-      status: handoffRun.status,
+      ...(handoffRun ? { runId: handoffRun.runId, status: handoffRun.status } : {}),
       fromHandle: item.senderHandle,
       toHandle: resolvedTarget.recipient.handle,
       item,
-      handoffRun,
+      ...(handoffRun ? { handoffRun } : {}),
     });
   }
 
