@@ -130,6 +130,7 @@ import {
   type ComposerInput,
 } from './lib/drafts';
 import { startBackoffLoop } from './lib/backoff';
+import { runClipboardAi, type ClipboardAiState } from './lib/clipboardAi';
 import { deliveryState, ownActorKeys } from './lib/itemState';
 import { mergeRun, mergeRunList } from './lib/runState';
 import {
@@ -137,6 +138,7 @@ import {
   describeActionFailure,
   describeSaveFailure,
 } from './lib/saveMessages';
+import { ClipboardAiReview } from './components/workspace/ClipboardAiReview';
 import { ConnectionNotice } from './components/workspace/ConnectionNotice';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
@@ -264,6 +266,8 @@ export function App() {
   // Whether saved data has been read at all; an empty list means nothing until it has (#152).
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable'>('loading');
   const [reconnecting, setReconnecting] = useState(false);
+  const [clipboardAi, setClipboardAi] = useState<ClipboardAiState | null>(null);
+  const [clipboardSaving, setClipboardSaving] = useState(false);
   const pendingSaves = usePendingSaves();
   const waitingSave = composerPendingSave(pendingSaves);
   const [savedLate, setSavedLate] = useSavedLateNotice();
@@ -2480,14 +2484,33 @@ export function App() {
       flashMood('happy', 1500);
       return;
     }
-    if (action === 'summarize') {
+    await handleClipboardAi(action, clipText);
+  };
+
+  const handleClipboardAi = async (action: 'summarize' | 'translate', source: string) => {
+    setClipboardAi({ action, source, status: 'working' });
+    const next = await runClipboardAi(action, source, daemonApi.aiAssist);
+    // Closed or replaced while waiting: drop the late answer.
+    setClipboardAi((current) =>
+      current && current.action === action && current.source === source ? next : current,
+    );
+  };
+
+  const handleSaveClipboardAi = async () => {
+    if (!clipboardAi || clipboardAi.status !== 'ready' || !clipboardAi.text) return;
+    const kind = clipboardAi.action === 'summarize' ? 'Summary' : 'Translation';
+    const about = clipboardAi.source.replace(/\s+/g, ' ').trim().slice(0, 60);
+    setClipboardSaving(true);
+    try {
+      await handleCreateNote(`${kind}: ${about}`, clipboardAi.text);
+      setClipboardAi(null);
       setActiveMode('note');
-      await handleMagicSubmit(`Summarize:\n${clipText}`);
-      return;
-    }
-    if (action === 'translate') {
-      setActiveMode('note');
-      await handleMagicSubmit(`Translate to English:\n${clipText}`);
+      showBanner(`${kind} saved as a note`);
+    } catch (err) {
+      const saveError = err instanceof Error ? err.message : 'Not saved';
+      setClipboardAi((current) => (current ? { ...current, saveError } : current));
+    } finally {
+      setClipboardSaving(false);
     }
   };
 
@@ -3594,6 +3617,16 @@ export function App() {
                     onQuickAction={(action, text) => void handleClipboardAction(action, text)}
                     onPopoverOpenChange={setAnyPopoverOpen}
                   />
+
+                  {clipboardAi && (
+                    <ClipboardAiReview
+                      state={clipboardAi}
+                      saving={clipboardSaving}
+                      onSave={() => void handleSaveClipboardAi()}
+                      onRetry={() => void handleClipboardAi(clipboardAi.action, clipboardAi.source)}
+                      onDiscard={() => setClipboardAi(null)}
+                    />
+                  )}
 
                   <Suspense fallback={null}>
                     <AnimatePresence>
