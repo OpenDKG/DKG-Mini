@@ -903,12 +903,20 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const existing = store.getItemById(id);
         if (!existing) throw new HttpError(404, `Item ${id} not found`);
         try {
+          // 202: the anchor is a pending on-chain job; the item becomes `verifiable_vm` only
+          // when the node's publisher job is finalized (#88).
           const result = await dkg.anchorToVm(id);
-          sendJson(res, 200, result);
+          sendJson(res, 202, result);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           throw new HttpError(502, message);
         }
+        return;
+      }
+      if (method === 'GET' && anchorMatch) {
+        const id = decodeURIComponent(anchorMatch[1]);
+        if (!store.getItemById(id)) throw new HttpError(404, `Item ${id} not found`);
+        sendJson(res, 200, { anchor: dkg.getVmAnchor(id) ?? null });
         return;
       }
 
@@ -1331,14 +1339,103 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       // DKG V10 Bridge & Settings
       // -----------------------------------------------------------------------
       if (method === 'GET' && pathname === '/api/dkg/status') {
-        const status = await dkg.checkStatus();
-        sendJson(res, 200, status);
+        // Never waits on the node (#92): answer from cache and refresh in the background.
+        const cached = dkg.getCachedStatus();
+        if (Date.now() - Date.parse(cached.checkedAt) > 5_000) void dkg.checkStatus().catch(() => {});
+        sendJson(res, 200, cached);
         return;
       }
 
       if (method === 'POST' && pathname === '/api/dkg/sync') {
         const summary = await dkg.syncNow();
         sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/dkg/queue') {
+        sendJson(res, 200, {
+          pending: store.countSyncQueue(),
+          deadLetters: dkg.listDeadLetters().map((e) => ({
+            id: e.id,
+            opType: e.opType,
+            itemId: e.itemId,
+            attempts: e.attempts,
+            lastError: e.lastError,
+            createdAt: e.createdAt,
+            updatedAt: e.updatedAt,
+          })),
+        });
+        return;
+      }
+
+      const dkgQueueMatch = pathname.match(/^\/api\/dkg\/queue\/([^/]+)(\/retry)?$/);
+      if (dkgQueueMatch && (method === 'POST' || method === 'DELETE')) {
+        const id = decodeURIComponent(dkgQueueMatch[1]);
+        if (method === 'POST' && dkgQueueMatch[2]) {
+          const entry = dkg.retryDeadLetter(id);
+          if (!entry) throw new HttpError(404, `No dead-lettered queue entry ${id}`);
+          sendJson(res, 200, { retried: true, id });
+          return;
+        }
+        if (method === 'DELETE' && !dkgQueueMatch[2]) {
+          if (!dkg.discardDeadLetter(id)) throw new HttpError(404, `No dead-lettered queue entry ${id}`);
+          sendJson(res, 200, { deleted: true, id });
+          return;
+        }
+      }
+
+      if (method === 'GET' && pathname === '/api/dkg/team') {
+        const status = dkg.getCachedStatus();
+        sendJson(res, 200, {
+          contextGraphId: status.contextGraphId,
+          role: status.teamRole ?? null,
+          ready: status.contextGraphReady ?? false,
+          peerId: status.peerId ?? null,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/team/invite') {
+        try {
+          sendJson(res, 200, await dkg.createTeamInvite());
+        } catch (err) {
+          const e = err as { status?: number; message?: string };
+          throw new HttpError(e.status === 403 ? 403 : 409, e.message ?? 'Could not create invite');
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/team/join') {
+        const rawBody = (await readJsonBody(req)) as { inviteCode?: unknown };
+        if (typeof rawBody.inviteCode !== 'string' || !rawBody.inviteCode.trim()) {
+          throw new HttpError(400, 'inviteCode is required');
+        }
+        try {
+          sendJson(res, 202, await dkg.joinTeam(rawBody.inviteCode));
+        } catch (err) {
+          throw new HttpError(409, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/dkg/team/requests') {
+        try {
+          sendJson(res, 200, { requests: await dkg.listJoinRequests() });
+        } catch (err) {
+          throw new HttpError(502, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dkg/team/approve') {
+        const rawBody = (await readJsonBody(req)) as { agentAddress?: unknown };
+        if (typeof rawBody.agentAddress !== 'string') throw new HttpError(400, 'agentAddress is required');
+        try {
+          sendJson(res, 200, await dkg.approveJoinRequest(rawBody.agentAddress));
+        } catch (err) {
+          const e = err as { status?: number; message?: string };
+          throw new HttpError(e.status === 400 ? 400 : 502, e.message ?? 'Approve failed');
+        }
         return;
       }
 
