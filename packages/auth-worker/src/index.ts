@@ -658,16 +658,12 @@ function rowToKeyAccount(row: KeyAccountRow, lastLoginAtOverride?: string): KeyA
  * A friendly early answer only. Uniqueness is enforced by the `handles` table, which both
  * account tables claim through triggers (migration 0004).
  */
-async function isHandleRegisteredElsewhere(
-  db: D1Database,
-  normalizedHandle: string,
-  excludeEmailNormalized?: string
-): Promise<boolean> {
+async function isHandleRegisteredElsewhere(db: D1Database, normalizedHandle: string): Promise<boolean> {
   const emailOwner = await db
     .prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
     .bind(normalizedHandle)
     .first<{ email_normalized: string }>();
-  if (emailOwner && emailOwner.email_normalized !== excludeEmailNormalized) {
+  if (emailOwner) {
     return true;
   }
   const keyOwner = await db
