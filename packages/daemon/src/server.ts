@@ -1515,7 +1515,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           pathname,
           url,
           captures,
-          readJsonBody,
           sendJson,
           stageByReference: (ref) => {
             const attachment = store.addStagedAttachment({ ...ref, exifStripped: false });

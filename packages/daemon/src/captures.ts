@@ -33,6 +33,7 @@ export const MAX_ACTIVE_UPLOADS = 8;
 export const MAX_STAGE_BY_REFERENCE_BYTES = 25 * 1024 * 1024;
 
 const UPLOAD_ID_RE = /^[a-f0-9]{24}$/;
+const SMALL_JSON_BYTES = 64 * 1024;
 const ALLOWED_EXT_RE = /\.(png|jpe?g|webp|webm|mp4|mkv)$/i;
 const PARTIAL_DIR = '.partial';
 
@@ -155,6 +156,69 @@ function fsyncFile(filePath: string): void {
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/**
+ * Pipes `body` through `counter` into `filePath` (append). Unlike
+ * `stream.pipeline`, a failure never destroys `body`: the request stays
+ * readable so the route can drain it and answer, keeping the connection
+ * usable (#120). Resolves only after the file is closed.
+ */
+function streamInto(body: NodeJS.ReadableStream, counter: Transform, filePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(filePath, { flags: 'a' });
+    let failed: unknown = null;
+    let closed = false;
+    const fail = (err: unknown) => {
+      if (failed || closed) return;
+      failed = err ?? new Error('stream failed');
+      body.unpipe(counter);
+      counter.unpipe(out);
+      out.end();
+    };
+    body.on('error', fail);
+    const readable = body as NodeJS.ReadableStream & { readableEnded?: boolean };
+    body.on('close', () => {
+      if (!readable.readableEnded) fail(new CaptureError(400, 'Capture upload was interrupted'));
+    });
+    counter.on('error', fail);
+    out.on('error', fail);
+    out.on('close', () => {
+      closed = true;
+      if (failed) reject(failed);
+      else resolve();
+    });
+    body.pipe(counter).pipe(out);
+  });
+}
+
+/**
+ * Reads a JSON body of at most `maxBytes`. An oversized body is still read to
+ * the end (and discarded) before the 413, so the keep-alive connection is not
+ * reset (#120). Memory use is bounded by `maxBytes`.
+ */
+export async function readJsonBounded(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let tooLarge = false;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    if (size > maxBytes) {
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
+    }
+    chunks.push(buf);
+  }
+  if (tooLarge) throw new CaptureError(413, 'Request payload too large');
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new CaptureError(400, 'Invalid JSON request body');
   }
 }
 
@@ -352,10 +416,14 @@ export class CaptureStore {
       }
       const counter = new CountingHashTransform(MAX_CAPTURE_CHUNK_BYTES, session.hash);
       try {
-        await pipeline(body, counter, fs.createWriteStream(session.partPath, { flags: 'a' }));
+        await streamInto(body, counter, session.partPath);
       } catch (err) {
-        // Whatever reached the disk stays; the client retries from `offset`.
         session.hash = null;
+        if (err instanceof CaptureError && err.status === 413) {
+          // A rejected chunk leaves nothing behind.
+          fs.truncateSync(session.partPath, offset);
+        }
+        // Otherwise whatever reached the disk stays; the client retries from `offset`.
         session.sizeBytes = fs.statSync(session.partPath).size;
         session.lastWriteMs = this.now();
         if (err instanceof CaptureError) throw err;
@@ -435,7 +503,7 @@ export class CaptureStore {
     const counter = new CountingHashTransform(MAX_SINGLE_CAPTURE_BYTES, session.hash);
     session.writing = true;
     try {
-      await pipeline(body, counter, fs.createWriteStream(session.partPath, { flags: 'a' }));
+      await streamInto(body, counter, session.partPath);
     } catch (err) {
       session.writing = false;
       session.sizeBytes = fs.statSync(session.partPath).size;
@@ -505,7 +573,6 @@ export interface CaptureRouteContext {
   pathname: string;
   url: URL;
   captures: CaptureStore;
-  readJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   /** Adds a Drop Shelf entry that points at the capture file (no copy) and broadcasts the change. */
   stageByReference: (ref: StagedRef) => unknown;
@@ -569,7 +636,7 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
   try {
     if (method === 'POST' && pathname === '/api/tools/save-capture') {
       const input = LegacySaveCaptureSchema.parse(
-        await ctx.readJsonBody(req, MAX_LEGACY_JSON_CAPTURE_BYTES),
+        await readJsonBounded(req, MAX_LEGACY_JSON_CAPTURE_BYTES),
       );
       const stripped = input.base64Data.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
       if (!stripped || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(stripped)) {
@@ -592,7 +659,7 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
     }
 
     if (method === 'POST' && pathname === '/api/captures/register') {
-      const input = RegisterCaptureSchema.parse(await ctx.readJsonBody(req));
+      const input = RegisterCaptureSchema.parse(await readJsonBounded(req, SMALL_JSON_BYTES));
       const file = captures.resolveExisting(input.fileName);
       const mime = input.mimeType ?? (/\.png$/i.test(file.fileName) ? 'image/png' : 'application/octet-stream');
       const attachment = await maybeStage(ctx, input.stageToDropShelf, file, mime, null);
@@ -601,7 +668,7 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
     }
 
     if (method === 'POST' && pathname === '/api/captures/uploads') {
-      const input = BeginCaptureUploadSchema.parse(await ctx.readJsonBody(req));
+      const input = BeginCaptureUploadSchema.parse(await readJsonBounded(req, SMALL_JSON_BYTES));
       sendJson(res, 201, captures.begin(input));
       return true;
     }
@@ -620,7 +687,7 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
         return true;
       }
       if (uploadMatch[2] && method === 'POST') {
-        const input = CompleteCaptureUploadSchema.parse(await ctx.readJsonBody(req));
+        const input = CompleteCaptureUploadSchema.parse(await readJsonBounded(req, SMALL_JSON_BYTES));
         const mime = captures.mimeTypeOf(id);
         const done = await captures.complete(id, { partial: input.partial });
         const attachment = await maybeStage(ctx, input.stageToDropShelf, done, mime, done.sha256);
@@ -632,15 +699,19 @@ export async function handleCaptureRoute(ctx: CaptureRouteContext): Promise<bool
     sendJson(res, 404, { error: `No capture route for ${method} ${pathname}` });
     return true;
   } catch (err) {
-    if (err instanceof CaptureError) {
-      // Drain an unread body so the client sees the response instead of a reset.
-      if (!req.readableEnded) req.resume();
-      sendJson(res, err.status, { error: err.message, ...(err.details ?? {}) });
-      return true;
-    }
-    if (err instanceof z.ZodError) {
-      if (!req.readableEnded) req.resume();
-      sendJson(res, 400, { error: 'Validation error', issues: err.issues });
+    if (err instanceof CaptureError || err instanceof z.ZodError) {
+      // A rejected body may be unread (e.g. 413 before reading). Drain it and
+      // close the connection after the response, so the client reads the
+      // error instead of a reset and the next request gets a fresh socket.
+      if (!req.readableEnded && !req.destroyed) {
+        res.setHeader('Connection', 'close');
+        req.resume();
+      }
+      if (err instanceof CaptureError) {
+        sendJson(res, err.status, { error: err.message, ...(err.details ?? {}) });
+      } else {
+        sendJson(res, 400, { error: 'Validation error', issues: err.issues });
+      }
       return true;
     }
     throw err;

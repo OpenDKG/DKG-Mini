@@ -47,7 +47,7 @@ async function begin(base: string, name: string, kind = 'recording', mimeType = 
   return json<{ uploadId: string; maxChunkBytes: number; recovered: string[] }>(res);
 }
 
-function put(base: string, id: string, offset: number, body: BodyInit, extra: RequestInit = {}) {
+function put(base: string, id: string, offset: number, body: NonNullable<RequestInit['body']>, extra: RequestInit = {}) {
   return fetch(`${base}/api/captures/uploads/${id}?offset=${offset}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/octet-stream' },
@@ -152,6 +152,34 @@ describe('capture uploads (#57, #25)', () => {
     expect(legacyBody.fileName).toBe('shot-4.png');
     expect(legacyBody).not.toHaveProperty('path');
     expect(fs.readFileSync(path.join(dir, 'Captures', 'shot.png'), 'utf8')).toBe('first');
+  });
+
+  it('answers an oversized chunk with 413 instead of a reset and keeps serving (#120)', async () => {
+    const dir = tempDir();
+    const { base } = await startApp(dir);
+    const { uploadId, maxChunkBytes } = await begin(base, 'too-big');
+    await put(base, uploadId, 0, Buffer.from('ok'));
+
+    // Declared too large (Content-Length) and streamed too large (no Content-Length).
+    const declared = await put(base, uploadId, 2, new Uint8Array(maxChunkBytes + 1));
+    expect(declared.status).toBe(413);
+    expect((await json<{ error: string }>(declared)).error).toMatch(/exceeds/);
+    const streamed = await put(base, uploadId, 2, syntheticStream(maxChunkBytes + 1024), {
+      duplex: 'half',
+    } as RequestInit);
+    expect(streamed.status).toBe(413);
+
+    const legacy = await fetch(`${base}/api/tools/save-capture`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'x', kind: 'recording', mimeType: 'video/webm', base64Data: 'A'.repeat(33 * 1024 * 1024) }),
+    });
+    expect(legacy.status).toBe(413);
+
+    // The upload is intact and the daemon keeps answering.
+    const st = await json<{ receivedBytes: number }>(await fetch(`${base}/api/captures/uploads/${uploadId}`));
+    expect(st.receivedBytes).toBe(2);
+    expect((await fetch(`${base}/api/health`)).status).toBe(200);
   });
 
   it('keeps a recording that ended early as a -partial file', async () => {
