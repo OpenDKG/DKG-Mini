@@ -729,3 +729,39 @@ describe('#36 the OTP request does not reveal whether an email is registered', (
     expect(h.sent.at(-1)!.text).toContain('sign in');
   });
 });
+
+describe('#37 key registration never vouches for an email', () => {
+  it('neither stores nor returns an email sent with a key registration', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const key = await newKey();
+    const register = await signedRegistration(h, '@alice-official', { key, extra: { email: 'alice@example.com' } });
+    const result = await register();
+    expect(result.status).toBe(201);
+    expect(result.body.account).not.toHaveProperty('email');
+    expect(db.rows('SELECT email FROM key_accounts')).toEqual([{ email: null }]);
+  });
+
+  it('does not return an unconfirmed email stored by the previous version', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const key = await newKey();
+    db.sqlite
+      .prepare("INSERT INTO key_accounts VALUES (?, 'dkgm_u_bbbbbbbbbbbbbbbb', '@old', 'Old', 'someone-else@example.com', 't', 't')")
+      .run(key.publicKey);
+
+    const again = await (await signedRegistration(h, '@old', { key }))();
+    expect(again.status).toBe(200);
+    expect(again.body.account).not.toHaveProperty('email');
+
+    const challenge = (await (
+      await h.call(post('/v1/key/challenge', { purpose: 'login', publicKey: key.publicKey }))
+    ).json()) as { challengeId: string; nonce: string };
+    const signature = await key.sign(`opendkg-auth:v1:login:${challenge.challengeId}:${challenge.nonce}:${key.publicKey}`);
+    const login = await h.call(
+      post('/v1/key/login', { challengeId: challenge.challengeId, publicKey: key.publicKey, signature })
+    );
+    expect(login.status).toBe(200);
+    expect(((await login.json()) as any).account).not.toHaveProperty('email');
+  });
+});

@@ -528,7 +528,8 @@ describe('@dkg-mini/auth-worker', () => {
     expect(regJson.account.handle).toBe('@alice_key');
     expect(regJson.account.displayName).toBe('Alice Key');
     expect(regJson.account.publicKey).toBe(aliceKey.publicKeyHex);
-    expect(regJson.account.email).toBe('alice.key@opendkg.org');
+    // #37: an unproven email is neither stored nor returned.
+    expect(regJson.account.email).toBeUndefined();
     expect(regJson.account.verified).toBe(true);
     expect(db.count('auth_challenges')).toBe(0);
 

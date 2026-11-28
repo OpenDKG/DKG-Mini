@@ -89,7 +89,7 @@ export interface KeyAccountRecord {
   handle: string;
   displayName: string;
   publicKey: string;
-  email?: string;
+  /** The key holder proved possession of the key. It says nothing about any email. */
   verified: boolean;
   createdAt: string;
   lastLoginAt: string;
@@ -111,7 +111,6 @@ interface KeyAccountRow {
   actor_id: string;
   handle: string;
   display_name: string;
-  email: string | null;
   created_at: string;
   last_login_at: string;
 }
@@ -628,7 +627,6 @@ function rowToKeyAccount(row: KeyAccountRow, lastLoginAtOverride?: string): KeyA
     handle: row.handle,
     displayName: row.display_name,
     publicKey: row.public_key,
-    ...(row.email ? { email: row.email } : {}),
     verified: true,
     createdAt: row.created_at,
     lastLoginAt: lastLoginAtOverride ?? row.last_login_at,
@@ -1198,14 +1196,8 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
   }
 
-  let optionalEmail: string | undefined;
-  if (body.email !== undefined && body.email !== null && body.email !== '') {
-    const emailCheck = normalizeAndValidateEmail(body.email);
-    if (!emailCheck.valid) {
-      throw new HttpError(400, 'Valid email address is required when email is provided', 'INVALID_EMAIL');
-    }
-    optionalEmail = emailCheck.email;
-  }
+  // An `email` field, which older clients may send, is ignored: nothing here proves who owns
+  // that mailbox. Only the OTP flow records an address.
 
   const nowMs = Date.now();
   const challenge = await consumeKeyChallenge(env.DB, challengeId, 'register', publicKey, nowMs);
@@ -1219,7 +1211,7 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
   const nowIso = new Date(nowMs).toISOString();
   const findKeyAccount = () =>
     env.DB.prepare(
-      'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+      'SELECT public_key, actor_id, handle, display_name, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
     )
       .bind(publicKey)
       .first<KeyAccountRow>();
@@ -1257,9 +1249,9 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
 
   try {
     await env.DB.prepare(
-      'INSERT INTO key_accounts (public_key, actor_id, handle, display_name, email, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO key_accounts (public_key, actor_id, handle, display_name, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?)'
     )
-      .bind(publicKey, actorId, check.normalizedHandle, displayName, optionalEmail ?? null, nowIso, nowIso)
+      .bind(publicKey, actorId, check.normalizedHandle, displayName, nowIso, nowIso)
       .run();
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
@@ -1274,7 +1266,6 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     handle: check.normalizedHandle,
     displayName,
     publicKey,
-    ...(optionalEmail ? { email: optionalEmail } : {}),
     verified: true,
     createdAt: nowIso,
     lastLoginAt: nowIso,
@@ -1310,7 +1301,7 @@ async function handleKeyLogin(request: Request, env: AuthWorkerEnv): Promise<Res
   }
 
   const existing = await env.DB.prepare(
-    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+    'SELECT public_key, actor_id, handle, display_name, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
   )
     .bind(publicKey)
     .first<KeyAccountRow>();

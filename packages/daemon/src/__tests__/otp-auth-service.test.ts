@@ -7,7 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DaemonStore } from '../db.js';
+import { KeyAuthService } from '../key-auth.js';
 import { OtpService } from '../otp.js';
+import { LocalSecretVault } from '../vault.js';
 
 // Loaded by URL so that the daemon's TypeScript project does not pull in the worker sources.
 const workerSource = (relative: string) =>
@@ -106,5 +108,22 @@ describe('#36 returning users against a worker that does not reveal accounts', (
     expect(restored.isNewAccount).toBe(false);
     expect(restored.self.actorId).toBe(created.self.actorId);
     expect(restored.self.handle).toBe('@returning');
+  });
+});
+
+describe('#37 key account created with an email, end to end', () => {
+  it('does not leave the daemon marking that email as verified', async () => {
+    const service = new KeyAuthService({
+      store: newStore(),
+      vault: new LocalSecretVault(':memory:'),
+      authServiceUrl: AUTH_URL,
+      fetchFn: realWorker().fetchFn,
+    });
+
+    const result = await service.registerAccount({ handle: '@alice-official', email: 'alice@example.com' });
+
+    expect(result.registered).toBe(true);
+    expect(result.self.emailVerified).not.toBe(true);
+    expect(result.self.email).toBeUndefined();
   });
 });
