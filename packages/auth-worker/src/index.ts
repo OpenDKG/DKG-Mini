@@ -167,20 +167,12 @@ const MAX_OTP_ATTEMPTS = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAIL_DAILY_CAP = 1000;
 
-const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  'Access-Control-Max-Age': '86400',
-};
-
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...CORS_HEADERS,
     },
   });
 }
@@ -350,12 +342,9 @@ async function verifyEd25519Signature(
   }
 }
 
+/** Only `cf-connecting-ip` is set by Cloudflare itself; other forwarding headers are client input. */
 function getClientIp(request: Request): string {
-  return (
-    request.headers.get('cf-connecting-ip')?.trim() ||
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown'
-  );
+  return request.headers.get('cf-connecting-ip')?.trim() || 'unknown';
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -627,6 +616,15 @@ function isDefaultDisplayName(current: string, handle: string, email: string): b
 }
 
 async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
+  // The service is called by the local daemon, never by web pages. Browsers add `Origin` to
+  // cross-origin POSTs, and can only send a JSON content type after a preflight we never approve.
+  if (request.headers.has('origin')) {
+    throw new HttpError(403, 'Browser requests are not accepted', 'BROWSER_ORIGIN_NOT_ALLOWED');
+  }
+  const mediaType = request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    throw new HttpError(415, 'Content-Type must be application/json', 'UNSUPPORTED_MEDIA_TYPE');
+  }
   let parsed: unknown;
   try {
     parsed = await request.json();
@@ -1200,10 +1198,6 @@ export async function handleRequest(
   env: AuthWorkerEnv,
   opts?: { fetchFn?: typeof fetch }
 ): Promise<Response> {
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
-  }
-
   const fetchFn = opts?.fetchFn ?? globalThis.fetch.bind(globalThis);
   const url = new URL(request.url);
   const path = url.pathname.length > 1 && url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;

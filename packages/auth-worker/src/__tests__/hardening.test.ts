@@ -257,3 +257,74 @@ describe('#42 bucket rotation', () => {
     expect((await call(post('/v1/otp/request', { email: 'm16@example.com' }, '::ffff:198.51.100.2'))).status).toBe(200);
   });
 });
+
+describe('#46 client IP and browser access', () => {
+  it('ignores x-forwarded-for, so spoofed values cannot create new buckets', async () => {
+    const db = new SqliteD1();
+    const { call } = mailEnv(db);
+    const statuses: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const response = await call(
+        new Request(`${BASE_URL}/v1/otp/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': `198.51.100.${i}` },
+          body: JSON.stringify({ email: `x${i}@example.com` }),
+        })
+      );
+      statuses.push(response.status);
+    }
+    expect(tally(statuses)).toEqual({ 200: 15, 429: 5 });
+  });
+
+  it('sends no CORS headers, on preflights or on responses', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    for (const request of [
+      new Request(`${BASE_URL}/v1/otp/request`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+      }),
+      new Request(`${BASE_URL}/health`, { headers: { Origin: 'https://evil.example' } }),
+    ]) {
+      const response = await call(request);
+      expect([...response.headers.keys()].filter((name) => name.startsWith('access-control-'))).toEqual([]);
+    }
+  });
+
+  it.each(['/v1/otp/request', '/v1/otp/verify', '/v1/key/challenge', '/v1/key/register', '/v1/key/login'])(
+    'refuses a browser cross-origin POST to %s without doing any work',
+    async (path) => {
+      const db = new SqliteD1();
+      const { sent, call } = mailEnv(db);
+      const response = await call(
+        post(path, { email: 'victim@example.com', purpose: 'login' }, '203.0.113.5', {
+          Origin: 'https://evil.example',
+        })
+      );
+      expect(response.status).toBe(403);
+      expect(sent).toHaveLength(0);
+      expect(db.count('rate_limits')).toBe(0);
+    }
+  );
+
+  it.each(['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', 'text/plain;application/json'])(
+    'refuses a %s body, which a web page can send without a preflight',
+    async (contentType) => {
+      const { sent, call } = mailEnv(new SqliteD1());
+      const response = await call(
+        post('/v1/otp/request', { email: 'victim@example.com' }, '203.0.113.5', { 'Content-Type': contentType })
+      );
+      expect(response.status).toBe(415);
+      expect(sent).toHaveLength(0);
+    }
+  );
+
+  it('accepts application/json with parameters', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    const response = await call(
+      post('/v1/otp/request', { email: 'ok@example.com' }, '203.0.113.5', {
+        'Content-Type': 'Application/JSON; charset=utf-8',
+      })
+    );
+    expect(response.status).toBe(200);
+  });
+});

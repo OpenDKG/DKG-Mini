@@ -37,14 +37,14 @@ afterEach(() => {
 });
 
 describe('@dkg-mini/auth-worker', () => {
-  it('handles CORS preflight and GET /health with zeroTelemetry and provider detection', async () => {
+  it('grants no CORS access and serves GET /health with zeroTelemetry and provider detection', async () => {
     const db = new SqliteD1();
 
     const preflight = await workerDefault.fetch(makeRequest('/v1/otp/request', { method: 'OPTIONS' }), { DB: db });
-    expect(preflight.status).toBe(204);
-    expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*');
-    expect(preflight.headers.get('Access-Control-Allow-Methods')).toBe('GET, POST, OPTIONS');
-    expect(preflight.headers.get('Access-Control-Allow-Headers')).toBe('Content-Type, Authorization');
+    expect(preflight.status).toBe(405);
+    expect(preflight.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(preflight.headers.get('Access-Control-Allow-Methods')).toBeNull();
+    expect(preflight.headers.get('Access-Control-Allow-Headers')).toBeNull();
 
     expect(resolveMailProvider({ DB: db })).toBe('unconfigured');
     expect(resolveMailProvider({ DB: db, DEV_RETURN_OTP: '1' })).toBe('local_dev');
@@ -54,7 +54,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const healthRes = await handleRequest(makeRequest('/health'), { DB: db, RESEND_API_KEY: 're_123' });
     expect(healthRes.status).toBe(200);
-    expect(healthRes.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(healthRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health).toEqual({
       ok: true,
