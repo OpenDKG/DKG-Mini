@@ -590,6 +590,34 @@ export const DkgStatusSchema = z.object({
 });
 export type DkgStatus = z.infer<typeof DkgStatusSchema>;
 
+/** Lifecycle state of the on-demand, managed V10 DKG node installed by this daemon (Wave 5C-1). */
+export const ManagedDkgNodeStateSchema = z.enum([
+  'not_installed',
+  'installing',
+  'starting',
+  'running',
+  'stopped',
+  'error',
+]);
+export type ManagedDkgNodeState = z.infer<typeof ManagedDkgNodeStateSchema>;
+
+/** Snapshot of the managed DKG node as reported by the daemon's `DkgNodeSupervisor` (#219). */
+export const ManagedDkgNodeStatusSchema = z.object({
+  state: ManagedDkgNodeStateSchema,
+  enabled: z.boolean(),
+  installed: z.boolean(),
+  phase: z.string().optional(),
+  progressPct: z.number().optional(),
+  pid: z.number().int().optional(),
+  nodeDir: z.string(),
+  nodeHomeDir: z.string(),
+  apiUrl: z.string().optional(),
+  version: z.string().optional(),
+  lastError: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ManagedDkgNodeStatus = z.infer<typeof ManagedDkgNodeStatusSchema>;
+
 /** A Verifiable Memory anchor request and its on-chain job, as tracked by the daemon. */
 export const VmAnchorStateSchema = z.object({
   itemId: z.string(),
