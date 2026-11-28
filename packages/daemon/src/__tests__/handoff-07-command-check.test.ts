@@ -36,6 +36,16 @@ describe('#7 parsed command check', () => {
     }
   });
 
+  it('#219: catastrophic targets are a hard deny (no approval), ordinary rm -rf stays an approval', () => {
+    const ctx = { workspaceDir: '/tmp/dkg-data/handoff-workspaces/item_1-abc', homeDir: '/home/u', dataDir: '/tmp/dkg-data' };
+    for (const cmd of ['rm -rf ~', 'rm -rf /home/u', 'rm -rf /', 'rm -rf /etc', 'rm -rf /usr/lib', 'rm -rf C:\\', 'Remove-Item -Recurse -Force C:\\Windows', 'rm -rf /tmp/dkg-data', 'rm -f /tmp/dkg-data/dkg-mini.sqlite', 'rm -rf ../item_2-def', 'rm -rf ..', 'cat x > /tmp/dkg-data/local-vault.key']) {
+      expect(analyzeCommand(cmd, ctx).verdict, cmd).toBe('deny');
+    }
+    for (const cmd of ['rm -rf dist', 'rm -rf node_modules build', 'rm -rf /tmp/dkg-data/handoff-workspaces/item_1-abc/out', 'rm -rf ~/work/old-build']) {
+      expect(analyzeCommand(cmd, ctx).verdict, cmd).toBe('ask_destructive');
+    }
+  });
+
   it('reads through shell wrappers and encodings', () => {
     expect(analyzeCommand("bash -c 'rm -rf ~'").verdict).toBe('deny');
     expect(analyzeCommand('sudo -u root rm -rf /').verdict).toBe('deny');

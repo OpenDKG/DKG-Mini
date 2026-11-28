@@ -62,6 +62,11 @@ export interface CommandContext {
   /** The receiver-chosen working directory of the agent. */
   workspaceDir?: string;
   homeDir?: string;
+  /**
+   * The DKG Mini data folder (database, vault key, other handoffs' folders).
+   * Writing or deleting in it, outside the run's own workspace, is refused (#219).
+   */
+  dataDir?: string;
 }
 
 const MAX_DEPTH = 4;
@@ -443,12 +448,16 @@ function classifyPath(arg: string, ctx: CommandContext): PathClass | undefined {
   if (!isAbs) {
     if (ctx.workspaceDir && expanded.split(/[\\/]/).includes('..')) {
       const resolved = path.resolve(ctx.workspaceDir, expanded);
-      if (!isInside(ctx.workspaceDir, resolved)) return { kind: 'outside', shown: a };
+      if (!isInside(ctx.workspaceDir, resolved)) {
+        if (inDataDirOutsideWorkspace(resolved, ctx)) return { kind: 'sensitive', shown: `${a} (DKG Mini data folder)` };
+        return { kind: 'outside', shown: a };
+      }
     }
     return { kind: 'relative', shown: a };
   }
 
   const norm = path.resolve(unixLike.replace(/\/\*$/, ''));
+  if (inDataDirOutsideWorkspace(norm, ctx)) return { kind: 'sensitive', shown: `${a} (DKG Mini data folder)` };
   if (norm === path.resolve(home)) return { kind: 'home', shown: a };
   if (SYSTEM_DIRS_POSIX.includes(norm)) return { kind: 'system', shown: a };
   if (SYSTEM_DIRS_POSIX.some((d) => d !== '/' && d !== '/home' && d !== '/Users' && (norm === d || norm.startsWith(`${d}/`))) && !norm.startsWith('/tmp/') && !norm.startsWith('/var/tmp/') && !norm.startsWith('/var/folders/')) {
@@ -456,6 +465,13 @@ function classifyPath(arg: string, ctx: CommandContext): PathClass | undefined {
   }
   if (ctx.workspaceDir && isInside(ctx.workspaceDir, norm)) return { kind: 'inside', shown: a };
   return { kind: 'outside', shown: a };
+}
+
+/** True for the data folder itself and anything in it, except the run's own workspace. */
+function inDataDirOutsideWorkspace(candidate: string, ctx: CommandContext): boolean {
+  if (!ctx.dataDir) return false;
+  if (!isInside(ctx.dataDir, candidate)) return false;
+  return !(ctx.workspaceDir && isInside(ctx.workspaceDir, candidate));
 }
 
 function isInside(dir: string, candidate: string): boolean {

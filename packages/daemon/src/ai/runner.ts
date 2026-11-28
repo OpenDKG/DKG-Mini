@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { HandoffPolicySchema } from '@dkg-mini/shared';
 import type {
   AgentHandoffPayload,
@@ -488,7 +490,7 @@ export class AgentRunner {
       if (handoff.requireApproval) {
         reasons.push('The sender asked for approval (requireApproval=true)');
       }
-      for (const hint of inspectInstructionText(combinedText, { workspaceDir: workspace.dir }).slice(0, 3)) {
+      for (const hint of inspectInstructionText(combinedText, { workspaceDir: workspace.dir, dataDir: this.realDataDir() }).slice(0, 3)) {
         reasons.push(`Instructions contain a risky command (${COMMAND_RISK_TITLES[hint.category ?? 'data_loss']}, ${hint.label}): \`${hint.segment}\``);
       }
     }
@@ -839,7 +841,7 @@ export class AgentRunner {
       const approvalReasons: string[] = [];
       let analysis: CommandAnalysis | undefined;
       if (stepResult.proposedCommand) {
-        analysis = analyzeCommand(stepResult.proposedCommand, { workspaceDir: live.workspaceDir });
+        analysis = analyzeCommand(stepResult.proposedCommand, { workspaceDir: live.workspaceDir, dataDir: this.realDataDir() });
         const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
         const trustLevel = this.resolveReceiverTrust(item, handoff).trust;
         const stepScan = this.guard.scanSync({
@@ -1036,6 +1038,15 @@ export class AgentRunner {
 
   /** Log bytes stored per run in this process (review S3). */
   private readonly logBytes = new Map<string, number>();
+
+  /** The data folder as a real path, so the command check compares like with like (#219 hard deny). */
+  private realDataDir(): string {
+    try {
+      return fs.realpathSync(this.dataDir);
+    } catch {
+      return path.resolve(this.dataDir);
+    }
+  }
 
   private log(runId: string, itemId: string, level: 'info' | 'warn' | 'error', rawLine: string): void {
     let line = truncateMiddle(rawLine, MAX_LOG_LINE_BYTES);
