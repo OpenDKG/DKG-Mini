@@ -144,7 +144,7 @@ import {
 } from './lib/drafts';
 import { startBackoffLoop } from './lib/backoff';
 import { runClipboardAi, type ClipboardAiState } from './lib/clipboardAi';
-import { deliveryState, ownActorKeys } from './lib/itemState';
+import { deliveryState, mergeItemList, ownActorKeys } from './lib/itemState';
 import { mergeRun, mergeRunList } from './lib/runState';
 import {
   composerNotice,
@@ -659,6 +659,45 @@ export function App() {
   // Load initial daemon state
   const refreshAll = useCallback(async () => {
     const requestedAt = Date.now();
+    // Secondary status endpoints are kicked off concurrently so a slow update/wiki/health check
+    // never blocks initial items rendering or hides live WebSocket updates (#220).
+    void daemonApi
+      .getDkgStatus()
+      .then((s) => {
+        if (s) setDkgStatus(s);
+      })
+      .catch(() => {});
+    void daemonApi
+      .getSettings()
+      .then((s) => {
+        if (s?.guardMode) setGuardMode(s.guardMode);
+      })
+      .catch(() => {});
+    void daemonApi
+      .getWikiStatus()
+      .then((w) => {
+        if (w) setWikiStatus(w);
+      })
+      .catch(() => {});
+    void daemonApi
+      .getUpdateStatus()
+      .then((u) => {
+        if (u) setUpdateStatus(u);
+      })
+      .catch(() => {});
+    void daemonApi
+      .getServicesHealth()
+      .then((h) => {
+        if (h) setServicesHealth(h);
+      })
+      .catch(() => {});
+    void daemonApi
+      .getAuthSession()
+      .then((a) => {
+        if (a) setAuthSession(a);
+      })
+      .catch(() => {});
+
     try {
       const [
         health,
@@ -666,40 +705,22 @@ export function App() {
         selfRes,
         fetchedContacts,
         fetchedHandoffs,
-        fetchedDkg,
         fetchedStaging,
         fetchedClipboard,
-        fetchedSettings,
         fetchedTeams,
-        fetchedWiki,
-        fetchedUpdates,
-        fetchedServicesHealth,
-        fetchedAuthSession,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
         daemonApi.getSelfIdentity(),
         daemonApi.getContacts(),
         daemonApi.getHandoffs(),
-        daemonApi.getDkgStatus().catch(() => null),
         daemonApi.getStaging().catch(() => []),
         daemonApi.getClipboardHistory().catch(() => []),
-        daemonApi.getSettings().catch(() => null),
         daemonApi.getTeams().catch(() => []),
-        daemonApi.getWikiStatus().catch(() => null),
-        daemonApi.getUpdateStatus().catch(() => null),
-        daemonApi.getServicesHealth().catch(() => null),
-        daemonApi.getAuthSession().catch(() => null),
       ]);
 
       if (health.ok) setDaemonOnline(true);
-      if (fetchedSettings?.guardMode) {
-        setGuardMode(fetchedSettings.guardMode);
-      }
-      if (fetchedWiki) setWikiStatus(fetchedWiki);
-      if (fetchedUpdates) setUpdateStatus(fetchedUpdates);
-      if (fetchedAuthSession) setAuthSession(fetchedAuthSession);
-      setItems(fetchedItems);
+      setItems((prev) => mergeItemList(prev, fetchedItems, requestedAt));
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
@@ -718,8 +739,6 @@ export function App() {
         }));
       }
       setLogsByRun((prev) => ({ ...normalizedLogs, ...prev }));
-      if (fetchedDkg) setDkgStatus(fetchedDkg);
-      if (fetchedServicesHealth) setServicesHealth(fetchedServicesHealth);
       setLoadState('ready');
     } catch {
       setDaemonOnline(false);
@@ -2690,6 +2709,21 @@ export function App() {
     return [target, ...filtered.filter((i) => i.id !== focusedItemId)];
   }, [items, activeMode, focusedItemId]);
 
+  // #116: a DKG node counts as "configured" once the daemon reports any node activity, or
+  // the account belongs to a team. Otherwise first-run shows a calm neutral "Standby".
+  const isDkgNodeConfigured =
+    Boolean(
+      dkgStatus &&
+        (dkgStatus.connected ||
+          (dkgStatus.queuedSyncCount ?? 0) > 0 ||
+          (dkgStatus.deadLetterCount ?? 0) > 0 ||
+          dkgStatus.lastWriteOkAt ||
+          dkgStatus.lastPollOkAt ||
+          dkgStatus.peerId),
+    ) ||
+    dkgStatus?.teamRole === 'pending' ||
+    dkgStatus?.teamRole === 'member';
+
   const inTauri = isTauriRuntime();
 
   // Matte obsidian interior; the mode-reactive tint is drawn by <ModeGlow>.
@@ -2924,6 +2958,7 @@ export function App() {
                   recordingDurationSec={recordingDurationSec}
                   guardMode={guardMode}
                   dkgConnected={Boolean(dkgStatus?.connected)}
+                  dkgConfigured={isDkgNodeConfigured}
                   daemonOnline={daemonOnline}
                   blackboxHealthState={servicesHealth?.blackbox.state}
                   dkgHealthState={servicesHealth?.dkg.state}

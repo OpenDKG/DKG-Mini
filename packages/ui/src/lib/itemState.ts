@@ -94,3 +94,27 @@ export function deliveryState(item: DeliveryItem, ownKeys: Set<string>): Deliver
         canRetry: true,
       };
 }
+
+/**
+ * A full list fetched at `requestedAtMs` must not clobber live items that
+ * arrived while the request was in flight (#220).
+ */
+export function mergeItemList(
+  current: WorkspaceItem[],
+  fetched: WorkspaceItem[],
+  requestedAtMs: number,
+): WorkspaceItem[] {
+  const known = new Map(current.map((item) => [item.id, item]));
+  const merged = fetched.map((item) => {
+    const mine = known.get(item.id);
+    return mine && Date.parse(mine.updatedAt) > Date.parse(item.updatedAt) ? mine : item;
+  });
+  const fetchedIds = new Set(fetched.map((item) => item.id));
+  const arrivedMeanwhile = current.filter((item) => {
+    if (fetchedIds.has(item.id)) return false;
+    const updatedAt = Date.parse(item.updatedAt) || 0;
+    const createdAt = Date.parse(item.createdAt) || 0;
+    return Math.max(updatedAt, createdAt) >= requestedAtMs;
+  });
+  return [...arrivedMeanwhile, ...merged];
+}

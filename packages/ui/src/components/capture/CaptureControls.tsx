@@ -734,6 +734,8 @@ interface CaptureSideRailProps {
   guardMode?: GuardMode | 'off';
   dkgConnected?: boolean;
   daemonOnline?: boolean;
+  /** False when no DKG node identity/settings exist yet — first-run neutral badge (#116). */
+  dkgConfigured?: boolean;
   blackboxHealthState?: ServiceHealthState;
   dkgHealthState?: ServiceHealthState;
   wikiStatus?: DkgWikiStatus | null;
@@ -765,6 +767,7 @@ export function CaptureSideRail({
   guardMode = 'strict',
   dkgConnected = false,
   daemonOnline = false,
+  dkgConfigured,
   blackboxHealthState,
   dkgHealthState,
   wikiStatus = null,
@@ -797,7 +800,16 @@ export function CaptureSideRail({
   }, [calcOpen, wikiOpen, onPopoverOpenChange]);
 
   const guardActive = String(guardMode) !== 'off';
-  const dkgStatusLabel = dkgConnected ? 'Connected' : daemonOnline ? 'Daemon Online (Queued)' : 'Offline';
+  // #116: first run — daemon is reachable but no DKG node has been configured yet.
+  // Show a calm neutral badge instead of Degraded/Offline so nothing looks broken.
+  const localStandby = daemonOnline && !dkgConnected && dkgConfigured === false;
+  const dkgStatusLabel = dkgConnected
+    ? 'Connected'
+    : localStandby
+      ? 'Local mode'
+      : daemonOnline
+        ? 'Daemon Online (Queued)'
+        : 'Offline';
   const shortVersion = formatShortVersion(appVersion);
 
   const blackboxHealth: ServiceHealthState =
@@ -805,9 +817,11 @@ export function CaptureSideRail({
   const dkgHealth: ServiceHealthState =
     dkgHealthState ?? (dkgConnected ? 'running' : daemonOnline ? 'degraded' : 'offline');
   const blackboxStateLabel = SERVICE_HEALTH_LABEL[blackboxHealth];
-  const dkgStateLabel = SERVICE_HEALTH_LABEL[dkgHealth];
+  const dkgStateLabel = localStandby ? 'Standby' : SERVICE_HEALTH_LABEL[dkgHealth];
   const blackboxDotClass = SERVICE_HEALTH_DOT[blackboxHealth] ?? 'bg-slate-500';
-  const dkgDotClass = SERVICE_HEALTH_DOT[dkgHealth] ?? 'bg-slate-500';
+  const dkgDotClass = localStandby
+    ? 'bg-slate-400'
+    : SERVICE_HEALTH_DOT[dkgHealth] ?? 'bg-slate-500';
 
   return (
     <aside
