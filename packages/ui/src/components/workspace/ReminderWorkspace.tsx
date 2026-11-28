@@ -11,7 +11,6 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlarmClock,
   AlertTriangle,
-  BellRing,
   Bot,
   Check,
   ChevronDown,
@@ -34,6 +33,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { useMotionPaused } from '../../lib/visibility';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { AiAssistBar } from './AiAssistBar';
@@ -45,7 +45,6 @@ import {
 
 interface ReminderWorkspaceProps {
   items: WorkspaceItem[];
-  activeAlerts: WorkspaceItem[];
   selfIdentity: ActorIdentity;
   contacts: ActorIdentity[];
   localAgents: ActorIdentity[];
@@ -57,8 +56,6 @@ interface ReminderWorkspaceProps {
     target?: TeamRecipientPickerValue,
   ) => Promise<void>;
   onSendReminder?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
-  onDismissAlert: (itemId: string) => Promise<void>;
-  onSnoozeAlert: (itemId: string, minutes?: number) => Promise<void>;
   onToggleDone: (item: WorkspaceItem) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -105,7 +102,6 @@ function formatCountdown(targetMs: number, nowMs: number): string {
 
 export function ReminderWorkspace({
   items,
-  activeAlerts,
   selfIdentity,
   contacts,
   localAgents,
@@ -113,8 +109,6 @@ export function ReminderWorkspace({
   daemonOnline = true,
   onCreateReminder,
   onSendReminder,
-  onDismissAlert,
-  onSnoozeAlert,
   onToggleDone,
   onReorderItems,
   onDelete,
@@ -154,10 +148,14 @@ export function ReminderWorkspace({
 
   const theme = MODE_THEMES.reminder;
 
+  // The countdown clock only ticks while someone can see it.
+  const clockPaused = useMotionPaused();
   useEffect(() => {
+    if (clockPaused) return;
+    setNowMs(Date.now());
     const t = setInterval(() => setNowMs(Date.now()), 5000);
     return () => clearInterval(t);
-  }, []);
+  }, [clockPaused]);
 
   useEffect(() => {
     if (!userToggledSchedulerRef.current) {
@@ -296,63 +294,6 @@ export function ReminderWorkspace({
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      {/* Active Alert Banner */}
-      <AnimatePresence>
-        {activeAlerts.map((alertItem) => (
-          <motion.div
-            key={`alert-${alertItem.id}`}
-            initial={{ opacity: 0, y: -10, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.95 }}
-            transition={SPRING_COZY}
-            className="flex flex-col gap-2 rounded-2xl p-3"
-            style={{
-              background:
-                'linear-gradient(135deg, rgba(251, 191, 36, 0.24), rgba(249, 115, 22, 0.16))',
-              border: '1px solid rgba(251, 191, 36, 0.65)',
-              boxShadow: '0 0 22px -6px rgba(251, 191, 36, 0.45)',
-            }}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex min-w-0 items-start gap-2.5">
-                <BellRing size={17} className="mt-0.5 shrink-0 animate-bounce text-amber-400" />
-                <div className="min-w-0">
-                  <p className="font-mono-axiom text-[9px] font-bold uppercase tracking-[0.16em] text-amber-300">
-                    Reminder Alarm Triggered
-                  </p>
-                  <p className="break-words text-xs font-bold text-[var(--text-primary)]">
-                    {alertItem.title}
-                  </p>
-                  {alertItem.body && alertItem.body !== alertItem.title && (
-                    <p className="mt-0.5 break-words text-[11px] text-[var(--text-secondary)]">
-                      {alertItem.body}
-                    </p>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => void onSnoozeAlert(alertItem.id, 5)}
-                className="cursor-pointer rounded-xl bg-black/35 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-black/55"
-                style={{ border: '1px solid rgba(251, 191, 36, 0.35)' }}
-              >
-                Snooze 5m
-              </button>
-              <button
-                type="button"
-                onClick={() => void onDismissAlert(alertItem.id)}
-                className="cursor-pointer rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-amber-300"
-              >
-                Acknowledge
-              </button>
-            </div>
-          </motion.div>
-        ))}
-      </AnimatePresence>
-
       {/* Collapsible Quick Scheduler Card */}
       <div
         className="rounded-2xl p-2.5"
@@ -565,6 +506,7 @@ export function ReminderWorkspace({
             return (
               <div
                 key={item.id}
+                data-item-id={item.id}
                 draggable={!dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {

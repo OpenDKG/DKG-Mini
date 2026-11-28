@@ -111,6 +111,7 @@ import {
 } from './lib/theme';
 import { MotionPausedContext, useDocumentVisible } from './lib/visibility';
 import { dueReminders, nextReminderDelayMs } from './lib/reminders';
+import { isOwnSendEcho, rememberCapped, routePeek } from './lib/notifications';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -320,6 +321,13 @@ export function App() {
     document.documentElement.dataset.motion = motionPaused ? 'paused' : 'running';
   }, [motionPaused]);
 
+  // Read by the WebSocket handler without re-subscribing when they change.
+  const selfActorIdRef = useRef(selfIdentity.actorId);
+  selfActorIdRef.current = selfIdentity.actorId;
+  const windowModeRef = useRef(windowMode);
+  windowModeRef.current = windowMode;
+  const ownSentTitlesRef = useRef(new Map<string, string>());
+  const nativeNotifiedRef = useRef(new Map<string, true>());
   const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
   const focusDnd = customization.focusDndMode;
 
@@ -371,20 +379,6 @@ export function App() {
         item.body && item.body !== item.title
           ? `${item.body} (${dueStr})`
           : `Scheduled for ${dueStr}`;
-
-      const toast: PeekNotificationData = {
-        id: `alarm_${item.id}`,
-        mode: 'reminder',
-        title: `Reminder: ${item.title}`,
-        body: detail,
-        itemId: item.id,
-        actionLabel: 'Open',
-        timestamp: new Date().toISOString(),
-      };
-
-      setPeekToasts((prev) =>
-        [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
-      );
 
       setActiveMode('reminder');
       setWindowMode('expanded');
@@ -769,9 +763,15 @@ export function App() {
             break;
           case 'inbox_delivery':
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
+            // The daemon also "delivers" what this user just sent: that is not news.
+            if (event.item.senderId === selfActorIdRef.current) {
+              rememberCapped(ownSentTitlesRef.current, event.item.id, event.item.title);
+              break;
+            }
             flashMood('happy', 2200);
             playChimeIfAllowed(playAlertChime);
             if (!focusDnd) {
+              rememberCapped(nativeNotifiedRef.current, event.item.id, true);
               void notifyUser(
                 `New ${event.item.mode} from ${event.item.senderHandle}`,
                 event.item.title,
@@ -800,16 +800,31 @@ export function App() {
             );
             break;
           case 'peek_notification': {
-            const toast: PeekNotificationData = {
-              id: event.id,
-              mode: event.mode,
-              title: event.title,
-              body: event.body,
-              itemId: event.itemId,
-              actionLabel: event.actionLabel,
-              timestamp: event.timestamp,
-            };
-            setPeekToasts((prev) => [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3));
+            const route = routePeek({
+              ownEcho: isOwnSendEcho(event, ownSentTitlesRef.current),
+              collapsedNativeWindow: isTauriRuntime() && windowModeRef.current !== 'expanded',
+              focusDnd,
+              alreadyNotified: Boolean(
+                event.itemId && nativeNotifiedRef.current.has(event.itemId),
+              ),
+            });
+            if (route === 'none') break;
+            if (route === 'native') {
+              void notifyUser(event.title, event.body);
+            } else {
+              const toast: PeekNotificationData = {
+                id: event.id,
+                mode: event.mode,
+                title: event.title,
+                body: event.body,
+                itemId: event.itemId,
+                actionLabel: event.actionLabel,
+                timestamp: event.timestamp,
+              };
+              setPeekToasts((prev) =>
+                [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
+              );
+            }
             if (!focusDnd) {
               playChimeIfAllowed(playAlertChime);
             }
@@ -2550,12 +2565,13 @@ export function App() {
 
       {/* Peek Notification Toasts */}
       <AnimatePresence>
-        {peekToasts.slice(0, 1).map((toast) => (
+        {(inTauri && !expanded ? [] : peekToasts.slice(0, 1)).map((toast) => (
           <PeekToast
             key={toast.id}
             notification={toast}
             dockSide={dockSide}
             expanded={expanded}
+            tabsAtTop={!isFullScreenMobile}
             customization={customization}
             onFocusItem={(n) => {
               setActiveMode(n.mode);
@@ -3257,14 +3273,14 @@ export function App() {
                             onClick={() => void handleSnoozeAlert(activeAlerts[0].id, 5)}
                             className="cursor-pointer rounded-lg bg-black/40 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-black/60"
                           >
-                            +5m
+                            Snooze 5m
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleDismissAlert(activeAlerts[0].id)}
                             className="cursor-pointer rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-amber-300"
                           >
-                            Stop
+                            Done
                           </button>
                         </div>
                       </div>
@@ -3365,7 +3381,6 @@ export function App() {
                       {activeMode === 'reminder' && (
                         <ReminderWorkspace
                           items={modeItems}
-                          activeAlerts={activeAlerts}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
@@ -3374,8 +3389,6 @@ export function App() {
                           onCreateReminder={handleCreateReminder}
                           onSendReminder={handleSendReminder}
                           onReorderItems={handleReorderItems}
-                          onDismissAlert={handleDismissAlert}
-                          onSnoozeAlert={handleSnoozeAlert}
                           onToggleDone={handleToggleReminderDone}
                           onDelete={handleDeleteItem}
                           onPopoverOpenChange={setAnyPopoverOpen}

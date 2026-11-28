@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowUpRight, Bell, X } from 'lucide-react';
 import type { UiCustomization, WorkspaceMode } from '@dkg-mini/shared';
 import type { DockSide } from '../../lib/tauri';
-import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { resolveModeTheme, TOAST_ENTER, TOAST_EXIT } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 import { MODE_ICON_MAP } from '../animated-icons';
+
+export const PEEK_TOAST_MS = 6500;
 
 export interface PeekNotificationData {
   id: string;
@@ -21,6 +23,8 @@ interface PeekToastProps {
   notification: PeekNotificationData;
   dockSide: DockSide;
   expanded: boolean;
+  /** The desktop panel has its mode tabs under the header; the phone layout has them at the bottom. */
+  tabsAtTop: boolean;
   customization: UiCustomization;
   onFocusItem: (notification: PeekNotificationData) => void;
   onDismiss: (id: string) => void;
@@ -30,6 +34,7 @@ export function PeekToast({
   notification,
   dockSide,
   expanded,
+  tabsAtTop,
   customization,
   onFocusItem,
   onDismiss,
@@ -39,20 +44,24 @@ export function PeekToast({
   const Icon = MODE_ICON_MAP[notification.mode];
   const isRight = dockSide === 'right';
 
+  // The timer belongs to the notification, not to the callback identity: a parent that
+  // re-renders every second (while recording, say) must not keep restarting it.
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
+
   useEffect(() => {
     if (hovered) return;
     const timer = setTimeout(() => {
-      onDismiss(notification.id);
-    }, 6500);
+      dismissRef.current(notification.id);
+    }, PEEK_TOAST_MS);
     return () => clearTimeout(timer);
-  }, [hovered, notification.id, onDismiss]);
+  }, [hovered, notification.id]);
 
   return (
     <motion.div
-      initial={{ opacity: 0, x: isRight ? 24 : -24, scale: 0.92 }}
-      animate={{ opacity: 1, x: 0, scale: 1 }}
-      exit={{ opacity: 0, x: isRight ? 24 : -24, scale: 0.92 }}
-      transition={SPRING_COZY}
+      initial={{ opacity: 0, y: -10 }}
+      animate={{ opacity: 1, y: 0, transition: TOAST_ENTER }}
+      exit={{ opacity: 0, y: -8, transition: TOAST_EXIT }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onClick={() => onFocusItem(notification)}
@@ -65,17 +74,17 @@ export function PeekToast({
         }
       }}
       className={cn(
-        'group fixed z-50 flex w-[250px] max-w-[calc(100vw-24px)] cursor-pointer flex-col gap-1 rounded-2xl p-2.5 text-left backdrop-blur-2xl cozy-morph',
+        'group fixed z-50 flex w-[250px] max-w-[calc(100vw-24px)] cursor-pointer flex-col gap-1 rounded-2xl p-2.5 text-left',
+        // In the open panel the toast sits below the header (and, on desktop, below the
+        // mode tabs) so Close, Settings and navigation stay usable while it shows.
         expanded
-          ? isRight
-            ? 'top-3 right-4'
-            : 'top-3 left-4'
+          ? cn(tabsAtTop ? 'top-[132px]' : 'top-[68px]', isRight ? 'right-4' : 'left-4')
           : isRight
             ? 'top-3 right-16'
             : 'top-3 left-16',
       )}
       style={{
-        background: 'rgba(10, 12, 22, 0.96)',
+        background: '#0a0c16',
         border: `1px solid ${modeTheme.accentHex}70`,
         boxShadow: `0 16px 36px -8px rgba(0,0,0,0.75), 0 0 22px -4px ${modeTheme.glowRgba}`,
       }}
