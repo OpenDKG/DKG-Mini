@@ -70,7 +70,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
-            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf \
+            xvfb xdotool dbus-x11
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -90,6 +91,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build workspace packages
         run: pnpm build
+      # beforeBuildCommand builds the UI and stages the daemon sidecar (scripts/prepare-sidecar.mjs).
       - name: Build unsigned installers
         run: pnpm exec tauri build --ci
       - name: Upload installers
@@ -107,6 +109,22 @@ jobs:
             src-tauri/target/release/bundle/macos/*.app
           if-no-files-found: error
           retention-days: 14
+      - name: Installed-app smoke test
+        id: smoke
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: node scripts/smoke-installed.mjs src-tauri/target/release/bundle 60
+      - name: Upload smoke result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-${{ matrix.os }}
+          path: smoke-result.json
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Rust unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
