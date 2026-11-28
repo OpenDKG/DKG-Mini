@@ -119,6 +119,39 @@ import {
   saveUiCustomization,
   SPRING_COZY,
 } from './lib/theme';
+import {
+  COMPOSER_TEXT_DRAFT,
+  SaveFailedError,
+  clearTextDraftIfEquals,
+  commitPendingSave,
+  composerPendingSave,
+  findPendingSave,
+  isSameComposerSave,
+  isSaveInFlight,
+  pendingSavesAreDurable,
+  queueComposerSave,
+  queueFormSave,
+  readTextDraft,
+  removeDraftEntry,
+  removePendingSave,
+  subscribeDraft,
+  usePendingSaves,
+  useSavedLateNotice,
+  writeTextDraft,
+  type ComposerInput,
+} from './lib/drafts';
+import { startBackoffLoop } from './lib/backoff';
+import { runClipboardAi, type ClipboardAiState } from './lib/clipboardAi';
+import { deliveryState, ownActorKeys } from './lib/itemState';
+import { mergeRun, mergeRunList } from './lib/runState';
+import {
+  composerNotice,
+  describeActionFailure,
+  describeSaveFailure,
+} from './lib/saveMessages';
+import { ClipboardAiReview } from './components/workspace/ClipboardAiReview';
+import { ConnectionNotice } from './components/workspace/ConnectionNotice';
+import type { QueuedLocalFile } from './components/workspace/DropShelf';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -228,6 +261,17 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
+  // Whether saved data has been read at all; an empty list means nothing until it has (#152).
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable'>('loading');
+  const [reconnecting, setReconnecting] = useState(false);
+  // Files picked in the Drop Shelf and not attached yet. Kept here so Send can see them (#145).
+  const [shelfQueue, setShelfQueue] = useState<QueuedLocalFile[]>([]);
+  const [clipboardAi, setClipboardAi] = useState<ClipboardAiState | null>(null);
+  const [clipboardSaving, setClipboardSaving] = useState(false);
+  const pendingSaves = usePendingSaves();
+  const waitingSave = composerPendingSave(pendingSaves);
+  const [savedLate, setSavedLate] = useSavedLateNotice();
+  const [composerHint, setComposerHint] = useState<string | null>(null);
   const [wsNonce, setWsNonce] = useState(0);
 
   // v0.2 states: DropShelf, Smart Clipboard, Voice, Peek Notifications, Context Menu, Drag
@@ -582,6 +626,7 @@ export function App() {
 
   // Load initial daemon state
   const refreshAll = useCallback(async () => {
+    const requestedAt = Date.now();
     try {
       const [
         health,
@@ -627,7 +672,7 @@ export function App() {
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
       setTeams(fetchedTeams);
-      setRuns(fetchedHandoffs.runs);
+      setRuns((prev) => mergeRunList(prev, fetchedHandoffs.runs, requestedAt));
       setStagedAttachments(fetchedStaging);
       setClipboardHistory(fetchedClipboard.slice(0, 20));
       const normalizedLogs: Record<string, HandoffLogLine[]> = {};
@@ -643,10 +688,22 @@ export function App() {
       setLogsByRun((prev) => ({ ...normalizedLogs, ...prev }));
       if (fetchedDkg) setDkgStatus(fetchedDkg);
       if (fetchedServicesHealth) setServicesHealth(fetchedServicesHealth);
+      setLoadState('ready');
     } catch {
       setDaemonOnline(false);
+      setLoadState((prev) => (prev === 'ready' ? 'ready' : 'unreachable'));
     }
   }, []);
+
+  const handleRetryConnection = useCallback(async () => {
+    setReconnecting(true);
+    try {
+      await refreshAll();
+      setWsNonce((n) => n + 1);
+    } finally {
+      setReconnecting(false);
+    }
+  }, [refreshAll]);
 
   useEffect(() => {
     if (!daemonOnline) {
@@ -722,7 +779,7 @@ export function App() {
             setItems((prev) => prev.filter((i) => i.id !== event.itemId));
             break;
           case 'handoff_status':
-            setRuns((prev) => [event.run, ...prev.filter((r) => r.runId !== event.run.runId)]);
+            setRuns((prev) => mergeRun(prev, event.run));
             if (event.run.status === 'awaiting_approval') {
               flashMood('alert', 0);
               playChimeIfAllowed(playAlertChime);
@@ -1698,25 +1755,11 @@ export function App() {
         );
         return res.deletedCount;
       }
-      let removed = 0;
-      setItems((prev) => {
-        const kept = prev.filter((i) => {
-          const isChat = i.mode === 'message' || i.mode === 'handoff';
-          if (!isChat) return true;
-          const matches =
-            target === 'all' ||
-            i.recipient?.handle === target ||
-            i.recipient?.actorId === target ||
-            i.senderHandle === target ||
-            i.senderId === target;
-          if (matches) removed += 1;
-          return !matches;
-        });
-        return kept;
-      });
-      return removed;
+      const message = "Nothing was cleared: DKG Mini's background service can't be reached.";
+      showBanner(message, 'warning');
+      throw new Error(message);
     },
-    [daemonOnline],
+    [daemonOnline, showBanner],
   );
 
   // Micro-tool slash command executor
@@ -1775,11 +1818,64 @@ export function App() {
     };
   };
 
-  // Magic Input Submit -> Parse Intent + optional Staged Attachments
-  const handleMagicSubmit = async (text: string) => {
+  const upsertItem = useCallback((item: WorkspaceItem) => {
+    setItems((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
+  }, []);
+
+  /**
+   * Sends the composer's waiting save. The composer is emptied, and success is shown,
+   * only once the daemon has the item. `auto` is a retry the user did not just press.
+   */
+  const runComposerSave = async (id: string, trigger: 'manual' | 'auto') => {
+    if (isSaveInFlight(id)) return;
+    const hadFailed = Boolean(findPendingSave(id)?.problem);
+    setComposerHint(null);
     setSubmitting(true);
-    setBotMood('thinking');
-    const attachmentsToSend = attachedFiles.length > 0 ? attachedFiles : undefined;
+    if (trigger === 'manual') setBotMood('thinking');
+    try {
+      const result = await commitPendingSave(id, daemonApi);
+      if (result.status !== 'saved') return;
+      const { item, record } = result;
+      upsertItem(item);
+      clearTextDraftIfEquals(COMPOSER_TEXT_DRAFT, record.text ?? '');
+      const sentIds = new Set((record.attachments ?? []).map((a) => a.id));
+      setAttachedIds((prev) => prev.filter((a) => !sentIds.has(a)));
+      const late = trigger === 'auto' || hadFailed;
+      setSavedLate(
+        late
+          ? { itemId: item.id, mode: item.mode, title: item.title, savedAt: new Date().toISOString() }
+          : null,
+      );
+      if (trigger === 'manual') {
+        setActiveMode(item.mode);
+        setBotMood('sending');
+        playChimeIfAllowed(playSendChime);
+        setTimeout(() => {
+          flashMood('happy', 1800);
+          playChimeIfAllowed(playSuccessChime);
+        }, 420);
+      } else {
+        flashMood('happy', 1800);
+        playChimeIfAllowed(playSuccessChime);
+      }
+    } catch {
+      // The record keeps the reason; the composer shows it and keeps the text.
+      if (trigger === 'manual') {
+        flashMood('error', 2600);
+        playChimeIfAllowed(playErrorChime);
+      } else {
+        flashMood('idle', 0);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+  const runComposerSaveRef = useRef(runComposerSave);
+  runComposerSaveRef.current = runComposerSave;
+
+  // Magic Input Submit -> queue the save, then parse and create it in the daemon
+  const handleMagicSubmit = async (text: string) => {
+    if (submitting) return;
     const effectiveRecipients =
       selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient];
     const primaryRecipient = effectiveRecipients[0] ?? selectedRecipient;
@@ -1787,162 +1883,146 @@ export function App() {
       effectiveRecipients.some((r) => r.kind !== 'self') && visibility === 'private'
         ? 'team_swm'
         : visibility;
-    try {
-      if (daemonOnline) {
-        if (attachmentsToSend) {
-          const parsedRes = await daemonApi.parseIntent({
-            text,
-            preferredMode: activeMode,
-            recipient: primaryRecipient,
-            recipients: effectiveRecipients,
-            visibility: effectiveVisibility,
-            autoSave: false,
-            utcOffsetMinutes: -new Date().getTimezoneOffset(),
-          });
-          const createdItem = await daemonApi.createItem({
-            mode: parsedRes.parsed.mode,
-            title: parsedRes.parsed.title,
-            body: parsedRes.parsed.body,
-            dueAt: parsedRes.parsed.dueAt,
-            recipient: primaryRecipient,
-            recipients: effectiveRecipients,
-            targetAgent: parsedRes.parsed.targetAgent,
-            checklist: parsedRes.parsed.checklist,
-            sticky: parsedRes.parsed.stickyColor
-              ? { color: parsedRes.parsed.stickyColor, pinned: false }
-              : undefined,
-            attachments: attachmentsToSend,
-            visibility: effectiveVisibility,
-          });
-          setBotMood('sending');
-          playChimeIfAllowed(playSendChime);
-          setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
-          setActiveMode(createdItem.mode);
-          setAttachedIds([]);
-          if (parsedRes.parsed.dueAtWarning) showBanner(parsedRes.parsed.dueAtWarning);
-        } else {
-          const res = await daemonApi.parseIntent({
-            text,
-            preferredMode: activeMode,
-            recipient: primaryRecipient,
-            recipients: effectiveRecipients,
-            visibility: effectiveVisibility,
-            autoSave: true,
-            utcOffsetMinutes: -new Date().getTimezoneOffset(),
-          });
-          if (res.parsed.dueAtWarning) showBanner(res.parsed.dueAtWarning);
-          setBotMood('sending');
-          playChimeIfAllowed(playSendChime);
-          if (res.item) {
-            const createdItem = res.item;
-            setItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
-            setActiveMode(createdItem.mode);
-          } else {
-            setActiveMode(res.parsed.mode);
-          }
-        }
-        setTimeout(() => {
-          flashMood('happy', 1800);
-          playChimeIfAllowed(playSuccessChime);
-        }, 420);
-      } else {
-        const now = new Date().toISOString();
-        const localItem: WorkspaceItem = {
-          id: `local_${Date.now().toString(36)}`,
-          mode: activeMode,
-          title: text.slice(0, 72),
-          body: text,
-          senderId: selfIdentity.actorId,
-          senderHandle: selfIdentity.handle,
-          senderKind: 'human',
-          recipient: primaryRecipient,
-          recipients: effectiveRecipients,
-          attachments: attachmentsToSend,
-          status: 'active',
-          visibility: effectiveVisibility,
-          ...(activeMode === 'sticky' ? { sticky: { color: 'sun', pinned: false } } : {}),
-          ...(activeMode === 'plan'
-            ? {
-                checklist: text
-                  .split(/\n|;|•/)
-                  .map((s) => s.trim())
-                  .filter(Boolean)
-                  .map((s, idx) => ({ id: `step_${idx}_${Date.now()}`, text: s, done: false })),
-              }
-            : {}),
-          createdAt: now,
-          updatedAt: now,
-        };
-        setBotMood('sending');
-        playChimeIfAllowed(playSendChime);
-        setItems((prev) => [localItem, ...prev]);
-        setAttachedIds([]);
-        setTimeout(() => {
-          flashMood('happy', 1600);
-          playChimeIfAllowed(playSuccessChime);
-        }, 380);
-      }
-    } catch {
-      flashMood('error', 2600);
-      playChimeIfAllowed(playErrorChime);
-    } finally {
-      setSubmitting(false);
-    }
+    const input: ComposerInput = {
+      text,
+      mode: activeMode,
+      target: {
+        recipient: primaryRecipient,
+        recipients: effectiveRecipients,
+        visibility: effectiveVisibility,
+      },
+      attachments: attachedFiles,
+      attachmentIds: attachedIds,
+    };
+    const waiting = composerPendingSave();
+    if (waiting && !isSameComposerSave(waiting, input)) removePendingSave(waiting.id);
+    const record = queueComposerSave(input);
+    await runComposerSave(record.id, 'manual');
   };
 
-  const createLocalOrDaemonItem = async (
+  /** Changing where or what to send cancels the automatic save of the earlier choice. */
+  const cancelWaitingSave = useCallback((hint: string) => {
+    const waiting = composerPendingSave();
+    if (!waiting || isSaveInFlight(waiting.id)) return;
+    removePendingSave(waiting.id);
+    setComposerHint(readTextDraft(COMPOSER_TEXT_DRAFT).trim() ? hint : null);
+  }, []);
+  const CHANGED_HINT = 'Changed, so it will not be saved automatically. Press Enter to save it.';
+
+  // After a reload, show the waiting text with the target it will be saved with.
+  useEffect(() => {
+    const waiting = composerPendingSave();
+    if (!waiting?.target || !waiting.text) return;
+    if (!readTextDraft(COMPOSER_TEXT_DRAFT).trim()) {
+      writeTextDraft(COMPOSER_TEXT_DRAFT, waiting.text);
+    }
+    setActiveMode(waiting.mode);
+    setSelectedRecipient(waiting.target.recipient);
+    setSelectedRecipients(waiting.target.recipients);
+    setVisibility(waiting.target.visibility);
+    setAttachedIds((waiting.attachments ?? []).map((a) => a.id));
+  }, []);
+
+  // Editing or clearing the text cancels the automatic save of the old text.
+  useEffect(
+    () =>
+      subscribeDraft(COMPOSER_TEXT_DRAFT, () => {
+        const waiting = composerPendingSave();
+        const current = readTextDraft(COMPOSER_TEXT_DRAFT).trim();
+        if (!current) setComposerHint(null);
+        if (waiting && current !== waiting.text) cancelWaitingSave(CHANGED_HINT);
+      }),
+    [cancelWaitingSave],
+  );
+
+  // Save what is waiting as soon as the daemon is back (and after a reload).
+  useEffect(() => {
+    if (!daemonOnline || loadState !== 'ready') return;
+    const waiting = composerPendingSave();
+    if (waiting && waiting.problem?.kind !== 'rejected') {
+      void runComposerSaveRef.current(waiting.id, 'auto');
+    }
+  }, [daemonOnline, loadState]);
+
+  // A request that got no answer while the connection stayed up is tried again.
+  const unansweredId = waitingSave?.problem?.kind === 'unreachable' ? waitingSave.id : undefined;
+  useEffect(() => {
+    if (!daemonOnline || !unansweredId) return;
+    return startBackoffLoop(() => runComposerSaveRef.current(unansweredId, 'auto'), {
+      baseMs: 5_000,
+      maxMs: 60_000,
+    });
+  }, [daemonOnline, unansweredId]);
+
+  const composerSaveNotice = composerNotice({
+    waiting: waitingSave,
+    saving: submitting,
+    daemonOnline,
+    durable: pendingSavesAreDurable(),
+    savedLate,
+    hint: composerHint,
+    onRetry: () => {
+      const waiting = composerPendingSave();
+      if (waiting) void runComposerSave(waiting.id, 'manual');
+    },
+    onCancel: () => cancelWaitingSave('Kept as a draft only. Press Enter to save it.'),
+    onDismissSaved: () => setSavedLate(null),
+  });
+
+  /**
+   * Creates an item for any other form or button. Resolves only when the daemon has
+   * it; otherwise throws a message for the form, which keeps what the user entered.
+   */
+  const createDaemonItem = async (
     mode: WorkspaceMode,
     partial: Partial<WorkspaceItem> & { title: string; body?: string },
-  ) => {
+  ): Promise<WorkspaceItem> => {
     const fallbackRecipient = partial.recipient ?? partial.recipients?.[0] ?? selectedRecipient;
-    if (daemonOnline) {
-      const created = await daemonApi.createItem({
-        mode,
-        title: partial.title,
-        body: partial.body ?? '',
-        dueAt: partial.dueAt,
-        recipient: fallbackRecipient,
-        recipients: partial.recipients,
-        checklist: partial.checklist,
-        sticky: partial.sticky,
-        handoff: partial.handoff,
-        attachments: partial.attachments,
-        visibility: partial.visibility ?? visibility,
-      });
-      setItems((prev) => [created, ...prev.filter((i) => i.id !== created.id)]);
-      return created;
-    }
-
-    const now = new Date().toISOString();
-    const local: WorkspaceItem = {
-      id: `local_${Date.now().toString(36)}`,
+    const record = queueFormSave({
       mode,
-      title: partial.title,
+      title: partial.title.slice(0, 200),
       body: partial.body ?? '',
       dueAt: partial.dueAt,
-      senderId: selfIdentity.actorId,
-      senderHandle: selfIdentity.handle,
-      senderKind: 'human',
       recipient: fallbackRecipient,
       recipients: partial.recipients,
+      targetAgent: partial.targetAgent,
       checklist: partial.checklist,
       sticky: partial.sticky,
       handoff: partial.handoff,
       attachments: partial.attachments,
-      status: 'active',
       visibility: partial.visibility ?? visibility,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setItems((prev) => [local, ...prev]);
-    return local;
+    });
+    try {
+      const result = await commitPendingSave(record.id, daemonApi);
+      if (result.status !== 'saved') throw new Error('Not saved. Please try again.');
+      upsertItem(result.item);
+      return result.item;
+    } catch (err) {
+      if (err instanceof SaveFailedError) {
+        // Keep the record only if the item may exist, so that trying again cannot duplicate it.
+        if (!err.outcomeUnknown) removePendingSave(record.id);
+        throw new Error(describeSaveFailure(err));
+      }
+      throw err;
+    }
+  };
+
+  /** For buttons that have no form to show an error in. */
+  const reportFailure = (what: string, err: unknown) => {
+    showBanner(describeActionFailure(what, err), 'warning');
+    flashMood('error', 2200);
+    playChimeIfAllowed(playErrorChime);
   };
 
   const handleDeleteItem = async (id: string) => {
-    if (daemonOnline && !id.startsWith('local_')) {
+    try {
       await daemonApi.deleteItem(id);
+    } catch (err) {
+      reportFailure('Not deleted', err);
+      return;
     }
     setItems((prev) => prev.filter((i) => i.id !== id));
+    removeDraftEntry('note:edits', id);
   };
 
   const handleAnchorVm = async (id: string) => {
@@ -1971,21 +2051,27 @@ export function App() {
   };
 
   const handleUpdateSticky = async (id: string, sticky: StickyMeta) => {
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, sticky } : i)));
-    if (daemonOnline && !id.startsWith('local_')) {
+    try {
       const updated = await daemonApi.updateItem(id, { sticky });
       setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+    } catch (err) {
+      reportFailure('Sticky change not saved', err);
     }
   };
 
   const handleQuickSticky = async (color: StickyColor, target?: TeamRecipientPickerValue) => {
+    try {
+      await createDaemonItem('sticky', {
+        title: 'Quick Sticky',
+        body: 'Pinned to Cozy Board',
+        sticky: { color, pinned: false },
+        ...resolveTargetPatch(target),
+      });
+    } catch (err) {
+      reportFailure('Sticky not created', err);
+      return;
+    }
     playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('sticky', {
-      title: 'Quick Sticky',
-      body: 'Pinned to Cozy Board',
-      sticky: { color, pinned: false },
-      ...resolveTargetPatch(target),
-    });
     flashMood('happy', 1400);
   };
 
@@ -1995,8 +2081,7 @@ export function App() {
     color: StickyColor,
     target?: TeamRecipientPickerValue,
   ) => {
-    playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('sticky', {
+    await createDaemonItem('sticky', {
       title,
       body,
       sticky: { color, pinned: false },
@@ -2011,8 +2096,7 @@ export function App() {
     body: string,
     target?: TeamRecipientPickerValue,
   ) => {
-    playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('note', {
+    await createDaemonItem('note', {
       title,
       body,
       ...resolveTargetPatch(target),
@@ -2032,35 +2116,14 @@ export function App() {
       visibility?: Visibility;
     },
   ) => {
-    const prevItem = items.find((i) => i.id === id);
-    setItems((prev) =>
-      prev.map((i) =>
-        i.id === id
-          ? {
-              ...i,
-              ...(patch.title !== undefined ? { title: patch.title } : {}),
-              ...(patch.body !== undefined ? { body: patch.body } : {}),
-              ...(patch.checklist !== undefined ? { checklist: patch.checklist } : {}),
-              ...(patch.recipient !== undefined ? { recipient: patch.recipient } : {}),
-              ...(patch.recipients !== undefined ? { recipients: patch.recipients } : {}),
-              ...(patch.visibility !== undefined ? { visibility: patch.visibility } : {}),
-              updatedAt: new Date().toISOString(),
-            }
-          : i,
-      ),
-    );
+    let updated: WorkspaceItem;
     try {
-      if (daemonOnline && !id.startsWith('local_')) {
-        const updated = await daemonApi.updateItem(id, patch);
-        setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
-      }
-      flashMood('happy', 1400);
+      updated = await daemonApi.updateItem(id, patch);
     } catch (err) {
-      if (prevItem) {
-        setItems((prev) => prev.map((i) => (i.id === id ? prevItem : i)));
-      }
-      throw err;
+      throw new Error(describeActionFailure('Change not saved', err));
     }
+    setItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+    flashMood('happy', 1400);
   };
 
   const handleReorderItems = useCallback(
@@ -2068,26 +2131,32 @@ export function App() {
       const orderMap = new Map<string, number>();
       orderedIds.forEach((id, idx) => orderMap.set(id, idx));
 
-      setItems((prev) =>
-        prev.map((item) => {
+      // The dragged order shows at once and is put back if the daemon does not store it.
+      let previous: WorkspaceItem[] = [];
+      setItems((prev) => {
+        previous = prev;
+        return prev.map((item) => {
           if (item.mode !== mode) return item;
           const nextOrder = orderMap.get(item.id);
           return nextOrder !== undefined ? { ...item, sortOrder: nextOrder } : item;
-        }),
-      );
+        });
+      });
 
-      if (daemonOnline) {
-        const remoteIds = orderedIds.filter((id) => !id.startsWith('local_'));
-        if (remoteIds.length > 0) {
-          const res = await daemonApi.reorderItems(mode, remoteIds);
-          if (res.items?.length) {
-            const updatedById = new Map(res.items.map((i) => [i.id, i]));
-            setItems((prev) => prev.map((i) => updatedById.get(i.id) ?? i));
-          }
+      try {
+        const res = await daemonApi.reorderItems(mode, orderedIds);
+        if (res.items?.length) {
+          const updatedById = new Map(res.items.map((i) => [i.id, i]));
+          setItems((prev) => prev.map((i) => updatedById.get(i.id) ?? i));
         }
+      } catch (err) {
+        const oldOrder = new Map(previous.map((i) => [i.id, i.sortOrder]));
+        setItems((prev) =>
+          prev.map((i) => (oldOrder.has(i.id) ? { ...i, sortOrder: oldOrder.get(i.id) } : i)),
+        );
+        showBanner(describeActionFailure('New order not saved', err), 'warning');
       }
     },
-    [daemonOnline],
+    [showBanner],
   );
 
   const formatTargetLabel = (patch: ReturnType<typeof resolveTargetPatch>) =>
@@ -2101,7 +2170,7 @@ export function App() {
     const patch = resolveTargetPatch(target);
     try {
       await handleUpdateItemText(itemId, patch);
-      showBanner(`Sticky sent to ${formatTargetLabel(patch)}`);
+      showBanner(`Sticky saved for ${formatTargetLabel(patch)}. Its card shows whether it was sent.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to send sticky';
       showBanner(msg, 'warning');
@@ -2115,7 +2184,7 @@ export function App() {
     const patch = resolveTargetPatch(target);
     try {
       await handleUpdateItemText(itemId, patch);
-      showBanner(`Reminder sent to ${formatTargetLabel(patch)}`);
+      showBanner(`Reminder saved for ${formatTargetLabel(patch)}. Its card shows whether it was sent.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to send reminder';
       showBanner(msg, 'warning');
@@ -2131,8 +2200,7 @@ export function App() {
     checklist: ChecklistStep[],
     target?: TeamRecipientPickerValue,
   ) => {
-    playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('plan', {
+    await createDaemonItem('plan', {
       title,
       body,
       checklist,
@@ -2165,7 +2233,7 @@ export function App() {
               : recipients.length === 1
                 ? recipients[0].displayName || recipients[0].handle
                 : `${recipients[0].displayName || recipients[0].handle} +${recipients.length - 1}`;
-        showBanner(`Plan shared with ${label}`);
+        showBanner(`Plan saved for ${label}. Its card shows whether it was sent.`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update plan';
@@ -2177,11 +2245,13 @@ export function App() {
   };
 
   const handleUpdateChecklist = async (itemId: string, checklist: ChecklistStep[]) => {
-    setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, checklist } : i)));
-    if (daemonOnline && !itemId.startsWith('local_')) {
-      const updated = await daemonApi.updateItem(itemId, { checklist });
-      setItems((prev) => prev.map((i) => (i.id === itemId ? updated : i)));
+    let updated: WorkspaceItem;
+    try {
+      updated = await daemonApi.updateItem(itemId, { checklist });
+    } catch (err) {
+      throw new Error(describeActionFailure('Step change not saved', err));
     }
+    setItems((prev) => prev.map((i) => (i.id === itemId ? updated : i)));
   };
 
   const handleCreateReminder = async (
@@ -2189,8 +2259,7 @@ export function App() {
     dueAt: string,
     target?: TeamRecipientPickerValue,
   ) => {
-    playChimeIfAllowed(playSendChime);
-    await createLocalOrDaemonItem('reminder', {
+    await createDaemonItem('reminder', {
       title,
       body: title,
       dueAt,
@@ -2206,9 +2275,12 @@ export function App() {
       if (next.length === 0) stopReminderAlarmLoop();
       return next;
     });
-    setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)));
-    if (daemonOnline && !itemId.startsWith('local_')) {
-      await daemonApi.updateItem(itemId, { status: 'done' });
+    try {
+      const updated = await daemonApi.updateItem(itemId, { status: 'done' });
+      setItems((prev) => prev.map((i) => (i.id === itemId ? updated : i)));
+    } catch (err) {
+      reportFailure('Alarm stopped, but the reminder is not marked done', err);
+      return;
     }
     flashMood('happy', 1600);
     playChimeIfAllowed(playSuccessChime);
@@ -2216,17 +2288,20 @@ export function App() {
 
   const handleSnoozeAlert = async (itemId: string, minutes = 5) => {
     const nextDue = new Date(Date.now() + minutes * 60_000).toISOString();
-    triggeredReminderIdsRef.current.delete(itemId);
     setActiveAlerts((prev) => {
       const next = prev.filter((a) => a.id !== itemId);
       if (next.length === 0) stopReminderAlarmLoop();
       return next;
     });
-    setItems((prev) =>
-      prev.map((i) => (i.id === itemId ? { ...i, dueAt: nextDue, status: 'active' } : i)),
-    );
-    if (daemonOnline && !itemId.startsWith('local_')) {
-      await daemonApi.updateItem(itemId, { dueAt: nextDue, status: 'active' });
+    try {
+      const updated = await daemonApi.updateItem(itemId, { dueAt: nextDue, status: 'active' });
+      triggeredReminderIdsRef.current.delete(itemId);
+      setItems((prev) => prev.map((i) => (i.id === itemId ? updated : i)));
+    } catch (err) {
+      // Quiet for the snooze time on this screen, without pretending a new time was stored.
+      setTimeout(() => triggeredReminderIdsRef.current.delete(itemId), minutes * 60_000);
+      reportFailure(`Alarm paused for ${minutes}m on this screen only; the new time is not saved`, err);
+      return;
     }
     flashMood('idle', 0);
     showBanner(`Snoozed reminder for ${minutes}m`);
@@ -2234,20 +2309,22 @@ export function App() {
 
   const handleToggleReminderDone = async (item: WorkspaceItem) => {
     const nextStatus = item.status === 'done' ? 'active' : 'done';
-    setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: nextStatus } : i)));
-    if (daemonOnline && !item.id.startsWith('local_')) {
-      await daemonApi.updateItem(item.id, { status: nextStatus });
+    try {
+      const updated = await daemonApi.updateItem(item.id, { status: nextStatus });
+      setItems((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
+    } catch (err) {
+      reportFailure('Reminder not changed', err);
     }
   };
 
   const handleAckInbox = async (itemId: string) => {
-    setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)));
-    if (daemonOnline && !itemId.startsWith('local_')) {
-      await daemonApi.ackInboxItem(itemId, {
-        actorId: selfIdentity.actorId,
-        status: 'done',
-      });
+    try {
+      await daemonApi.ackInboxItem(itemId, { actorId: selfIdentity.actorId, status: 'done' });
+    } catch (err) {
+      reportFailure('Not marked done', err);
+      return;
     }
+    setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, status: 'done' } : i)));
     flashMood('happy', 1500);
   };
 
@@ -2289,39 +2366,61 @@ export function App() {
       requireApproval: payload.requireApproval,
     };
 
-    let item: WorkspaceItem;
-    if (daemonOnline) {
-      item = await daemonApi.createItem({
-        mode: 'handoff',
-        title: payload.instructions.slice(0, 64),
-        body: payload.instructions,
-        recipient: primaryRecipient,
-        recipients: payload.recipients,
-        targetAgent: targetRuntime,
-        handoff,
-        visibility: effectiveVisibility,
-      });
-      setItems((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
-    } else {
-      item = await createLocalOrDaemonItem('handoff', {
-        title: payload.instructions.slice(0, 64),
-        body: payload.instructions,
-        recipient: primaryRecipient,
-        recipients: payload.recipients,
-        targetAgent: targetRuntime,
-        handoff,
-        visibility: effectiveVisibility,
-      });
-    }
+    // Throws when the daemon does not have it; the form then keeps the instructions.
+    const item = await createDaemonItem('handoff', {
+      title: payload.instructions.slice(0, 64),
+      body: payload.instructions,
+      recipient: primaryRecipient,
+      recipients: payload.recipients,
+      targetAgent: targetRuntime,
+      handoff,
+      visibility: effectiveVisibility,
+    });
 
-    if (payload.hasLocalTarget && daemonOnline && !item.id.startsWith('local_')) {
-      const { run } = await daemonApi.runHandoff(item.id);
-      setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-    } else if (!payload.hasLocalTarget) {
-      showBanner(`Handoff dispatched via Team SWM to ${payload.targetHandle}`);
+    if (payload.hasLocalTarget) {
+      try {
+        const { run } = await daemonApi.runHandoff(item.id);
+        setRuns((prev) => mergeRun(prev, run));
+      } catch (err) {
+        // Not thrown: the handoff is saved, and submitting the form again would duplicate it.
+        reportFailure('Handoff saved, but not started. Press Run on its card', err);
+        return;
+      }
+    } else {
+      const label = deliveryState(item, ownActorKeys(selfIdentity, localAgents)).label;
+      showBanner(`Handoff saved for ${payload.targetHandle}. ${label}.`);
     }
     playChimeIfAllowed(playSendChime);
     flashMood('sending', 1500);
+  };
+
+  const handleRunHandoff = async (itemId: string) => {
+    try {
+      const { run } = await daemonApi.runHandoff(itemId);
+      setRuns((prev) => mergeRun(prev, run));
+    } catch (err) {
+      reportFailure('Handoff not started', err);
+    }
+  };
+
+  const handleApproveRun = async (runId: string) => {
+    try {
+      const { run } = await daemonApi.approveHandoff(runId);
+      // The reply can be older than the "completed" event that already arrived (#139).
+      setRuns((prev) => mergeRun(prev, run));
+    } catch (err) {
+      reportFailure('Approval not received', err);
+    }
+  };
+
+  const handleRejectRun = async (runId: string) => {
+    try {
+      const { run } = await daemonApi.rejectHandoff(runId);
+      setRuns((prev) => mergeRun(prev, run));
+      flashMood('idle', 0);
+    } catch (err) {
+      reportFailure('Rejection not received', err);
+    }
   };
 
   const handleClipboardAction = async (
@@ -2333,25 +2432,86 @@ export function App() {
       return;
     }
     if (action === 'sticky') {
+      try {
+        await createDaemonItem('sticky', {
+          title: clipText.slice(0, 64),
+          body: clipText,
+          sticky: { color: 'sky', pinned: false },
+        });
+      } catch (err) {
+        reportFailure('Sticky not created', err);
+        return;
+      }
       setActiveMode('sticky');
-      await createLocalOrDaemonItem('sticky', {
-        title: clipText.slice(0, 64),
-        body: clipText,
-        sticky: { color: 'sky', pinned: false },
-      });
       flashMood('happy', 1500);
       return;
     }
-    if (action === 'summarize') {
+    await handleClipboardAi(action, clipText);
+  };
+
+  const handleClipboardAi = async (action: 'summarize' | 'translate', source: string) => {
+    setClipboardAi({ action, source, status: 'working' });
+    const next = await runClipboardAi(action, source, daemonApi.aiAssist);
+    // Closed or replaced while waiting: drop the late answer.
+    setClipboardAi((current) =>
+      current && current.action === action && current.source === source ? next : current,
+    );
+  };
+
+  const handleSaveClipboardAi = async () => {
+    if (!clipboardAi || clipboardAi.status !== 'ready' || !clipboardAi.text) return;
+    const kind = clipboardAi.action === 'summarize' ? 'Summary' : 'Translation';
+    const about = clipboardAi.source.replace(/\s+/g, ' ').trim().slice(0, 60);
+    setClipboardSaving(true);
+    try {
+      await handleCreateNote(`${kind}: ${about}`, clipboardAi.text);
+      setClipboardAi(null);
       setActiveMode('note');
-      await handleMagicSubmit(`Summarize:\n${clipText}`);
-      return;
-    }
-    if (action === 'translate') {
-      setActiveMode('note');
-      await handleMagicSubmit(`Translate to English:\n${clipText}`);
+      showBanner(`${kind} saved as a note`);
+    } catch (err) {
+      const saveError = err instanceof Error ? err.message : 'Not saved';
+      setClipboardAi((current) => (current ? { ...current, saveError } : current));
+    } finally {
+      setClipboardSaving(false);
     }
   };
+
+  const handleRetrySync = async (itemId: string) => {
+    try {
+      await daemonApi.syncDkg();
+      const fresh = await daemonApi.getItems();
+      setItems(fresh);
+      const item = fresh.find((i) => i.id === itemId);
+      if (item && deliveryState(item, ownActorKeys(selfIdentity, localAgents)).kind === 'waiting') {
+        const status = await daemonApi.getDkgStatus().catch(() => null);
+        showBanner(
+          `Still waiting to sync${status?.lastError ? `: ${status.lastError}` : ''}`,
+          'warning',
+        );
+      }
+    } catch (err) {
+      showBanner(describeActionFailure('Could not sync', err), 'warning');
+    }
+  };
+
+  // The daemon sends no event when an item's sync flag changes, so look while one is
+  // waiting. The wait grows to a minute; a newly waiting item starts it again.
+  const waitingKey = useMemo(() => {
+    const own = ownActorKeys(selfIdentity, localAgents);
+    return items
+      .filter((i) => deliveryState(i, own).kind === 'waiting')
+      .map((i) => i.id)
+      .sort()
+      .join(',');
+  }, [items, selfIdentity, localAgents]);
+  const queuedSyncCount = dkgStatus?.queuedSyncCount;
+  useEffect(() => {
+    if (!daemonOnline || !waitingKey) return;
+    return startBackoffLoop(() => daemonApi.getItems().then(setItems), {
+      baseMs: 1_500,
+      maxMs: 60_000,
+    });
+  }, [daemonOnline, waitingKey, queuedSyncCount]);
 
   const handleContextMenu = (e: MouseEvent) => {
     e.preventDefault();
@@ -3256,6 +3416,21 @@ export function App() {
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
                 <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+                  {loadState === 'ready' && !daemonOnline && (
+                    <ConnectionNotice
+                      state="stale"
+                      retrying={reconnecting}
+                      onRetry={() => void handleRetryConnection()}
+                    />
+                  )}
+                  {loadState !== 'ready' ? (
+                    // No "nothing here yet" screen before the saved items have been read.
+                    <ConnectionNotice
+                      state={loadState}
+                      retrying={reconnecting}
+                      onRetry={() => void handleRetryConnection()}
+                    />
+                  ) : (
                   <Suspense fallback={null}>
                     <AnimatePresence mode="wait">
                       <motion.div
@@ -3267,6 +3442,7 @@ export function App() {
                       >
                         {activeMode === 'note' && (
                         <NoteWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3283,6 +3459,7 @@ export function App() {
                       )}
                       {activeMode === 'sticky' && (
                         <StickyWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3303,6 +3480,7 @@ export function App() {
                       )}
                       {activeMode === 'reminder' && (
                         <ReminderWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           activeAlerts={activeAlerts}
                           selfIdentity={selfIdentity}
@@ -3322,6 +3500,7 @@ export function App() {
                       )}
                       {activeMode === 'plan' && (
                         <PlanWorkspace
+                          onRetrySync={handleRetrySync}
                           items={modeItems}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
@@ -3341,9 +3520,12 @@ export function App() {
                         <MessageWorkspace
                           items={modeItems}
                           selfIdentity={selfIdentity}
+                          localAgents={localAgents}
+                          onRetrySync={handleRetrySync}
                           daemonOnline={daemonOnline}
                           onAckItem={handleAckInbox}
                           onReplyTo={(recipient) => {
+                            cancelWaitingSave(CHANGED_HINT);
                             setSelectedRecipient(recipient);
                             setVisibility('team_swm');
                           }}
@@ -3370,32 +3552,16 @@ export function App() {
                           guardMode={guardMode}
                           daemonOnline={daemonOnline}
                           onCreateHandoff={handleCreateHandoff}
-                          onRunHandoff={async (itemId) => {
-                            if (daemonOnline) {
-                              const { run } = await daemonApi.runHandoff(itemId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-                            }
-                          }}
-                          onApproveRun={async (runId) => {
-                            if (daemonOnline) {
-                              const { run } = await daemonApi.approveHandoff(runId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-                            }
-                            flashMood('happy', 1600);
-                          }}
-                          onRejectRun={async (runId) => {
-                            if (daemonOnline) {
-                              const { run } = await daemonApi.rejectHandoff(runId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
-                            }
-                            flashMood('idle', 0);
-                          }}
+                          onRunHandoff={handleRunHandoff}
+                          onApproveRun={handleApproveRun}
+                          onRejectRun={handleRejectRun}
                           onDeleteItem={handleDeleteItem}
                         />
                       )}
                     </motion.div>
                     </AnimatePresence>
                   </Suspense>
+                  )}
                 </div>
 
                 {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
@@ -3411,6 +3577,16 @@ export function App() {
                     onPopoverOpenChange={setAnyPopoverOpen}
                   />
 
+                  {clipboardAi && (
+                    <ClipboardAiReview
+                      state={clipboardAi}
+                      saving={clipboardSaving}
+                      onSave={() => void handleSaveClipboardAi()}
+                      onRetry={() => void handleClipboardAi(clipboardAi.action, clipboardAi.source)}
+                      onDiscard={() => setClipboardAi(null)}
+                    />
+                  )}
+
                   <Suspense fallback={null}>
                     <AnimatePresence>
                       {dropShelfOpen && (
@@ -3421,14 +3597,17 @@ export function App() {
                           customization={customization}
                           stagedAttachments={stagedAttachments}
                           attachedIds={attachedIds}
+                          queue={shelfQueue}
+                          onQueueChange={setShelfQueue}
                           incomingFiles={incomingDropFiles}
                           onClearIncomingFiles={() => setIncomingDropFiles([])}
                           onStagedChange={setStagedAttachments}
-                          onToggleAttach={(id) =>
+                          onToggleAttach={(id) => {
+                            cancelWaitingSave(CHANGED_HINT);
                             setAttachedIds((prev) =>
                               prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-                            )
-                          }
+                            );
+                          }}
                           onClose={() => setDropShelfOpen(false)}
                         />
                       )}
@@ -3459,7 +3638,13 @@ export function App() {
                     dropShelfOpen={dropShelfOpen}
                     injectedText={injectedDraft}
                     onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
-                    onDetachFile={(id) => setAttachedIds((prev) => prev.filter((x) => x !== id))}
+                    onDetachFile={(id) => {
+                      cancelWaitingSave(CHANGED_HINT);
+                      setAttachedIds((prev) => prev.filter((x) => x !== id));
+                    }}
+                    saveNotice={composerSaveNotice}
+                    unattachedFileCount={shelfQueue.length}
+                    onShowDropShelf={() => setDropShelfOpen(true)}
                     onToggleVoiceTts={() =>
                       updateCustomization({
                         ...customization,
@@ -3473,9 +3658,18 @@ export function App() {
                       }
                     }}
                     onExecuteMicroCommand={handleExecuteMicroCommand}
-                    onChangeRecipient={setSelectedRecipient}
-                    onChangeRecipients={setSelectedRecipients}
-                    onChangeVisibility={setVisibility}
+                    onChangeRecipient={(next) => {
+                      cancelWaitingSave(CHANGED_HINT);
+                      setSelectedRecipient(next);
+                    }}
+                    onChangeRecipients={(next) => {
+                      cancelWaitingSave(CHANGED_HINT);
+                      setSelectedRecipients(next);
+                    }}
+                    onChangeVisibility={(next) => {
+                      cancelWaitingSave(CHANGED_HINT);
+                      setVisibility(next);
+                    }}
                     onPopoverOpenChange={setAnyPopoverOpen}
                     onTypingChange={(typing) => {
                       setIsTyping(typing);

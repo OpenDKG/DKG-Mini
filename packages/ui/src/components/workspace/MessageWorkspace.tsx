@@ -6,10 +6,8 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
-  Lock,
   MessageSquare,
   Reply,
-  ShieldCheck,
   Sparkles,
   Trash2,
   User,
@@ -23,12 +21,16 @@ import {
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 
 interface MessageWorkspaceProps {
   items: WorkspaceItem[];
   selfIdentity: ActorIdentity;
+  localAgents?: ActorIdentity[];
   daemonOnline?: boolean;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onAckItem: (itemId: string) => Promise<void>;
   onReplyTo: (recipient: RecipientRef) => void;
   onDraftToMagicInput?: (text: string) => void;
@@ -46,7 +48,9 @@ function renderRecipientIcon(kind: RecipientRef['kind']) {
 export function MessageWorkspace({
   items,
   selfIdentity,
+  localAgents = [],
   daemonOnline = false,
+  onRetrySync,
   onAckItem,
   onReplyTo,
   onDraftToMagicInput,
@@ -58,6 +62,7 @@ export function MessageWorkspace({
   const [aiError, setAiError] = useState<string | null>(null);
 
   const theme = MODE_THEMES.message;
+  const ownKeys = ownActorKeys(selfIdentity, localAgents);
 
   const isSentItem = (item: WorkspaceItem) =>
     item.senderId === selfIdentity.actorId || item.senderHandle === selfIdentity.handle;
@@ -100,7 +105,7 @@ export function MessageWorkspace({
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      {/* Header: Filter Pills + Active/Unread & E2E SWM Badges */}
+      {/* Header: Filter Pills + Active/Unread counts */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
           className="inline-flex rounded-xl p-0.5"
@@ -149,10 +154,6 @@ export function MessageWorkspace({
           <span className="font-mono-axiom text-[10px] text-slate-400">
             {filteredMessages.length} chat{filteredMessages.length === 1 ? '' : 's'}
           </span>
-          <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300">
-            <ShieldCheck size={10} style={{ color: theme.accentHex }} />
-            <span>SWM E2E</span>
-          </span>
         </div>
       </div>
 
@@ -168,7 +169,7 @@ export function MessageWorkspace({
         daemonOnline={daemonOnline}
         compact
         triggerLabel="AI Draft Chat"
-        placeholder="Draft an encrypted DKG Chat message to send via Magic Input…"
+        placeholder="Describe a message to draft; you send it from the box below…"
         onApply={(res) => {
           onDraftToMagicInput?.(res.text);
         }}
@@ -187,7 +188,8 @@ export function MessageWorkspace({
             {filter === 'all' ? 'DKG Chat (Humans & Bots)' : `No ${filter} messages yet`}
           </p>
           <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
-            Messages between humans &amp; AI agents are end-to-end encrypted over DKG SWM.
+            Messages for others are shared through your DKG node. Each one shows whether it has left
+            this device.
           </p>
           <p className="mt-1.5 text-[10px] text-slate-400">
             Pick a @human, @agent, or @team recipient in Magic Input below to start chatting.
@@ -281,17 +283,14 @@ export function MessageWorkspace({
                         </span>
                       )}
 
-                      <span
-                        className="font-mono-axiom inline-flex shrink-0 items-center gap-0.5 rounded bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300"
-                        title="End-to-end encrypted over DKG SWM"
-                      >
-                        <Lock size={9} />
-                        <span>SWM</span>
-                      </span>
+                      <DeliveryBadge
+                        state={deliveryState(item, ownKeys)}
+                        onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                      />
 
                       {item.status === 'done' && (
                         <span className="font-mono-axiom shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
-                          Ack
+                          Done
                         </span>
                       )}
                     </div>

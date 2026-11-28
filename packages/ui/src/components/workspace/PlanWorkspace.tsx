@@ -38,6 +38,8 @@ import {
 import { SPRING_COZY } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -79,6 +81,7 @@ interface PlanWorkspaceProps {
     },
   ) => Promise<void>;
   onUpdateChecklist: (itemId: string, checklist: ChecklistStep[]) => Promise<void>;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onAnchorVm: (itemId: string) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
@@ -95,6 +98,7 @@ export function PlanWorkspace({
   onCreatePlan,
   onUpdatePlan,
   onUpdateChecklist,
+  onRetrySync,
   onAnchorVm,
   onReorderItems,
   onDelete,
@@ -108,6 +112,9 @@ export function PlanWorkspace({
   const [editingBodies, setEditingBodies] = usePersistedDraft<Record<string, string>>('plan:editingBodies', {});
   const [editingTitles, setEditingTitles] = usePersistedDraft<Record<string, string>>('plan:editingTitles', {});
   const [savingMetaId, setSavingMetaId] = useState<string | null>(null);
+  // One step change at a time per plan, so a second click cannot undo the first.
+  const [savingStepsId, setSavingStepsId] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<{ itemId: string; message: string } | null>(null);
   const [planTarget, setPlanTarget] = useState<TeamRecipientPickerValue>({
     visibility: 'private',
     recipients: [
@@ -249,8 +256,8 @@ export function PlanWorkspace({
         const existingLower = new Set(existingSteps.map((s) => s.text.trim().toLowerCase()));
         const uniqueNew = generated.filter((s) => !existingLower.has(s.text.trim().toLowerCase()));
         const toAppend = uniqueNew.length > 0 ? uniqueNew : generated;
-        setNewSteps((prev) => ({ ...prev, [item.id]: '' }));
         await onUpdateChecklist(item.id, [...existingSteps, ...toAppend]);
+        setNewSteps((prev) => ({ ...prev, [item.id]: '' }));
       }
     } catch (err) {
       setAiStepsError(err instanceof Error ? err.message : 'AI step generation failed');
@@ -259,7 +266,23 @@ export function PlanWorkspace({
     }
   };
 
+  /** Resolves true only when the daemon stored the new checklist. */
+  const saveSteps = async (itemId: string, checklist: ChecklistStep[]): Promise<boolean> => {
+    setSavingStepsId(itemId);
+    setSaveError(null);
+    try {
+      await onUpdateChecklist(itemId, checklist);
+      return true;
+    } catch (err) {
+      setSaveError({ itemId, message: err instanceof Error ? err.message : 'Step not saved.' });
+      return false;
+    } finally {
+      setSavingStepsId(null);
+    }
+  };
+
   const toggleStep = async (item: WorkspaceItem, stepId: string) => {
+    if (savingStepsId) return;
     playClickTick();
     const steps = item.checklist ?? [];
     const nowIso = new Date().toISOString();
@@ -273,7 +296,7 @@ export function PlanWorkspace({
         completedAt: nextDone ? nowIso : undefined,
       };
     });
-    await onUpdateChecklist(item.id, updated);
+    await saveSteps(item.id, updated);
   };
 
   const toggleExpandCard = (item: WorkspaceItem) => {
@@ -300,9 +323,15 @@ export function PlanWorkspace({
     const nextTitle = (editingTitles[item.id] ?? item.title).trim() || item.title;
     const nextBody = editingBodies[item.id] ?? item.body;
     setSavingMetaId(item.id);
+    setSaveError(null);
     try {
       await onUpdatePlan(item.id, { title: nextTitle, body: nextBody });
       setEditDetailsOpenIds((prev) => ({ ...prev, [item.id]: false }));
+    } catch (err) {
+      setSaveError({
+        itemId: item.id,
+        message: err instanceof Error ? err.message : 'Plan not saved.',
+      });
     } finally {
       setSavingMetaId(null);
     }
@@ -310,14 +339,15 @@ export function PlanWorkspace({
 
   const addStep = async (item: WorkspaceItem) => {
     const label = (newSteps[item.id] ?? '').trim();
-    if (!label) return;
+    if (!label || savingStepsId) return;
     const steps = item.checklist ?? [];
     const next: ChecklistStep[] = [
       ...steps,
       { id: `step_${Date.now().toString(36)}`, text: label, done: false },
     ];
-    setNewSteps((prev) => ({ ...prev, [item.id]: '' }));
-    await onUpdateChecklist(item.id, next);
+    if (await saveSteps(item.id, next)) {
+      setNewSteps((prev) => ({ ...prev, [item.id]: '' }));
+    }
   };
 
   const handleDragStart = (e: DragEvent<HTMLDivElement>, id: string) => {
@@ -520,10 +550,16 @@ export function PlanWorkspace({
                           >
                             {completedCount}/{steps.length} · {pct}%
                           </span>
+                          {item.visibility !== 'private' && (
+                            <DeliveryBadge
+                              state={deliveryState(item, ownActorKeys(selfIdentity, localAgents))}
+                              onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                            />
+                          )}
                           {justShared ? (
                             <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                               <Check size={9} />
-                              <span>Shared on DKG!</span>
+                              <span>Saved</span>
                             </span>
                           ) : (
                             item.visibility !== 'private' && (
@@ -643,6 +679,7 @@ export function PlanWorkspace({
                             <button
                               key={step.id}
                               type="button"
+                              disabled={savingStepsId === item.id}
                               onPointerDown={() => setDragDisabled(true)}
                               onClick={() => void toggleStep(item, step.id)}
                               className="flex cursor-pointer items-start gap-2 rounded-xl px-2 py-1 text-left transition hover:bg-[var(--surface-chip)]"
@@ -691,6 +728,15 @@ export function PlanWorkspace({
                           ))
                         )}
                       </div>
+
+                      {saveError?.itemId === item.id && (
+                        <p
+                          role="alert"
+                          className="rounded-lg border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[11px] text-amber-200"
+                        >
+                          {saveError.message}
+                        </p>
+                      )}
 
                       {/* Inline add step + Edit Details toggle */}
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
@@ -818,7 +864,7 @@ export function PlanWorkspace({
                                   background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
                                 }}
                               >
-                                {savingMetaId === item.id ? 'Syncing…' : 'Save & Sync Details'}
+                                {savingMetaId === item.id ? 'Saving…' : 'Save Details'}
                               </button>
                             </div>
                           )}

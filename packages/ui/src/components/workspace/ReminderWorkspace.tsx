@@ -36,6 +36,8 @@ import {
 import { SPRING_COZY } from '../../lib/theme';
 import { playReminderAlarm } from '../../lib/sound';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -51,6 +53,7 @@ interface ReminderWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onCreateReminder: (
     title: string,
     dueAt: string,
@@ -112,6 +115,7 @@ export function ReminderWorkspace({
   teams = [],
   daemonOnline = true,
   onCreateReminder,
+  onRetrySync,
   onSendReminder,
   onDismissAlert,
   onSnoozeAlert,
@@ -123,6 +127,7 @@ export function ReminderWorkspace({
   const [title, setTitle] = usePersistedDraft('reminder:title', '');
   const [dueLocal, setDueLocal] = usePersistedDraft('reminder:dueLocal', () => toLocalDatetimeInputValue(getQuickDate('5m')));
   const [submitting, setSubmitting] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [schedulerOpen, setSchedulerOpen] = usePersistedDraft('reminder:schedulerOpen', items.length === 0);
   const userToggledSchedulerRef = useRef(false);
@@ -226,11 +231,15 @@ export function ReminderWorkspace({
     const cleanTitle = title.trim() || 'Quick Reminder';
     const targetDate = overrideDate ?? (dueLocal ? new Date(dueLocal) : getQuickDate('5m'));
     setSubmitting(true);
+    setScheduleError(null);
     try {
       await onCreateReminder(cleanTitle, targetDate.toISOString(), target);
       setTitle('');
       userToggledSchedulerRef.current = true;
       setSchedulerOpen(false);
+    } catch (err) {
+      // The title and time stay in the form.
+      setScheduleError(err instanceof Error ? err.message : 'Reminder not saved.');
     } finally {
       setSubmitting(false);
     }
@@ -474,6 +483,15 @@ export function ReminderWorkspace({
                   </button>
                 </div>
 
+                {scheduleError && (
+                  <p
+                    role="alert"
+                    className="mt-2 rounded-lg border border-amber-400/45 bg-amber-400/12 px-2 py-1.5 text-[11px] text-amber-200"
+                  >
+                    {scheduleError}
+                  </p>
+                )}
+
                 {/* Team SWM Multi-Select Target */}
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
                   <span className="font-mono-axiom text-[9px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
@@ -670,17 +688,23 @@ export function ReminderWorkspace({
                               </span>
                             </span>
                           )}
+                          {item.visibility !== 'private' && (
+                            <DeliveryBadge
+                              state={deliveryState(item, ownActorKeys(selfIdentity, localAgents))}
+                              onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                            />
+                          )}
                           {justSent ? (
                             <span className="font-mono-axiom inline-flex items-center gap-0.5 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                               <Check size={9} />
-                              <span>Sent!</span>
+                              <span>Saved</span>
                             </span>
                           ) : (
                             item.visibility !== 'private' && (
                               <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-amber-300">
                                 <Users size={9} />
                                 <span>
-                                  Shared · {formatRecipientSummary(item.visibility, itemRecipients)}
+                                  For {formatRecipientSummary(item.visibility, itemRecipients)}
                                 </span>
                               </span>
                             )

@@ -1,4 +1,5 @@
-import { usePersistedDraft } from '../../lib/drafts';
+import { COMPOSER_TEXT_DRAFT, usePersistedDraft } from '../../lib/drafts';
+import type { ComposerNotice } from '../../lib/saveMessages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -71,6 +72,9 @@ interface SpeechRecognitionInstanceLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstanceLike;
 
+/** Outlives the composer, so reopening the panel does not insert the same text again. */
+let consumedInjectionNonce: number | null = null;
+
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
@@ -108,6 +112,11 @@ interface MagicInputProps {
   onSubmit: (text: string) => Promise<void>;
   /** When set, plain sends are blocked and this text is shown as the reason (#142). */
   sendBlockedHint?: string;
+  /** The state of a save that is running, waiting or just confirmed. */
+  saveNotice?: ComposerNotice | null;
+  /** Files waiting in the Drop Shelf that are not attached yet (#145). */
+  unattachedFileCount?: number;
+  onShowDropShelf?: () => void;
 }
 
 const VISIBILITY_OPTIONS: Array<{
@@ -117,7 +126,7 @@ const VISIBILITY_OPTIONS: Array<{
   icon: typeof Lock;
 }> = [
   { value: 'private', label: 'Private', hint: 'Local SQLite + WM only', icon: Lock },
-  { value: 'team_swm', label: 'Team SWM', hint: 'AES-256-GCM P2P sync', icon: Globe },
+  { value: 'team_swm', label: 'Team SWM', hint: 'Shared through your DKG node', icon: Globe },
   { value: 'verifiable_vm', label: 'Verifiable VM', hint: 'SWM + On-chain UAL', icon: ShieldCheck },
 ];
 
@@ -157,8 +166,12 @@ export function MagicInput({
   onTypingChange,
   onSubmit,
   sendBlockedHint,
+  saveNotice,
+  unattachedFileCount = 0,
+  onShowDropShelf,
 }: MagicInputProps) {
-  const [text, setText] = usePersistedDraft('magic-input:text', '');
+  const [text, setText] = usePersistedDraft(COMPOSER_TEXT_DRAFT, '');
+  const [sendHeldForFiles, setSendHeldForFiles] = useState(false);
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
@@ -193,7 +206,6 @@ export function MagicInput({
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pttHeldRef = useRef(false);
   const suppressNextClickRef = useRef(false);
-  const lastInjectedNonceRef = useRef<number | null>(null);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
   const visInfo = VISIBILITY_OPTIONS.find((v) => v.value === visibility) ?? VISIBILITY_OPTIONS[0];
@@ -203,9 +215,14 @@ export function MagicInput({
   const microToolResult = useMemo(() => evaluateMicroTool(text), [text]);
 
   useEffect(() => {
-    if (injectedText?.text && injectedText.nonce !== lastInjectedNonceRef.current) {
-      lastInjectedNonceRef.current = injectedText.nonce;
-      setText(injectedText.text);
+    if (injectedText?.text && injectedText.nonce !== consumedInjectionNonce) {
+      consumedInjectionNonce = injectedText.nonce;
+      // Added to what is already typed: inserting must never erase unsent text.
+      setText((current) =>
+        current.trim() && current.trim() !== injectedText.text.trim()
+          ? `${current.trimEnd()}\n${injectedText.text}`
+          : injectedText.text,
+      );
       onTypingChange(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -227,7 +244,7 @@ export function MagicInput({
     sticky: 'Quick desk sticky — color & pin it to your board…',
     reminder: 'Remind me in 1m (or tomorrow at 10:00) to review auth PR…',
     plan: 'Draft a checklist: 1. Audit endpoints 2. Run tests…',
-    message: 'Write encrypted team mail to @human or @agent…',
+    message: 'Write a message to @human or @agent…',
     handoff: 'Delegate a task to @owner/opencode with guardrails…',
   };
 
@@ -391,7 +408,11 @@ export function MagicInput({
     }
   };
 
-  const handleSend = async () => {
+  useEffect(() => {
+    if (unattachedFileCount === 0) setSendHeldForFiles(false);
+  }, [unattachedFileCount]);
+
+  const handleSend = async (withoutShelfFiles = false) => {
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
     // A plain message needs a recipient (#142). Only slash commands are not blocked.
@@ -405,7 +426,13 @@ export function MagicInput({
       return;
     }
 
-    setText('');
+    if (unattachedFileCount > 0 && !withoutShelfFiles) {
+      setSendHeldForFiles(true);
+      return;
+    }
+    setSendHeldForFiles(false);
+
+    // The text stays here. It is cleared when the save is confirmed (#137, #99).
     onTypingChange(false);
     if (voiceActive) stopVoice();
     await onSubmit(trimmed);
@@ -851,6 +878,81 @@ export function MagicInput({
         )}
       </AnimatePresence>
 
+      {unattachedFileCount > 0 && (
+        <div
+          data-testid="composer-unattached-files"
+          role={sendHeldForFiles ? 'alert' : 'status'}
+          className={cn(
+            'mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5',
+            sendHeldForFiles
+              ? 'border-amber-400/70 bg-amber-400/20'
+              : 'border-amber-400/35 bg-amber-500/10',
+          )}
+        >
+          <p className="min-w-0 text-[10px] font-semibold leading-snug text-amber-200">
+            {sendHeldForFiles ? 'Not sent: ' : ''}
+            {unattachedFileCount} file{unattachedFileCount === 1 ? ' is' : 's are'} not attached yet.
+            Press “Stage” in the Drop Shelf to attach {unattachedFileCount === 1 ? 'it' : 'them'}.
+          </p>
+          <div className="flex shrink-0 items-center gap-1">
+            {!dropShelfOpen && onShowDropShelf && (
+              <button
+                type="button"
+                onClick={onShowDropShelf}
+                className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white"
+              >
+                Show Drop Shelf
+              </button>
+            )}
+            {sendHeldForFiles && (
+              <button
+                type="button"
+                onClick={() => void handleSend(true)}
+                className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white"
+              >
+                Send without {unattachedFileCount === 1 ? 'it' : 'them'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Whether the text below is saved */}
+      <div aria-live="polite">
+        {saveNotice && (
+          <div
+            data-testid="composer-save-notice"
+            data-tone={saveNotice.tone}
+            className={cn(
+              'mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5',
+              saveNotice.tone === 'warning' && 'border-amber-400/55 bg-amber-400/15 text-amber-200',
+              saveNotice.tone === 'success' &&
+                'border-emerald-400/45 bg-emerald-500/15 text-emerald-200',
+              (saveNotice.tone === 'saving' || saveNotice.tone === 'hint') &&
+                'border-white/[0.1] bg-white/[0.04] text-slate-300',
+            )}
+          >
+            <p className="min-w-0 flex-1 break-words text-[10px] font-semibold leading-snug">
+              {saveNotice.text}
+            </p>
+            {saveNotice.actions.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1">
+                {saveNotice.actions.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    onClick={action.onClick}
+                    className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-white/20"
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Textarea */}
       <div className="flex items-start gap-2 px-1">
         <Sparkles
@@ -861,6 +963,8 @@ export function MagicInput({
         <textarea
           rows={2}
           value={text}
+          // Locked only while saving, so the saved text and the box cannot drift apart.
+          readOnly={submitting}
           onChange={(e) => {
             setText(e.target.value);
             onTypingChange(e.target.value.trim().length > 0);

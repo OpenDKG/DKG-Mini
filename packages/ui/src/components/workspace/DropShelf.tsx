@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type Dispatch,
+  type DragEvent,
+  type SetStateAction,
+} from 'react';
 import { motion } from 'motion/react';
 import {
   Check,
@@ -18,7 +26,7 @@ import { openTauriCapturesFolder } from '../../lib/tauri';
 import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
-interface QueuedLocalFile {
+export interface QueuedLocalFile {
   localId: string;
   file: File;
   exifStripped: boolean;
@@ -31,6 +39,9 @@ interface DropShelfProps {
   customization: UiCustomization;
   stagedAttachments: StagedAttachment[];
   attachedIds: string[];
+  /** Picked but not yet staged. Owned by the app: the composer checks it before sending (#145). */
+  queue: QueuedLocalFile[];
+  onQueueChange: Dispatch<SetStateAction<QueuedLocalFile[]>>;
   incomingFiles?: File[];
   onClearIncomingFiles?: () => void;
   onStagedChange: (next: StagedAttachment[]) => void;
@@ -106,13 +117,14 @@ export function DropShelf({
   customization,
   stagedAttachments,
   attachedIds,
+  queue,
+  onQueueChange: setQueue,
   incomingFiles,
   onClearIncomingFiles,
   onStagedChange,
   onToggleAttach,
   onClose,
 }: DropShelfProps) {
-  const [queue, setQueue] = useState<QueuedLocalFile[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [stagingAll, setStagingAll] = useState(false);

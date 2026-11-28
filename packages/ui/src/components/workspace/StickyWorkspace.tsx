@@ -34,6 +34,8 @@ import {
 } from '@dkg-mini/shared';
 import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -51,6 +53,7 @@ interface StickyWorkspaceProps {
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
   onUpdateStickyContent?: (id: string, title: string, body: string) => Promise<void>;
   onQuickCreate: (color: StickyColor, target?: TeamRecipientPickerValue) => Promise<void>;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onCreateAiSticky?: (
     title: string,
     body: string,
@@ -84,6 +87,7 @@ export function StickyWorkspace({
   onUpdateSticky,
   onUpdateStickyContent,
   onQuickCreate,
+  onRetrySync,
   onCreateAiSticky,
   onSendSticky,
   onReorderItems,
@@ -547,16 +551,22 @@ export function StickyWorkspace({
                       ))}
                     </div>
 
+                    {item.visibility !== 'private' && (
+                      <DeliveryBadge
+                        state={deliveryState(item, ownActorKeys(selfIdentity, localAgents))}
+                        onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                      />
+                    )}
                     {justSent ? (
                       <span className="font-mono-axiom inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                         <Check size={9} />
-                        <span>Sent!</span>
+                        <span>Saved</span>
                       </span>
                     ) : (
                       item.visibility !== 'private' && (
                         <span
                           className="font-mono-axiom inline-flex min-w-0 max-w-[115px] items-center gap-1 rounded-full bg-black/25 px-1.5 py-0.5 text-[9px] text-[var(--text-secondary)]"
-                          title={`Shared with ${formatRecipientSummary(item.visibility, itemRecipients)}`}
+                          title={`For ${formatRecipientSummary(item.visibility, itemRecipients)}`}
                         >
                           <Users size={9} className="shrink-0" style={{ color: palette.accent }} />
                           <span className="truncate">

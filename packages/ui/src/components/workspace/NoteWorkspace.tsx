@@ -8,6 +8,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Pencil,
   Search,
   ShieldCheck,
   Sparkles,
@@ -26,6 +27,10 @@ import {
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { DeliveryBadge } from './DeliveryBadge';
+import { NoteEditor } from './NoteEditor';
+import { deliveryState, ownActorKeys } from '../../lib/itemState';
+import { noteEditPatch, type NoteEdit } from '../../lib/noteEdit';
 import { AiAssistBar, invokeAiAssist } from './AiAssistBar';
 import {
   formatRecipientSummary,
@@ -56,6 +61,7 @@ interface NoteWorkspaceProps {
     },
   ) => Promise<void>;
   onAnchorVm: (id: string) => Promise<void>;
+  onRetrySync?: (itemId: string) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onPopoverOpenChange?: (open: boolean) => void;
@@ -82,11 +88,16 @@ export function NoteWorkspace({
   onCreateNote,
   onUpdateNote,
   onAnchorVm,
+  onRetrySync,
   onReorderItems,
   onDelete,
   onPopoverOpenChange,
 }: NoteWorkspaceProps) {
   const [query, setQuery] = usePersistedDraft('note:query', '');
+  // Unsaved edits survive reloads; a note leaves this map only after a confirmed save or Cancel.
+  const [edits, setEdits] = usePersistedDraft<Record<string, NoteEdit>>('note:edits', {});
+  const [savingEditId, setSavingEditId] = useState<string | null>(null);
+  const [editError, setEditError] = useState<{ itemId: string; message: string } | null>(null);
   const [anchoringId, setAnchoringId] = useState<string | null>(null);
   const [copiedUalId, setCopiedUalId] = useState<string | null>(null);
   const [expandedNoteIds, setExpandedNoteIds] = useState<Record<string, boolean>>({});
@@ -106,6 +117,42 @@ export function NoteWorkspace({
   const [dragDisabled, setDragDisabled] = useState(false);
 
   const theme = MODE_THEMES.note;
+  const ownKeys = ownActorKeys(selfIdentity, localAgents);
+
+  const closeEdit = (id: string) => {
+    setEdits((prev) => {
+      const { [id]: _closed, ...rest } = prev;
+      return rest;
+    });
+    setEditError((current) => (current?.itemId === id ? null : current));
+  };
+
+  const saveEdit = async (item: WorkspaceItem) => {
+    const edit = edits[item.id];
+    if (!edit || !onUpdateNote || savingEditId) return;
+    const result = noteEditPatch(item, edit);
+    if (result.kind === 'invalid') {
+      setEditError({ itemId: item.id, message: result.reason });
+      return;
+    }
+    if (result.kind === 'unchanged') {
+      closeEdit(item.id);
+      return;
+    }
+    setSavingEditId(item.id);
+    setEditError(null);
+    try {
+      await onUpdateNote(item.id, result.patch);
+      closeEdit(item.id);
+    } catch (err) {
+      setEditError({
+        itemId: item.id,
+        message: `${err instanceof Error ? err.message : 'Change not saved.'} Your edit is kept here.`,
+      });
+    } finally {
+      setSavingEditId(null);
+    }
+  };
 
   useEffect(() => {
     const resetDragLock = () => setDragDisabled(false);
@@ -162,6 +209,7 @@ export function NoteWorkspace({
   });
 
   const isNoteExpanded = (item: WorkspaceItem): boolean => {
+    if (item.id in edits) return true;
     if (item.id in expandedNoteIds) {
       return Boolean(expandedNoteIds[item.id]);
     }
@@ -273,7 +321,7 @@ export function NoteWorkspace({
             {query ? 'No matching notes' : 'Working Memory is quiet'}
           </p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-            Type any note in Magic Input below to store in SQLite + DKG Working Memory.
+            Type a note in the box below. It appears here once it is saved on this device.
           </p>
         </div>
       ) : (
@@ -287,12 +335,13 @@ export function NoteWorkspace({
                   ? [item.recipient]
                   : [];
             const isDragging = draggedId === item.id;
+            const edit = edits[item.id];
             const isDragTarget = dragOverId === item.id && draggedId !== item.id;
 
             return (
               <div
                 key={item.id}
-                draggable={canReorder && !dragDisabled}
+                draggable={canReorder && !dragDisabled && !edit}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   if (!canReorder) return;
@@ -342,26 +391,16 @@ export function NoteWorkspace({
                             className="font-mono-axiom rounded-md px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
                             style={{ background: theme.softTintRgba, color: theme.accentHex }}
                           >
-                            {item.visibility === 'verifiable_vm'
-                              ? 'VM'
-                              : item.visibility === 'team_swm'
-                                ? 'SWM'
-                                : 'WM'}
+                            {item.visibility === 'private' ? 'Private' : 'Shared'}
                           </span>
+                          <DeliveryBadge
+                            state={deliveryState(item, ownKeys)}
+                            onRetry={onRetrySync && (() => onRetrySync(item.id))}
+                          />
                           {item.visibility !== 'private' && (
                             <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-emerald-300">
                               <Users size={9} />
                               <span>{formatRecipientSummary(item.visibility, itemRecipients)}</span>
-                            </span>
-                          )}
-                          {item.swmSynced && (
-                            <span className="font-mono-axiom text-[9px] text-emerald-400">
-                              ● synced
-                            </span>
-                          )}
-                          {item.dkgUal && (
-                            <span className="font-mono-axiom text-[9px] text-emerald-400">
-                              ● VM
                             </span>
                           )}
                           <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
@@ -371,18 +410,32 @@ export function NoteWorkspace({
                             })}
                           </span>
                         </div>
-                        <h3 className="mt-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold text-[var(--text-primary)]">
-                          {item.title}
-                        </h3>
-                        {item.body.trim() && item.body.trim() !== item.title.trim() && (
-                          <p
-                            className={cn(
-                              'mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-[var(--text-secondary)]',
-                              expanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
-                            )}
-                          >
-                            {item.body}
-                          </p>
+                        {edit ? (
+                          <NoteEditor
+                            edit={edit}
+                            saving={savingEditId === item.id}
+                            error={editError?.itemId === item.id ? editError.message : null}
+                            accentHex={theme.accentHex}
+                            onChange={(next) => setEdits((prev) => ({ ...prev, [item.id]: next }))}
+                            onSave={() => void saveEdit(item)}
+                            onCancel={() => closeEdit(item.id)}
+                          />
+                        ) : (
+                          <>
+                          <h3 className="mt-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold text-[var(--text-primary)]">
+                            {item.title}
+                          </h3>
+                          {item.body.trim() && item.body.trim() !== item.title.trim() && (
+                            <p
+                              className={cn(
+                                'mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-[var(--text-secondary)]',
+                                expanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
+                              )}
+                            >
+                              {item.body}
+                            </p>
+                          )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -433,13 +486,36 @@ export function NoteWorkspace({
                             <span className="truncate">{item.dkgUal}</span>
                           </button>
                         ) : (
-                          <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
-                            Local SQLite + WM
+                          <span className="font-mono-axiom min-w-0 text-[10px] text-[var(--text-muted)]">
+                            {deliveryState(item, ownKeys).detail}
                           </span>
                         )}
 
                         <div className="flex items-center gap-1.5">
-                          {onUpdateNote && (
+                          {onUpdateNote && !edit && (
+                            <button
+                              type="button"
+                              onPointerDown={() => setDragDisabled(true)}
+                              onClick={() => {
+                                setAiMenuNoteId(null);
+                                setEdits((prev) => ({
+                                  ...prev,
+                                  [item.id]: {
+                                    title: item.title,
+                                    body: item.body,
+                                    fromTitle: item.title,
+                                    fromBody: item.body,
+                                  },
+                                }));
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-1 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                            >
+                              <Pencil size={10} />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {/* AI rewrites the saved note, so it waits until the hand edit is done. */}
+                          {onUpdateNote && !edit && (
                             <button
                               type="button"
                               onPointerDown={() => setDragDisabled(true)}
