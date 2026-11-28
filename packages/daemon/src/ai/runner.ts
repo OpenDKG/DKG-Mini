@@ -23,6 +23,14 @@ import {
   type CommandAnalysis,
 } from '../sandbox.js';
 import { BlackboxGuard, maxFindingSeverity } from '../security/blackbox.js';
+import {
+  MAX_LOG_LINE_BYTES,
+  MAX_RUN_ERROR_BYTES,
+  MAX_RUN_LOG_BYTES,
+  MAX_RUN_OUTPUT_BYTES,
+  previewForLog,
+  truncateMiddle,
+} from './output-limits.js';
 import type { FetchLike } from './parser.js';
 import {
   OpenCodeExecution,
@@ -669,6 +677,7 @@ export class AgentRunner {
     if (!ACTIVE.has(run.status)) {
       throw new HandoffStateError(`Handoff run ${runId} cannot be rejected in status=${run.status}`);
     }
+    reason = truncateMiddle(reason, MAX_RUN_ERROR_BYTES);
     const endReason: HandoffEndReason = run.status === 'running' || run.status === 'accepted' ? 'cancelled' : 'rejected';
     const live = this.live.get(runId);
     if (live) {
@@ -702,6 +711,7 @@ export class AgentRunner {
     }
     this.broadcast({ type: 'handoff_status', run: updatedRun });
     this.broadcast({ type: 'bot_mood', mood: 'idle', reason });
+    this.logBytes.delete(runId);
 
     return updatedRun;
   }
@@ -811,6 +821,9 @@ export class AgentRunner {
         live.controller.signal.removeEventListener('abort', onRunAbort);
       }
       if (live.stopped) return run;
+      // Size limits (review S3): everything below stores or broadcasts the capped text.
+      if (stepResult.output) stepResult = { ...stepResult, output: truncateMiddle(stepResult.output, MAX_RUN_OUTPUT_BYTES) };
+      if (stepResult.error) stepResult = { ...stepResult, error: truncateMiddle(stepResult.error, MAX_RUN_ERROR_BYTES) };
 
       if (stepResult.fatal) {
         return this.finish(runId, item, live, {
@@ -931,7 +944,7 @@ export class AgentRunner {
       lastErrorNorm = '';
       consecutiveSameErrors = 0;
       if (stepResult.output) {
-        this.log(runId, item.id, 'info', `Step ${step}/${maxSteps}: ${stepResult.output}`);
+        this.log(runId, item.id, 'info', `Step ${step}/${maxSteps}: ${previewForLog(stepResult.output)}`);
       }
       run = this.store.updateHandoffRun(runId, { stepsUsed: step, output: stepResult.output ?? run.output })!;
       this.broadcast({ type: 'handoff_status', run });
@@ -977,6 +990,8 @@ export class AgentRunner {
     live.stopped = true;
     this.live.delete(runId);
 
+    if (outcome.output) outcome = { ...outcome, output: truncateMiddle(outcome.output, MAX_RUN_OUTPUT_BYTES) };
+    if (outcome.error) outcome = { ...outcome, error: truncateMiddle(outcome.error, MAX_RUN_ERROR_BYTES) };
     const run = this.store.updateHandoffRun(runId, {
       status: outcome.status,
       endReason: outcome.endReason,
@@ -1005,11 +1020,12 @@ export class AgentRunner {
     this.emitPeekNotification({
       mode: 'handoff',
       title: outcome.peekTitle ?? (success ? `Handoff done: ${item.title}` : `Handoff failed: ${item.title}`),
-      body: success ? (outcome.output ?? `Completed by ${run.targetHandle}`) : (outcome.error ?? outcome.endReason),
+      body: previewForLog(success ? (outcome.output ?? `Completed by ${run.targetHandle}`) : (outcome.error ?? outcome.endReason)),
       itemId: item.id,
       actionLabel: success ? 'View' : 'Inspect',
     });
     await this.notifyStatusChange(run, finalItem);
+    this.logBytes.delete(runId);
     return run;
   }
 
@@ -1017,7 +1033,20 @@ export class AgentRunner {
   // Helpers
   // ---------------------------------------------------------------------------
 
-  private log(runId: string, itemId: string, level: 'info' | 'warn' | 'error', line: string): void {
+  /** Log bytes stored per run in this process (review S3). */
+  private readonly logBytes = new Map<string, number>();
+
+  private log(runId: string, itemId: string, level: 'info' | 'warn' | 'error', rawLine: string): void {
+    let line = truncateMiddle(rawLine, MAX_LOG_LINE_BYTES);
+    const used = this.logBytes.get(runId) ?? 0;
+    if (used >= MAX_RUN_LOG_BYTES) return;
+    const size = Buffer.byteLength(line);
+    if (used + size > MAX_RUN_LOG_BYTES) {
+      line = `[log limit of ${MAX_RUN_LOG_BYTES} bytes reached for this run: later lines are not stored]`;
+      this.logBytes.set(runId, MAX_RUN_LOG_BYTES);
+    } else {
+      this.logBytes.set(runId, used + size);
+    }
     const entry = this.store.appendAgentLog(runId, itemId, level, line);
     this.broadcast({ type: 'handoff_log', runId, itemId, level, line, timestamp: entry.timestamp });
   }
