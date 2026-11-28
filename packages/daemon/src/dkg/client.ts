@@ -296,7 +296,9 @@ export class DkgBridge {
   private lastWriteOkAt: string | undefined;
   private lastPollOkAt: string | undefined;
   private statusInFlight: Promise<DkgStatus> | undefined;
+  private ensureCgInFlight: { cg: string; promise: Promise<boolean> } | undefined;
   private flushInFlight: Promise<number> | undefined;
+  private readonly inFlightQueueIds = new Set<string>();
   private syncInFlight: Promise<DkgSyncSummary> | undefined;
   private readonly undecryptablePacketIds = new Set<string>();
   private lastDecryptError: string | undefined;
@@ -705,6 +707,20 @@ export class DkgBridge {
   public async ensureContextGraph(actions: string[] = []): Promise<boolean> {
     const cg = this.getContextGraphId();
     if (this.contextGraphReadyFor === cg) return true;
+    if (this.ensureCgInFlight?.cg === cg) {
+      return this.ensureCgInFlight.promise;
+    }
+    const promise = this.ensureContextGraphOnce(cg, actions).finally(() => {
+      if (this.ensureCgInFlight?.promise === promise) {
+        this.ensureCgInFlight = undefined;
+      }
+    });
+    this.ensureCgInFlight = { cg, promise };
+    return promise;
+  }
+
+  private async ensureContextGraphOnce(cg: string, actions: string[]): Promise<boolean> {
+    if (this.contextGraphReadyFor === cg) return true;
     let exists = false;
     try {
       const res = await this.request(
@@ -753,7 +769,8 @@ export class DkgBridge {
         WRITE_TIMEOUT_MS,
       );
       const body = (await this.readJson(res)) ?? {};
-      if (!res.ok) throw this.httpError('context graph create', res.status, body);
+      if (!res.ok && res.status !== 409) throw this.httpError('context graph create', res.status, body);
+      if (res.ok) actions.push('created-context-graph');
     } catch (err) {
       this.teamWaitReason = `Could not create the team context graph: ${asDkgError(err).message}`;
       return false;
@@ -761,7 +778,6 @@ export class DkgBridge {
     this.store.setSetting('dkgTeamRole', 'curator');
     this.contextGraphReadyFor = cg;
     this.teamWaitReason = undefined;
-    actions.push('created-context-graph');
     return true;
   }
 
@@ -880,13 +896,15 @@ export class DkgBridge {
     // Private items never leave this machine (#93).
     if (item.visibility === 'private') return;
     const settings = this.store.getRuntimeSettings(this.config);
+    const tasks: Array<Promise<boolean>> = [];
     if (settings.autoSyncDkg && this.isLocalNode()) {
       // The readable Working Memory mirror goes only to a node on this machine.
-      await this.publishToWm(item);
+      tasks.push(this.publishToWm(item));
     }
     if (item.visibility === 'team_swm' || item.visibility === 'verifiable_vm') {
-      await this.publishToSwm(item);
+      tasks.push(this.publishToSwm(item));
     }
+    await Promise.all(tasks);
   }
 
   private isLocalNode(): boolean {
@@ -901,19 +919,25 @@ export class DkgBridge {
     return `dkg-mini-${itemId}`;
   }
 
-  /** Writes the item's quads to the node's Working Memory; on failure queues the item id (not its text). */
+  /** Writes the item's quads to the node's Working Memory; persists queue entry before send (WAL). */
   public async publishToWm(item: WorkspaceItem): Promise<boolean> {
     if (item.visibility === 'private') return false;
+    const queued = this.store.enqueueSync('wm_publish', { kind: 'wm', itemId: item.id } satisfies QueuedWmPayload, item.id);
+    this.inFlightQueueIds.add(queued.id);
     try {
       await this.requireContextGraph();
       await this.sendWm(item);
+      if (this.store.getSyncQueueEntry(queued.id)?.updatedAt === queued.updatedAt) {
+        this.store.deleteSyncQueueEntry(queued.id);
+      }
       this.noteWriteOk();
       return true;
     } catch (err) {
       const e = asDkgError(err);
-      this.store.enqueueSync('wm_publish', { kind: 'wm', itemId: item.id } satisfies QueuedWmPayload, item.id);
       this.noteWriteFailure(e);
       return false;
+    } finally {
+      this.inFlightQueueIds.delete(queued.id);
     }
   }
 
@@ -1101,12 +1125,18 @@ export class DkgBridge {
   }
 
   private resolveDecryptKey(kid: string, kdfSaltB64?: string): Buffer | undefined {
+    const passphrase = this.resolveConfiguredPassphrase();
+    const activePassDigest = passphrase ? passphraseFingerprint(passphrase) : undefined;
     const ring = this.readKeyRing();
-    const existing = ring?.keys.find((k) => k.kid === kid && !k.revoked);
+    const existing = ring?.keys.find(
+      (k) =>
+        k.kid === kid &&
+        !k.revoked &&
+        (k.source !== 'scrypt' || !activePassDigest || !k.passphraseDigest || k.passphraseDigest === activePassDigest),
+    );
     if (existing) {
       return Buffer.from(existing.keyB64, 'base64url');
     }
-    const passphrase = this.resolveConfiguredPassphrase();
     if (!passphrase || !kdfSaltB64) return undefined;
 
     const digest = passphraseFingerprint(passphrase);
@@ -1358,19 +1388,25 @@ export class DkgBridge {
   private async sendOrQueueSwm(op: SyncOpType, packet: SwmWirePacket, itemId: string): Promise<boolean> {
     // Our own packets come back from the SWM view; never import them.
     this.store.markSeenSwmPacket(packet.packetId);
+    // Persist the queued write before sending (WAL) so crashes mid-flight never lose it; coalesced per item (#85).
+    const queued = this.store.enqueueSync(op, { kind: 'swm', packet } satisfies QueuedSwmPayload, itemId);
+    this.inFlightQueueIds.add(queued.id);
     try {
       await this.requireContextGraph();
       await this.sendSwm(packet, 0);
+      if (this.store.getSyncQueueEntry(queued.id)?.updatedAt === queued.updatedAt) {
+        this.store.deleteSyncQueueEntry(queued.id);
+      }
       if (op === 'swm_publish') this.store.setItemSwmSynced(itemId, true);
       this.noteWriteOk();
       return true;
     } catch (err) {
       const e = asDkgError(err);
       if (op === 'swm_publish') this.store.setItemSwmSynced(itemId, false);
-      // Coalesced per item: a newer state replaces an older one still waiting (#85).
-      this.store.enqueueSync(op, { kind: 'swm', packet } satisfies QueuedSwmPayload, itemId);
       this.noteWriteFailure(e);
       return false;
+    } finally {
+      this.inFlightQueueIds.delete(queued.id);
     }
   }
 
@@ -1428,6 +1464,7 @@ export class DkgBridge {
     const entries = this.store.listSyncQueue(50);
     let flushed = 0;
     for (const entry of entries) {
+      if (this.inFlightQueueIds.has(entry.id)) continue;
       const payload = this.parseQueuedPayload(entry);
       if (!payload) {
         this.store.deadLetterSyncQueueEntry(entry.id, 'Unreadable queue entry');
