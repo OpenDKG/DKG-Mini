@@ -1,4 +1,9 @@
-import { loadConfig } from './config.js';
+import {
+  DEFAULT_TEAM_SWM_PASSPHRASE,
+  EXAMPLE_TEAM_SWM_PASSPHRASE,
+  loadConfig,
+  loadDotEnvFiles,
+} from './config.js';
 import { createDaemonApp } from './server.js';
 
 export * from './config.js';
@@ -22,7 +27,22 @@ export * from './wiki.js';
 export * from './server.js';
 
 async function main(): Promise<void> {
+  const envFiles = loadDotEnvFiles();
+  for (const file of envFiles.loaded) {
+    console.log(`[dkg-mini/daemon] loaded environment file ${file}`);
+  }
+  if (envFiles.missingExplicit) {
+    console.warn(`[dkg-mini/daemon] DKG_MINI_ENV_FILE not found: ${envFiles.missingExplicit}`);
+  }
   const config = loadConfig();
+  if (
+    config.teamSwmPassphrase === DEFAULT_TEAM_SWM_PASSPHRASE ||
+    config.teamSwmPassphrase === EXAMPLE_TEAM_SWM_PASSPHRASE
+  ) {
+    console.warn(
+      '[dkg-mini/daemon] TEAM_SWM_PASSPHRASE is a built-in default; set your own in .env or Settings',
+    );
+  }
   const app = createDaemonApp({ config });
   const addr = await app.listen();
 
