@@ -125,10 +125,12 @@ Your AI API key, Wiki token, team passphrase and identity keys are stored encryp
 
 | System | Where the key is |
 | :--- | :--- |
-| Windows | Protected with DPAPI for your Windows account (`%LOCALAPPDATA%\DKG Mini\keys`) |
+| Windows | Protected with DPAPI for your Windows account (`%LOCALAPPDATA%\org.origintrail.dkgmini-keys`) |
 | macOS | Your login Keychain (service `dkg-mini`) |
 | Linux desktop | Your keyring (GNOME Keyring, KWallet or KeePassXC via Secret Service) |
 | No key store (e.g. a headless server) | A file only your user can read, in `~/.local/state/dkg-mini/keys`, outside the data folder |
+
+On Windows the key folder sits outside both the `%LOCALAPPDATA%\DKG Mini` install folder and the `%LOCALAPPDATA%\org.origintrail.dkgmini` data folder, so installing, upgrading or uninstalling the app does not remove your keys.
 
 What this protects against, in plain words:
 - Someone who gets a **copy of the data folder** (a backup, a synced folder, a copied disk, another user account that can read it) **cannot read your secrets**. They also need your logged-in account or your keyring.

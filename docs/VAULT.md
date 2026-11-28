@@ -6,10 +6,10 @@
 
 | Platform | Store | How the daemon reaches it |
 | :--- | :--- | :--- |
-| Windows | DPAPI, CurrentUser scope, with fixed app entropy | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <fixed script>`. The secret is passed on stdin and returned on stdout. The protected blob is `%LOCALAPPDATA%\DKG Mini\keys\<storeId>.vault-key.dpapi`. |
+| Windows | DPAPI, CurrentUser scope, with fixed app entropy | `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <fixed script>`. The secret is passed on stdin and returned on stdout. The protected blob is `%LOCALAPPDATA%\org.origintrail.dkgmini-keys\<storeId>.vault-key.dpapi` (outside both the `%LOCALAPPDATA%\DKG Mini` install folder and the `%LOCALAPPDATA%\org.origintrail.dkgmini` data folder). |
 | macOS | Login Keychain, generic password, service `dkg-mini`, account `<storeId>/vault-key` | `/usr/bin/security find-generic-password -w` reads it. Writes use `security -i` with the command on stdin, so the secret is never in a process argument list. |
 | Linux and other Unix | freedesktop Secret Service (GNOME Keyring, KWallet, KeePassXC), attributes `service=dkg-mini`, `username=<storeId>/vault-key` | A small D-Bus client with no dependencies (`keystore/secret-service.ts`). It runs in a child Node process (`process.execPath -e …`, synchronous), uses a DH-encrypted session like libsecret, and passes the secret over stdin and stdout. |
-| Fallback | File `<storeId>.vault-key.key`, directory mode 0700, file mode 0600 | Used only when the OS store cannot be used in this session, for example on a headless server without a D-Bus session or a keyring without a default collection. The key directory is `$XDG_STATE_HOME/dkg-mini/keys`, `~/Library/Application Support/DKG Mini/keys` or `%LOCALAPPDATA%\DKG Mini\keys`, never the data directory. |
+| Fallback | File `<storeId>.vault-key.key`, directory mode 0700, file mode 0600 | Used only when the OS store cannot be used in this session, for example on a headless server without a D-Bus session or a keyring without a default collection. The key directory is `$XDG_STATE_HOME/dkg-mini/keys`, `~/Library/Application Support/DKG Mini/keys` or `%LOCALAPPDATA%\org.origintrail.dkgmini-keys`, never the data directory (or, on Windows, the `%LOCALAPPDATA%\DKG Mini` install folder). |
 
 Settings:
 - `DKG_MINI_KEY_STORE=auto` (default): OS store, then the file.

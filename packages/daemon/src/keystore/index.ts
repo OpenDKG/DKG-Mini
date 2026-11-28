@@ -34,7 +34,7 @@ export function defaultKeyDir(env: NodeJS.ProcessEnv = process.env, platform: No
   if (override) return path.resolve(override);
   const home = os.homedir();
   if (platform === 'win32') {
-    return path.win32.join(env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local'), 'DKG Mini', 'keys');
+    return path.win32.join(env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local'), 'org.origintrail.dkgmini-keys');
   }
   if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'DKG Mini', 'keys');
   return path.posix.join(env.XDG_STATE_HOME?.trim() || path.posix.join(home, '.local', 'state'), 'dkg-mini', 'keys');

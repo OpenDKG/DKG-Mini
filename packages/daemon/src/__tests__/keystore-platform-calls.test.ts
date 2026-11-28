@@ -146,7 +146,7 @@ describe('store selection and key directory', () => {
   });
 
   it('puts the key dir outside the default data dirs', () => {
-    expect(defaultKeyDir({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32')).toBe('C:\\Users\\a\\AppData\\Local\\DKG Mini\\keys');
+    expect(defaultKeyDir({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32')).toBe('C:\\Users\\a\\AppData\\Local\\org.origintrail.dkgmini-keys');
     expect(defaultKeyDir({ XDG_STATE_HOME: '/home/a/.local/state' }, 'linux')).toBe('/home/a/.local/state/dkg-mini/keys');
     expect(defaultKeyDir({}, 'darwin')).toBe(path.join(os.homedir(), 'Library', 'Application Support', 'DKG Mini', 'keys'));
     expect(defaultKeyDir({ DKG_MINI_KEY_DIR: '/srv/keys' }, 'linux')).toBe(path.resolve('/srv/keys'));
