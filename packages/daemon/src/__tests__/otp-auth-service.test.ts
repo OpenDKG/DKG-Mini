@@ -1,0 +1,91 @@
+/**
+ * Contract tests: the daemon's auth client against the real handler of
+ * `packages/auth-worker`, running on SQLite. No network and no mail.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { DaemonStore } from '../db.js';
+import { OtpService } from '../otp.js';
+
+// Loaded by URL so that the daemon's TypeScript project does not pull in the worker sources.
+const workerSource = (relative: string) =>
+  new URL(`../../../auth-worker/src/${relative}`, import.meta.url).href;
+const { handleRequest } = await import(workerSource('index.ts'));
+const { SqliteD1 } = await import(workerSource('__tests__/helpers/sqlite-d1.ts'));
+
+const AUTH_URL = 'https://auth.dev.test';
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+function newStore(): DaemonStore {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-mini-auth-contract-'));
+  const store = new DaemonStore(dir);
+  cleanups.push(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return store;
+}
+
+function realWorker() {
+  const db = new SqliteD1();
+  const env = { DB: db, DEV_RETURN_OTP: '1' };
+  const fetchFn: typeof fetch = async (input, init) => handleRequest(new Request(String(input), init), env);
+  return { db, fetchFn };
+}
+
+describe('#109 email-code sign-up for a new address', () => {
+  it.each([
+    ['without a handle or name', {}],
+    ['with a handle and name', { desiredHandle: '@newperson', displayName: 'New Person' }],
+  ])('completes against the real auth worker %s', async (_name, extra) => {
+    const store = newStore();
+    const service = new OtpService({ store, authServiceUrl: AUTH_URL, fetchFn: realWorker().fetchFn });
+
+    const challenge = await service.requestOtp({ email: 'new@example.test', ...extra });
+    const result = await service.verifyOtp({ challengeId: challenge.challengeId, code: challenge.devCode! });
+
+    expect(result.isNewAccount).toBe(true);
+    expect(result.session.authenticated).toBe(true);
+    expect(result.self.handle).toBe('desiredHandle' in extra ? '@newperson' : '@new');
+    expect(result.self.email).toBe('new@example.test');
+  });
+
+  it('accepts the null fields sent by the previously deployed worker', async () => {
+    const legacyReply = {
+      challengeId: 'ch_legacy',
+      email: 'new@example.test',
+      desiredHandle: null,
+      mode: 'register',
+      existingHandle: null,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      delivery: 'opendkg_auth',
+      message: 'Verification code sent to your email address.',
+    };
+    const service = new OtpService({
+      store: newStore(),
+      authServiceUrl: AUTH_URL,
+      fetchFn: async () => Response.json(legacyReply),
+    });
+
+    const challenge = await service.requestOtp({ email: 'new@example.test' });
+
+    expect(challenge.challengeId).toBe('ch_legacy');
+    expect(challenge.desiredHandle).toBeUndefined();
+    expect(challenge.existingHandle).toBeUndefined();
+  });
+
+  it('still rejects a reply that lacks a required field', async () => {
+    const service = new OtpService({
+      store: newStore(),
+      authServiceUrl: AUTH_URL,
+      fetchFn: async () => Response.json({ challengeId: null, email: 'new@example.test' }),
+    });
+    await expect(service.requestOtp({ email: 'new@example.test' })).rejects.toThrow();
+  });
+});

@@ -863,9 +863,10 @@ async function handleOtpRequest(
     {
       challengeId,
       email,
-      desiredHandle: effectiveDesiredHandle,
+      // Absent values are omitted: clients accept a missing field, not null.
+      ...(effectiveDesiredHandle ? { desiredHandle: effectiveDesiredHandle } : {}),
       mode,
-      existingHandle,
+      ...(existingHandle ? { existingHandle } : {}),
       expiresAt,
       delivery,
       message,

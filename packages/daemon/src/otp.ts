@@ -348,7 +348,10 @@ export class OtpService {
       throw new OtpError(res.status, errInfo.message, errInfo.code);
     }
 
-    const rawJson = (await res.json()) as Record<string, unknown>;
+    // Auth workers up to 1.2.0 send `null` for absent fields; the schema expects them omitted.
+    const rawJson = Object.fromEntries(
+      Object.entries((await res.json()) as Record<string, unknown>).filter(([, value]) => value !== null),
+    );
     return OtpRequestResponseSchema.parse({
       ...rawJson,
       authServiceUrl:

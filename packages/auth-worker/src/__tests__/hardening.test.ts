@@ -677,3 +677,12 @@ describe('#43 a code is consumed exactly once and conflicts are reported correct
     expect(db.count('key_accounts')).toBe(1);
   });
 });
+
+describe('#109 the OTP request reply has no null fields', () => {
+  it('omits absent values, which the daemon schema only accepts as missing', async () => {
+    const { call } = mailEnv(new SqliteD1());
+    const response = await call(post('/v1/otp/request', { email: 'new@example.com' }));
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(Object.entries(body).filter(([, value]) => value === null)).toEqual([]);
+  });
+});

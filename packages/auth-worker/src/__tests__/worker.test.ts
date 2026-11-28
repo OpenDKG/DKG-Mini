@@ -133,12 +133,12 @@ describe('@dkg-mini/auth-worker', () => {
       email: string;
       desiredHandle: string;
       mode: string;
-      existingHandle: string | null;
+      existingHandle?: string;
       delivery: string;
       devCode: string;
     };
     expect(reqJson.mode).toBe('register');
-    expect(reqJson.existingHandle).toBeNull();
+    expect(reqJson.existingHandle).toBeUndefined();
     expect(reqJson.desiredHandle).toBe('@alice_node');
     expect(reqJson.delivery).toBe('local_dev');
     expect(reqJson.devCode).toMatch(/^\d{6}$/);
