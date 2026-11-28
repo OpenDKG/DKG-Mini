@@ -333,7 +333,40 @@ for w in list where (w[kCGWindowOwnerPID as String] as? Int) == pid {
     );
     return run('swift', [swift, String(pid)], { timeout: 120_000 }).trim().split('\n').filter(Boolean);
   }
-  return run('xdotool', ['search', '--onlyvisible', '--pid', String(pid)]).trim().split('\n').filter(Boolean);
+  const ids = (args) => {
+    try {
+      return run('xdotool', ['search', ...args]).trim().split('\n').filter(Boolean);
+    } catch {
+      return []; // xdotool exits 1 when nothing matches
+    }
+  };
+  const byPid = ids(['--onlyvisible', '--pid', String(pid)]);
+  if (byPid.length) return byPid.map((id) => `x11 window ${id}`);
+  return ids(['--onlyvisible', '--name', 'DKG Mini']).map((id) => `x11 window ${id} (by title)`);
+}
+
+/** Why the daemon is not healthy: its log, and a direct run of the sidecar for 8 s. */
+function diagnoseDaemon(inst) {
+  const logPath = path.join(dataDir(), 'logs', 'daemon.log');
+  if (fs.existsSync(logPath)) notes.push(`daemon.log (tail):\n\n\`\`\`\n${fs.readFileSync(logPath, 'utf8').slice(-3000)}\n\`\`\``);
+  else notes.push(`no daemon.log at ${logPath}`);
+  const resources = isWin ? inst.dir : isMac ? path.join(inst.dir, 'Contents', 'Resources') : null;
+  const script = resources
+    ? path.join(resources, 'daemon', 'dist', 'index.js')
+    : inst.files.find((f) => f.endsWith(path.join('daemon', 'dist', 'index.js')));
+  const sidecar = path.join(path.dirname(inst.exe), SIDECAR);
+  if (!script || !fs.existsSync(script)) return notes.push(`daemon script not found (looked for ${script})`);
+  try {
+    const out = execFileSync(sidecar, ['--disable-warning=ExperimentalWarning', script], {
+      encoding: 'utf8',
+      timeout: 8000,
+      env: { ...process.env, DAEMON_PORT: '44199', DKG_MINI_DATA_DIR: path.join(workDir, 'diag-data') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    notes.push(`direct daemon run exited 0: ${out.slice(-1500)}`);
+  } catch (err) {
+    notes.push(`direct daemon run (\`${sidecar} ${script}\`): status ${err.status ?? err.signal}\n\n\`\`\`\n${String(err.stdout ?? '').slice(-1500)}${String(err.stderr ?? '').slice(-2500)}\n\`\`\``);
+  }
 }
 
 /** pids (other than the daemon) holding an established TCP connection to the daemon port. */
@@ -442,7 +475,11 @@ async function main() {
   const d1 = await waitDaemon(null);
   const coldMs = d1 ? Date.now() - run1.startedAt : null;
   check('daemon healthy with no config', d1, d1 ? `port ${d1.port}, pid ${d1.pid}, ${coldMs} ms` : 'timeout');
-  if (!d1) return;
+  if (!d1) {
+    diagnoseDaemon(inst);
+    hardKill(shell);
+    return;
+  }
   metrics.coldStartToHealthyMs = coldMs;
   check('daemon is the bundled sidecar', processTable().get(d1.pid)?.name.toLowerCase().startsWith('dkg-mini-daemon'));
   check('data dir in OS app-data location', fs.existsSync(path.join(dataDir(), 'dkg-mini.sqlite')), dataDir());
