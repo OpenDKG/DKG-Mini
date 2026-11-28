@@ -322,6 +322,7 @@ export function App() {
   const [visibility, setVisibility] = useState<Visibility>('private');
 
   const [identityOpen, setIdentityOpen] = useState(false);
+  const [recoveryBackupOpen, setRecoveryBackupOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -1108,6 +1109,7 @@ export function App() {
     !draggingFileOver &&
     !dropShelfOpen &&
     !identityOpen &&
+    !recoveryBackupOpen &&
     !paletteOpen &&
     !settingsOpen &&
     !aboutOpen &&
@@ -1361,6 +1363,10 @@ export function App() {
   const minimizeToMicro = useCallback(() => {
     beginCollapse('micro');
   }, [beginCollapse]);
+
+  const handleRequestExpandForRecovery = useCallback(() => {
+    expandPanel(false);
+  }, [expandPanel]);
 
   const handleHideToTray = useCallback(() => {
     if (collapseAnimTimerRef.current) {
@@ -4102,7 +4108,13 @@ export function App() {
       </AnimatePresence>
 
       {/* #219: mandatory one-time recovery phrase backup (new accounts and upgraded installs) */}
-      <RecoveryBackupGate daemonOnline={daemonOnline} actorId={selfIdentity.actorId} />
+      <RecoveryBackupGate
+        daemonOnline={daemonOnline}
+        actorId={selfIdentity.actorId}
+        expanded={isFullScreenMobile || (expanded && (!inTauri || tauriExpandedReady))}
+        onOpenChange={setRecoveryBackupOpen}
+        onRequestExpand={handleRequestExpandForRecovery}
+      />
     </div>
     </MotionPausedContext.Provider>
     </MotionConfig>

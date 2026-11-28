@@ -30,11 +30,22 @@ type Step =
 
 interface RecoveryBackupGateProps {
   daemonOnline: boolean;
-  /** Re-check when the active account changes. */
   actorId: string;
+  /** Whether the host window is currently expanded and ready to display a modal dialog. Defaults to true. */
+  expanded?: boolean;
+  /** Notifies parent when the recovery gate is open so hover-collapse is suppressed. */
+  onOpenChange?: (open: boolean) => void;
+  /** Requests the host window to expand (non-hover) when the gate needs to display while collapsed. */
+  onRequestExpand?: () => void;
 }
 
-export function RecoveryBackupGate({ daemonOnline, actorId }: RecoveryBackupGateProps) {
+export function RecoveryBackupGate({
+  daemonOnline,
+  actorId,
+  expanded = true,
+  onOpenChange,
+  onRequestExpand,
+}: RecoveryBackupGateProps) {
   const [step, setStep] = useState<Step>({ kind: 'idle' });
   const [status, setStatus] = useState<RecoveryPhraseStatus | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -77,7 +88,27 @@ export function RecoveryBackupGate({ daemonOnline, actorId }: RecoveryBackupGate
     return () => window.removeEventListener(RECOVERY_BACKUP_EVENT, onFresh);
   }, []);
 
-  if (step.kind === 'idle') return null;
+  const isOpen = step.kind !== 'idle';
+
+  // Keep the host informed so it can suppress hover-collapse while a modal is showing.
+  useEffect(() => {
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
+
+  // Reset the parent's flag if the gate unmounts while open.
+  useEffect(
+    () => () => {
+      onOpenChange?.(false);
+    },
+    [onOpenChange],
+  );
+
+  // The fixed inset-0 portal must not cover a collapsed pill: ask the host to expand first.
+  useEffect(() => {
+    if (isOpen && !expanded) onRequestExpand?.();
+  }, [isOpen, expanded, onRequestExpand]);
+
+  if (!isOpen || !expanded) return null;
 
   const words = step.kind === 'show' || step.kind === 'confirm' ? step.phrase.split(/\s+/) : [];
 
@@ -123,7 +154,7 @@ export function RecoveryBackupGate({ daemonOnline, actorId }: RecoveryBackupGate
       data-testid="recovery-backup-gate"
       className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/70 p-4"
     >
-      <div className="w-full max-w-md space-y-3 rounded-2xl border border-amber-400/40 bg-[#111216] p-4 text-slate-200 shadow-2xl">
+      <div className="w-full max-w-md space-y-3 rounded-2xl border border-amber-400/40 bg-[#111216] p-4 text-slate-200 shadow-2xl max-h-[calc(100vh-32px)] overflow-y-auto">
         <div className="flex items-center gap-2">
           <KeyRound size={16} className="text-amber-300" />
           <h2 id="recovery-backup-title" className="text-sm font-bold text-white">
