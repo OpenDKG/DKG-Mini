@@ -96,6 +96,10 @@ export const AgentHandoffPayloadSchema = z.object({
   contextNotes: z.array(z.string()).default([]),
   maxSteps: z.number().int().min(1).max(50).default(15),
   stepTimeoutMs: z.number().int().min(1000).max(300000).default(60000),
+  /**
+   * The sender's request for approval. The receiver may add approval because of it,
+   * but `false` never removes an approval the receiver's policy requires.
+   */
   requireApproval: z.boolean().default(true),
 });
 export type AgentHandoffPayload = z.infer<typeof AgentHandoffPayloadSchema>;
@@ -184,12 +188,69 @@ export const UiCustomizationSchema = z.object({
 });
 export type UiCustomization = z.infer<typeof UiCustomizationSchema>;
 
+export const SandboxLayerSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  guarantee: z.string().min(1),
+});
+export type SandboxLayer = z.infer<typeof SandboxLayerSchema>;
+
 export const SandboxPolicySchema = z.object({
   allowedCapabilities: z.array(z.string()),
+  /** Commands the last-line command check treats as destructive (approval) or denied. */
   forbiddenOperations: z.array(z.string()),
   stagingDir: z.string(),
+  /** Protection layers that are actually enforced, each with its exact guarantee. */
+  layers: z.array(SandboxLayerSchema).optional(),
+  /** True only when the agent runs inside an OS-level sandbox. Not implemented yet. */
+  osIsolation: z.boolean().optional(),
 });
 export type SandboxPolicy = z.infer<typeof SandboxPolicySchema>;
+
+/**
+ * Receiver-side handoff policy. Trust decisions belong to the receiving user,
+ * never to the handoff payload. The defaults need no setup and are safe.
+ */
+export const HandoffPolicySchema = z.object({
+  /** Handoffs created on this machine (sender is you or one of your agents) start without a start approval. */
+  autoStartSelf: z.boolean().default(true),
+  /** Trusted contacts for whom you enabled autoAcceptHandoffs start without a start approval. */
+  autoStartTrustedContacts: z.boolean().default(true),
+  /** File edits inside the workspace do not ask (self and trusted senders only). Shell and web steps always ask. */
+  allowEditsWithoutAsking: z.boolean().default(false),
+  /** Absolute directories you allow agents to work in. A sender's repoPath is honoured only inside one of these. */
+  workspaceRoots: z.array(z.string().min(1)).max(32).default([]),
+});
+export type HandoffPolicy = z.infer<typeof HandoffPolicySchema>;
+
+export const HandoffEndReasonSchema = z.enum([
+  'completed',
+  'rejected',
+  'cancelled',
+  'timed_out',
+  'max_steps',
+  'circuit_broken',
+  'interrupted',
+  'denied',
+  'blocked',
+  'executor_error',
+  'executor_unavailable',
+]);
+export type HandoffEndReason = z.infer<typeof HandoffEndReasonSchema>;
+
+export const HandoffPendingApprovalSchema = z.object({
+  /** `start`: the run has not started yet. `tool`: the agent is blocked on one tool call. */
+  kind: z.enum(['start', 'tool']),
+  tool: z.string().optional(),
+  command: z.string().optional(),
+  target: z.string().optional(),
+  risk: z.enum(['normal', 'destructive']).default('normal'),
+  reasons: z.array(z.string()).default([]),
+  senderTrust: TrustLevelSchema.optional(),
+  workspaceDir: z.string().optional(),
+  runtime: z.string().optional(),
+});
+export type HandoffPendingApproval = z.infer<typeof HandoffPendingApprovalSchema>;
 
 export const HandoffRunStatusSchema = z.enum([
   'queued',
@@ -218,5 +279,16 @@ export const HandoffRunSchema = z.object({
   startedAt: z.string(),
   updatedAt: z.string(),
   finishedAt: z.string().optional(),
+  /** Why a finished run ended (timed out, cancelled, interrupted by restart, ...). */
+  endReason: HandoffEndReasonSchema.optional(),
+  /** The directory the agent works in, chosen by the receiver. */
+  workspaceDir: z.string().optional(),
+  /** Which executor runs the task (`opencode`, `ollama-text`, `custom`). */
+  executor: z.string().optional(),
+  /** What the human is asked to approve while `status` is `awaiting_approval`. */
+  pendingApproval: HandoffPendingApprovalSchema.optional(),
 });
 export type HandoffRun = z.infer<typeof HandoffRunSchema>;
+
+/** Run statuses that still hold the handoff's single active-run slot. */
+export const ACTIVE_HANDOFF_RUN_STATUSES = ['queued', 'awaiting_approval', 'accepted', 'running'] as const;
