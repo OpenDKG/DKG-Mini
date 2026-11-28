@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { FakeDkgNetwork } from './helpers/fake-dkg-node.js';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,31 +95,13 @@ async function getFreePort(): Promise<number> {
   return port;
 }
 
+const V12_NODE_TOKEN = 'v12-fake-node-token';
+
+/** Contract-faithful fake DKG node (helpers/fake-dkg-node.ts) on a fixed port. */
 async function startMockDkg(port: number): Promise<http.Server> {
-  const server = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-    if (req.method === 'GET' && req.url === '/api/health') {
-      res.statusCode = 200;
-      res.end(JSON.stringify({ peerId: 'test-peer-1', ok: true }));
-      return;
-    }
-
-    if (req.url?.startsWith('/api/knowledge-assets')) {
-      res.statusCode = 200;
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    res.statusCode = 200;
-    res.end(JSON.stringify({ ok: true }));
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve());
-  });
-  return server;
+  const node = new FakeDkgNetwork().createNode({ token: V12_NODE_TOKEN });
+  await node.listen(port);
+  return node.httpServer!;
 }
 
 async function startTestDaemon(overrides: Partial<DaemonConfig> = {}): Promise<TestDaemon> {
@@ -273,7 +256,7 @@ describe('daemon services health and DKG repair', () => {
   it('returns service snapshots and repairs blackbox, dkg and all targets', async () => {
     const port = await getFreePort();
     mockDkg = await startMockDkg(port);
-    daemon = await startTestDaemon({ dkgApiUrl: `http://127.0.0.1:${port}` });
+    daemon = await startTestDaemon({ dkgApiUrl: `http://127.0.0.1:${port}`, dkgAuthToken: V12_NODE_TOKEN });
 
     const initial = await getJson<HealthResponse>(`${daemon.baseUrl}/api/services/health`);
     expect(initial.ok).toBe(true);
@@ -314,7 +297,7 @@ describe('daemon services health and DKG repair', () => {
 
   it('repairs DKG offline -> running and flushes queued sync entries', async () => {
     const port = await getFreePort();
-    daemon = await startTestDaemon({ dkgApiUrl: `http://127.0.0.1:${port}` });
+    daemon = await startTestDaemon({ dkgApiUrl: `http://127.0.0.1:${port}`, dkgAuthToken: V12_NODE_TOKEN });
 
     const before = await waitFor(
       async () =>

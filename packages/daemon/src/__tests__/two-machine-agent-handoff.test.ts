@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { startFakeDkgHub, type FakeDkgHub } from './helpers/dkg-test-utils.js';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,13 +21,7 @@ interface StoredSwmEntry {
   packet: SwmWirePacket;
 }
 
-interface MockDkgHub {
-  url: string;
-  swmPackets: StoredSwmEntry[];
-  wmAssets: Array<Record<string, unknown>>;
-  vmAnchors: Array<{ assetName: string; ual: string }>;
-  close: () => Promise<void>;
-}
+type MockDkgHub = FakeDkgHub;
 
 interface MachineHandle {
   app: DaemonApp;
@@ -78,89 +73,8 @@ async function readHttpJson(req: http.IncomingMessage): Promise<Record<string, u
 }
 
 async function startMockDkgHub(): Promise<MockDkgHub> {
-  const swmPackets: StoredSwmEntry[] = [];
-  const wmAssets: Array<Record<string, unknown>> = [];
-  const vmAnchors: Array<{ assetName: string; ual: string }> = [];
-  let vmSeq = 0;
-
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    const method = (req.method ?? 'GET').toUpperCase();
-
-    if (method === 'GET' && url.pathname === '/api/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, peerId: '12D3KooWTwoMachineHub' }));
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/knowledge-assets') {
-      const body = await readHttpJson(req);
-      const visibility = String(body.visibility ?? '');
-      const contextGraphId = String(body.contextGraphId ?? 'default');
-      if (visibility === 'swm' && body.content) {
-        const packet = SwmWirePacketSchema.parse(body.content);
-        swmPackets.push({ contextGraphId, packet });
-      } else {
-        wmAssets.push(body);
-      }
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/query') {
-      const body = await readHttpJson(req);
-      const contextGraphId = String(body.contextGraphId ?? 'default');
-      const results = swmPackets
-        .filter((entry) => entry.contextGraphId === contextGraphId)
-        .map((entry) => entry.packet);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ results }));
-      return;
-    }
-
-    const vmMatch = url.pathname.match(/^\/api\/knowledge-assets\/([^/]+)\/vm\/publish-async$/);
-    if (method === 'POST' && vmMatch) {
-      vmSeq += 1;
-      const assetName = decodeURIComponent(vmMatch[1]);
-      const ual = `did:dkg:otp:20430/0xtwomachine/${vmSeq}`;
-      vmAnchors.push({ assetName, ual });
-      res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ jobId: `job_vm_${vmSeq}`, ual }));
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: `Unknown hub route: ${method} ${url.pathname}` }));
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
-
-  const addr = server.address();
-  if (!addr || typeof addr === 'string') {
-    throw new Error('Failed to bind mock DKG hub');
-  }
-
-  const hub: MockDkgHub = {
-    url: `http://127.0.0.1:${addr.port}`,
-    swmPackets,
-    wmAssets,
-    vmAnchors,
-    close: async () => {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        if (typeof server.closeAllConnections === 'function') {
-          server.closeAllConnections();
-        }
-      });
-    },
-  };
+  // Contract-faithful fake of the real DKG V10 node (see helpers/fake-dkg-node.ts).
+  const hub = await startFakeDkgHub();
   hubsToClose.push(hub);
   return hub;
 }
@@ -169,6 +83,7 @@ async function bootMachine(options: {
   name: string;
   token: string;
   dkgApiUrl: string;
+  dkgToken: string;
   passphrase: string;
   contextGraphId: string;
   outputLabel: string;
@@ -182,6 +97,7 @@ async function bootMachine(options: {
     DKG_MINI_DATA_DIR: dataDir,
     DEVICE_BEARER_TOKEN: options.token,
     DKG_API_URL: options.dkgApiUrl,
+    DKG_AUTH_TOKEN: options.dkgToken,
     DKG_CONTEXT_GRAPH_ID: options.contextGraphId,
     TEAM_SWM_PASSPHRASE: options.passphrase,
     AI_PROVIDER: 'heuristic',
@@ -285,6 +201,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'machine-a',
       token: 'machine-a-bearer-token',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: sharedPassphrase,
       contextGraphId,
       outputLabel: 'Machine-A Planner',
@@ -293,6 +210,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'machine-b',
       token: 'machine-b-bearer-token',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: sharedPassphrase,
       contextGraphId,
       outputLabel: 'Machine-B Coder',
@@ -577,14 +495,22 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
     expect(updatedB2A?.status).toBe('done');
 
     // Anchor the completed return handoff on Machine A to DKG Verifiable Memory (VM)
-    const vmRes = await apiJson<{ ual: string; item: WorkspaceItem }>(
+    const vmRes = await apiJson<{ anchor: { state: string; jobId: string; kaUal: string }; item: WorkspaceItem }>(
       machineA,
       `/api/items/${encodeURIComponent(handoffB2A.id)}/anchor-vm`,
       { method: 'POST' },
     );
-    expect(vmRes.status).toBe(200);
-    expect(vmRes.data.ual).toMatch(/^did:dkg:otp:20430\/0xtwomachine\//);
-    expect(vmRes.data.item.visibility).toBe('verifiable_vm');
+    // The anchor is an on-chain job: accepted, not yet verifiable, and no UAL is invented.
+    expect(vmRes.status).toBe(202);
+    expect(vmRes.data.anchor.state).toBe('pending');
+    expect(vmRes.data.item.visibility).not.toBe('verifiable_vm');
+    expect(vmRes.data.item.dkgUal).toBeUndefined();
+    hub.node.setJobStatus(vmRes.data.anchor.jobId, 'finalized');
+    await apiJson(machineA, '/api/dkg/sync', { method: 'POST' });
+    const anchoredItems = await apiJson<{ items: WorkspaceItem[] }>(machineA, '/api/items?mode=handoff');
+    const anchoredItem = anchoredItems.data.items.find((i) => i.id === handoffB2A.id);
+    expect(anchoredItem?.visibility).toBe('verifiable_vm');
+    expect(anchoredItem?.dkgUal).toBe(vmRes.data.anchor.kaUal);
 
     await waitFor(
       () =>
@@ -604,6 +530,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'iso-a',
       token: 'tok-a',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: teamPassphrase,
       contextGraphId,
       outputLabel: 'A',
@@ -612,6 +539,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'iso-b',
       token: 'tok-b',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: teamPassphrase,
       contextGraphId,
       outputLabel: 'B',
@@ -620,6 +548,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'iso-c-snooper',
       token: 'tok-c',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: 'completely-wrong-passphrase',
       contextGraphId,
       outputLabel: 'C',
@@ -628,6 +557,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       name: 'iso-d-teammate',
       token: 'tok-d',
       dkgApiUrl: hub.url,
+      dkgToken: hub.token,
       passphrase: teamPassphrase,
       contextGraphId,
       outputLabel: 'D',

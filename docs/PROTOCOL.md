@@ -199,12 +199,17 @@ Because DKG V10 Shared Working Memory (`SWM`) uses TTL-bounded P2P GossipSub rep
    - Verifies GCM authentication tag before returning plaintext JSON.
    - Receiving daemons immediately persist decrypted items into local SQLite so data survives SWM TTL expiration.
 
-### DKG V10 Bridge Endpoints (`http://127.0.0.1:9200`)
+### DKG V10 Bridge Endpoints (`http://127.0.0.1:9200` by default)
 
-- **Local Working Memory (`WM`):** `POST /api/knowledge-assets` (JSON-LD representation, `0 TRAC`).
-- **SWM Polling Listener:** `POST /api/query` across curated Context Graph subgraphs (`chat`, `tasks`, `decisions`).
-- **Verifiable Memory (`VM`) Promotion:** User-triggered `POST /api/items/:id/anchor-vm` delegates to `/api/knowledge-assets/:name/vm/publish-async` and persists the resulting `dkgUal`.
-- **Offline Resilience:** Failed DKG writes are stored in SQLite `sync_queue` and replayed on reconnect or `POST /api/dkg/sync`.
+All requests target `@origintrail-official/dkg` `10.1.x`. Plaintext `http://` is permitted only for loopback hosts (`127.0.0.1`, `localhost`, `::1`); remote nodes require `https://`, and bearer tokens are only sent to the origin they were configured for (or read from `DKG_HOME/auth.token` on loopback rediscovery after `peerId` verification).
+
+- **Identity & Health:** `GET /api/status` (public `peerId` / `version` without credentials) and `GET /api/info` (authenticated liveness).
+- **Curated Team Graph:** `GET /api/context-graph/exists?id=...` and `POST /api/context-graph/create` (`{ id, name, accessPolicy: 1, register: false }`), plus `POST /api/context-graph/:id/sign-join`, `POST /api/context-graph/:id/request-join`, `GET /api/context-graph/:id/join-requests`, and `POST /api/context-graph/:id/approve-join` for invite-based team admission.
+- **Local Working Memory (`WM`):** `POST /api/knowledge-assets` with RDF `quads` (`{ subject, predicate, object, graph }` — `0 TRAC`, local-node only, never sent for `visibility: 'private'`). Rewriting an already-sealed WM mirror first calls `POST /api/knowledge-assets/:name/wm/discard` on HTTP `409 KA_ASSERTION_ALREADY_FINALIZED`.
+- **SWM Share & SPARQL Poll:** `POST /api/knowledge-assets` with `quads` encoding the `SwmWirePacket` under `urn:dkg-mini:swm#envelope` (`base64url` JSON), `packetId`, `sentAt`, `format` (`dkg-mini-swm/1`) and `alsoShareSwm: true` (`0 TRAC`). Items are marked `swmSynced: true` only when the node reports `swmShared: true`. Polling executes `POST /api/query` (`view: 'shared-working-memory'`, `sparql: 'SELECT ?s ?env ?ts WHERE ...'`) with cursor overlap and `LIMIT`/`OFFSET` paging.
+- **Verifiable Memory (`VM`) Promotion:** User-triggered `POST /api/items/:id/anchor-vm` returns HTTP `202` with a pending publisher job (`POST /api/knowledge-assets/:name/vm/publish-async`). The daemon polls `GET /api/publisher/job?id=...` (exposed via `GET /api/items/:id/anchor-vm`) and only sets `visibility: 'verifiable_vm'` and `dkgUal` once the job reaches `finalized`.
+- **Offline Resilience (`sync_queue`):** Transient failures queue item IDs (for WM) or encrypted packets (for SWM) in SQLite `sync_queue` with coalescing (`dedupe_key`), bounded pending cap (`2000`, oldest overflow dead-lettered), bounded exponential backoff (`15s..600s` for node-reported transient errors), and dead-letter parking (`GET/POST/DELETE /api/dkg/queue`) on permanent `4xx` rejections. Deleting an item or clearing history purges its queued rows.
+- **Live Node Tests:** `pnpm --filter @dkg-mini/daemon test:live` runs against two real DKG V10 nodes when `DKG_LIVE_A_URL`, `DKG_LIVE_A_TOKEN`, `DKG_LIVE_B_URL`, and `DKG_LIVE_B_TOKEN` are set.
 
 ---
 

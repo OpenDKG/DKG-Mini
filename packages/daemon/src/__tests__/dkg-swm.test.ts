@@ -7,6 +7,8 @@ import { SwmWirePacketSchema, decryptSwmPayload, encryptSwmPayload } from '@dkg-
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge, mapModeToSubGraph } from '../dkg/client.js';
+import { FakeDkgNetwork } from './helpers/fake-dkg-node.js';
+import { decodePacket, injectSwmPacket, joinTeam, nodeConfig } from './helpers/dkg-test-utils.js';
 
 const tempDirs: string[] = [];
 
@@ -69,42 +71,13 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
     const dir = createTempDir();
     const store = new DaemonStore(dir);
     try {
-      const config = loadConfig({
-        DKG_MINI_DATA_DIR: dir,
-        TEAM_SWM_PASSPHRASE: 'secret-team-passphrase-2026',
-      });
+      const network = new FakeDkgNetwork();
+      const node = network.createNode();
+      const config = nodeConfig(dir, node);
+      const bridge = new DkgBridge({ store, config, broadcast: () => {}, fetchFn: node.fetch, nodeHomeDir: null });
+      expect(await bridge.ensureContextGraph()).toBe(true);
 
-      let online = false;
-      const publishedPayloads: Array<Record<string, unknown>> = [];
-
-      const mockFetch: typeof fetch = async (input, init) => {
-        const url = String(input);
-        if (!online) {
-          throw new Error('connect ECONNREFUSED 127.0.0.1:9200');
-        }
-        if (url.endsWith('/api/health')) {
-          return new Response(JSON.stringify({ ok: true, peerId: '12D3KooWTestPeer' }), {
-            status: 200,
-          });
-        }
-        if (url.endsWith('/api/knowledge-assets')) {
-          const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-          publishedPayloads.push(parsed);
-          return new Response(JSON.stringify({ ok: true }), { status: 201 });
-        }
-        if (url.endsWith('/api/query')) {
-          return new Response(JSON.stringify({ results: [] }), { status: 200 });
-        }
-        return new Response('not found', { status: 404 });
-      };
-
-      const bridge = new DkgBridge({
-        store,
-        config,
-        broadcast: () => {},
-        fetchFn: mockFetch,
-      });
-
+      node.faults.down = true;
       const item = store.createItem({
         mode: 'plan',
         title: 'Offline Queue Plan',
@@ -117,27 +90,33 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
       expect(store.getItemById(item.id)?.swmSynced).toBe(false);
 
       // Now DKG node comes online
-      online = true;
+      node.faults.down = false;
       const summary = await bridge.syncNow();
       expect(summary.status.connected).toBe(true);
-      expect(summary.status.peerId).toBe('12D3KooWTestPeer');
+      expect(summary.status.peerId).toBe(node.peerId);
       expect(summary.flushed).toBe(2);
       expect(store.countSyncQueue()).toBe(0);
       expect(store.getItemById(item.id)?.swmSynced).toBe(true);
-      expect(publishedPayloads).toHaveLength(2);
+      // Both writes reached the node as real quads, the SWM one also shared.
+      const creates = node.requests.filter((r) => r.method === 'POST' && r.path === '/api/knowledge-assets');
+      expect(creates.filter((r) => Array.isArray((r.body as { quads?: unknown[] }).quads))).toHaveLength(
+        creates.length,
+      );
+      expect((await bridge.readWmQuads(item.id)).length).toBeGreaterThan(0);
+      expect(node.swm.get(config.dkgContextGraphId)?.length).toBe(1);
     } finally {
       store.close();
     }
   });
 
-  it('polls SWM packets, persists decrypted items to SQLite, auto-accepts trusted handoffs, and anchors VM', async () => {
+  it('polls SWM packets, persists decrypted items to SQLite, auto-accepts trusted handoffs, and only marks VM after the job is finalized', async () => {
     const dir = createTempDir();
     const store = new DaemonStore(dir);
     try {
-      const config = loadConfig({
-        DKG_MINI_DATA_DIR: dir,
-        TEAM_SWM_PASSPHRASE: 'secret-team-passphrase-2026',
-      });
+      const network = new FakeDkgNetwork();
+      const node = network.createNode();
+      node.faults.publisherEnabled = true;
+      const config = nodeConfig(dir, node);
 
       const trustedSender = store.addContact({
         kind: 'human',
@@ -198,37 +177,16 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
 
       const autoAccepted: WorkspaceItem[] = [];
       const events: DaemonWsEvent[] = [];
-
-      const mockFetch: typeof fetch = async (input) => {
-        const url = String(input);
-        if (url.endsWith('/api/health')) {
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        }
-        if (url.endsWith('/api/query')) {
-          return new Response(JSON.stringify({ results: [packet] }), { status: 200 });
-        }
-        if (url.endsWith('/api/knowledge-assets')) {
-          return new Response(JSON.stringify({ ok: true }), { status: 201 });
-        }
-        if (url.includes('/vm/publish-async')) {
-          return new Response(
-            JSON.stringify({
-              jobId: 'job_vm_123',
-              ual: 'did:dkg:otp:20430/0xabc/42',
-            }),
-            { status: 202 },
-          );
-        }
-        return new Response('not found', { status: 404 });
-      };
-
       const bridge = new DkgBridge({
         store,
         config,
         broadcast: (e) => events.push(e),
-        fetchFn: mockFetch,
+        fetchFn: node.fetch,
+        nodeHomeDir: null,
         onAutoAcceptHandoff: (item) => autoAccepted.push(item),
       });
+      expect(await bridge.ensureContextGraph()).toBe(true);
+      injectSwmPacket(node, config.dkgContextGraphId, packet);
 
       const pulled = await bridge.pollSwm();
       expect(pulled).toBe(1);
@@ -239,10 +197,15 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
       // Re-polling same packetId should deduplicate
       expect(await bridge.pollSwm()).toBe(0);
 
-      // Anchor item to VM
+      // Anchor item to VM: pending until the publisher job is finalized, never an invented UAL.
+      await bridge.checkStatus();
       const anchored = await bridge.anchorToVm(remoteItem.id);
-      expect(anchored.ual).toBe('did:dkg:otp:20430/0xabc/42');
-      expect(store.getItemById(remoteItem.id)?.dkgUal).toBe('did:dkg:otp:20430/0xabc/42');
+      expect(anchored.anchor.state).toBe('pending');
+      expect(store.getItemById(remoteItem.id)?.dkgUal).toBeUndefined();
+      expect(store.getItemById(remoteItem.id)?.visibility).toBe('team_swm');
+      node.setJobStatus(anchored.anchor.jobId!, 'finalized');
+      expect(await bridge.pollVmAnchors()).toBe(1);
+      expect(store.getItemById(remoteItem.id)?.dkgUal).toBe(anchored.anchor.kaUal);
       expect(store.getItemById(remoteItem.id)?.visibility).toBe('verifiable_vm');
     } finally {
       store.close();
@@ -255,15 +218,11 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
     const storeExecutor = new DaemonStore(dirExecutor);
     const storeRequester = new DaemonStore(dirRequester);
     try {
-      const passphrase = 'secret-team-passphrase-2026';
-      const configExecutor = loadConfig({
-        DKG_MINI_DATA_DIR: dirExecutor,
-        TEAM_SWM_PASSPHRASE: passphrase,
-      });
-      const configRequester = loadConfig({
-        DKG_MINI_DATA_DIR: dirRequester,
-        TEAM_SWM_PASSPHRASE: passphrase,
-      });
+      const network = new FakeDkgNetwork();
+      const executorNode = network.createNode();
+      const requesterNode = network.createNode();
+      const configExecutor = nodeConfig(dirExecutor, executorNode);
+      const configRequester = nodeConfig(dirRequester, requesterNode);
 
       const requesterSelf = storeRequester.updateSelfIdentity({
         handle: '@marko',
@@ -300,6 +259,23 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
         autoAcceptHandoffs: false,
       });
 
+      const executorBridge = new DkgBridge({
+        store: storeExecutor,
+        config: configExecutor,
+        broadcast: () => {},
+        fetchFn: executorNode.fetch,
+        nodeHomeDir: null,
+      });
+      const requesterEvents: DaemonWsEvent[] = [];
+      const requesterBridge = new DkgBridge({
+        store: storeRequester,
+        config: configRequester,
+        broadcast: (ev) => requesterEvents.push(ev),
+        fetchFn: requesterNode.fetch,
+        nodeHomeDir: null,
+      });
+      await joinTeam(executorBridge, requesterBridge, executorNode);
+
       // Requester creates handoff addressed to executorAgent
       const originalItem = storeRequester.createItem({
         mode: 'handoff',
@@ -320,25 +296,6 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
         swmSynced: true,
       }).item;
 
-      const publishedPackets: unknown[] = [];
-      const executorBridge = new DkgBridge({
-        store: storeExecutor,
-        config: configExecutor,
-        broadcast: () => {},
-        fetchFn: async (input, init) => {
-          const url = String(input);
-          if (url.endsWith('/api/knowledge-assets')) {
-            const body = JSON.parse(String(init?.body ?? '{}')) as { content: unknown };
-            publishedPackets.push(body.content);
-            return new Response(JSON.stringify({ ok: true }), { status: 201 });
-          }
-          if (url.endsWith('/api/query')) {
-            return new Response(JSON.stringify({ results: publishedPackets }), { status: 200 });
-          }
-          return new Response('not found', { status: 404 });
-        },
-      });
-
       const run = storeExecutor.createHandoffRun({
         itemId: execPersisted.id,
         taskId: execPersisted.handoff!.taskId,
@@ -350,9 +307,10 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
 
       const ok = await executorBridge.publishHandoffStatusToSwm(run, execPersisted);
       expect(ok).toBe(true);
-      expect(publishedPackets).toHaveLength(1);
+      const shared = executorNode.swm.get(configExecutor.dkgContextGraphId) ?? [];
+      expect(shared).toHaveLength(1);
 
-      const statusPacket = SwmWirePacketSchema.parse(publishedPackets[0]);
+      const statusPacket = decodePacket(shared[0]!.quads);
       expect(statusPacket.senderId).toBe(executorAgent.actorId);
       expect(statusPacket.senderHandle).toBe(executorAgent.handle);
       expect(statusPacket.recipientId).toBe(requesterSelf.actorId);
@@ -361,21 +319,7 @@ describe('OriginTrail DKG V10 Bridge (WM / SWM / VM / Offline Queue)', () => {
       // Executor polling its own SWM output must ignore/not re-ingest it
       expect(await executorBridge.pollSwm()).toBe(0);
 
-      // Requester polling SWM ingests status update and marks original item done
-      const requesterEvents: DaemonWsEvent[] = [];
-      const requesterBridge = new DkgBridge({
-        store: storeRequester,
-        config: configRequester,
-        broadcast: (ev) => requesterEvents.push(ev),
-        fetchFn: async (input) => {
-          const url = String(input);
-          if (url.endsWith('/api/query')) {
-            return new Response(JSON.stringify({ results: publishedPackets }), { status: 200 });
-          }
-          return new Response('not found', { status: 404 });
-        },
-      });
-
+      // Requester polling SWM (gossiped to its own node) ingests status update and marks original item done
       const pulled = await requesterBridge.pollSwm();
       expect(pulled).toBe(1);
       const updatedOriginal = storeRequester.getItemById(originalItem.id);

@@ -1978,29 +1978,20 @@ export function App() {
 
   const handleAnchorVm = async (id: string) => {
     if (!daemonOnline) {
-      setItems((prev) =>
-        prev.map((i) =>
-          i.id === id
-            ? { ...i, visibility: 'verifiable_vm', dkgUal: `did:dkg:otp:20430/local-preview/${id}` }
-            : i,
-        ),
-      );
-      showBanner('Anchored in Verifiable Memory (preview)');
-      flashMood('happy', 1800);
-      playChimeIfAllowed(playSuccessChime);
+      // Anchoring needs the daemon and a DKG node; never show a VM badge or UAL that does not exist (#100).
+      flashMood('error', 2400);
+      showBanner('VM anchor needs the DKG Mini daemon and a DKG node. Nothing was anchored.');
       return;
     }
-    showBanner('Anchoring to Verifiable Memory…');
+    showBanner('Requesting a Verifiable Memory anchor…');
     try {
       const res = await daemonApi.anchorItemVm(id);
       if (res.item) {
         setItems((prev) => prev.map((i) => (i.id === id ? res.item! : i)));
-      } else if (res.ual) {
-        setItems((prev) =>
-          prev.map((i) => (i.id === id ? { ...i, dkgUal: res.ual, visibility: 'verifiable_vm' } : i)),
-        );
       }
-      showBanner('Anchored in Verifiable Memory');
+      // The node publishes on chain asynchronously; the item shows the VM badge and UAL only
+      // after the daemon sees the publisher job finalized (#88).
+      showBanner('VM anchor requested · waiting for on-chain confirmation');
       flashMood('happy', 1800);
       playChimeIfAllowed(playSuccessChime);
     } catch (err) {

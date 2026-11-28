@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createFakeDkgHub } from './helpers/dkg-test-utils.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -422,21 +423,17 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
 
       const autoAccepted: WorkspaceItem[] = [];
       const events: DaemonWsEvent[] = [];
+      const hub = createFakeDkgHub();
 
       const bridge = new DkgBridge({
         store,
-        config,
+        config: { ...config, dkgApiUrl: hub.url, dkgAuthToken: hub.token, dkgContextGraphId: hub.env.DKG_CONTEXT_GRAPH_ID },
         guard: new BlackboxGuard({ enableCli: false }),
         broadcast: (e) => events.push(e),
-        fetchFn: async (input) => {
-          const url = String(input);
-          if (url.endsWith('/api/query')) {
-            return new Response(JSON.stringify({ results: [packet] }), { status: 200 });
-          }
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
-        },
+        fetchFn: hub.fetch,
         onAutoAcceptHandoff: (item) => autoAccepted.push(item),
       });
+      hub.inject(packet);
 
       const pulled = await bridge.pollSwm();
       expect(pulled).toBe(1);

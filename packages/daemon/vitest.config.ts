@@ -20,4 +20,13 @@ export default defineConfig({
   ssr: {
     resolve: { conditions: ['@dkg-mini/source', 'module', 'node', 'development|production'] },
   },
+  test: {
+    // Multi-daemon suites run real HTTP servers; the 5 s default flakes on a loaded host
+    // (the unchanged baseline also times out there).
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    // Keep tests away from a developer's real DKG node home (`~/.dkg`): the bridge reads its
+    // api.port/auth.token for zero-setup connection. Live-node tests set their own DKG_HOME.
+    env: { DKG_HOME: '/nonexistent/dkg-mini-test-dkg-home' },
+  },
 });

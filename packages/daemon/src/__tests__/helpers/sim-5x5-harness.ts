@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { startFakeDkgHub, type FakeDkgHub } from './dkg-test-utils.js';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,13 +19,7 @@ export interface StoredSwmEntry {
   packet: SwmWirePacket;
 }
 
-export interface MockDkgHub {
-  url: string;
-  swmPackets: StoredSwmEntry[];
-  wmAssets: Array<Record<string, unknown>>;
-  vmAnchors: Array<{ assetName: string; ual: string }>;
-  close: () => Promise<void>;
-}
+export type MockDkgHub = FakeDkgHub;
 
 export type SimMachineName = 'alice' | 'bob' | 'carol' | 'dave' | 'eve';
 
@@ -372,89 +367,8 @@ async function exportInviteCard(machine: SimMachine): Promise<string | null> {
 /* -------------------------------------------------------------------------- */
 
 export async function startMockDkgHub(): Promise<MockDkgHub> {
-  const swmPackets: StoredSwmEntry[] = [];
-  const wmAssets: Array<Record<string, unknown>> = [];
-  const vmAnchors: Array<{ assetName: string; ual: string }> = [];
-  let vmSeq = 0;
-
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    const method = (req.method ?? 'GET').toUpperCase();
-
-    if (method === 'GET' && url.pathname === '/api/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, peerId: '12D3KooWSim5x5Hub' }));
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/knowledge-assets') {
-      const body = await readHttpJson(req);
-      const visibility = String(body.visibility ?? '');
-      const contextGraphId = String(body.contextGraphId ?? 'default');
-      if (visibility === 'swm' && body.content) {
-        const packet = SwmWirePacketSchema.parse(body.content);
-        swmPackets.push({ contextGraphId, packet });
-      } else {
-        wmAssets.push(body);
-      }
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/query') {
-      const body = await readHttpJson(req);
-      const contextGraphId = String(body.contextGraphId ?? 'default');
-      const results = swmPackets
-        .filter((entry) => entry.contextGraphId === contextGraphId)
-        .map((entry) => entry.packet);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ results }));
-      return;
-    }
-
-    const vmMatch = url.pathname.match(/^\/api\/knowledge-assets\/([^/]+)\/vm\/publish-async$/);
-    if (method === 'POST' && vmMatch && vmMatch[1]) {
-      vmSeq += 1;
-      const assetName = decodeURIComponent(vmMatch[1]);
-      const ual = `did:dkg:otp:20430/0xsim5x5/${vmSeq}`;
-      vmAnchors.push({ assetName, ual });
-      res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ jobId: `job_vm_${vmSeq}`, ual }));
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: `Unknown hub route: ${method} ${url.pathname}` }));
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
-
-  const addr = server.address();
-  if (!addr || typeof addr === 'string') {
-    throw new Error('Failed to bind mock DKG hub');
-  }
-
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    swmPackets,
-    wmAssets,
-    vmAnchors,
-    close: async () => {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        if (typeof server.closeAllConnections === 'function') {
-          server.closeAllConnections();
-        }
-      });
-    },
-  };
+  // Contract-faithful fake of the real DKG V10 node (see helpers/fake-dkg-node.ts).
+  return startFakeDkgHub();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -486,6 +400,7 @@ async function bootMachineShell(spec: MachineSpec, hub: MockDkgHub): Promise<Mac
     DKG_MINI_DATA_DIR: dataDir,
     DEVICE_BEARER_TOKEN: spec.token,
     DKG_API_URL: hub.url,
+    DKG_AUTH_TOKEN: hub.token,
     DKG_CONTEXT_GRAPH_ID: SIM_CONTEXT_GRAPH_ID,
     TEAM_SWM_PASSPHRASE: SIM_SWM_PASSPHRASE,
     AI_PROVIDER: 'heuristic',

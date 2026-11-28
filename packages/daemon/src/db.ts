@@ -108,6 +108,9 @@ export interface InboxAckRecord {
 
 export type SyncOpType = 'wm_publish' | 'swm_publish' | 'swm_status';
 
+/** `pending` entries are retried; `dead` entries were rejected by the node and wait for the user. */
+export type SyncQueueState = 'pending' | 'dead';
+
 export interface SyncQueueEntry {
   id: string;
   opType: SyncOpType;
@@ -117,7 +120,14 @@ export interface SyncQueueEntry {
   lastError?: string;
   createdAt: string;
   updatedAt: string;
+  state: SyncQueueState;
+  seq: number;
+  nextAttemptAt?: string;
+  dedupeKey?: string;
 }
+
+/** Upper bound for pending offline-queue rows; the oldest are dead-lettered beyond it. */
+export const SYNC_QUEUE_MAX_PENDING = 2000;
 
 export interface RuntimeSettings {
   aiProvider: string;
@@ -146,6 +156,23 @@ export interface InboxFilter {
 
 interface RawRow {
   [key: string]: unknown;
+}
+
+function mapSyncQueueRow(row: RawRow): SyncQueueEntry {
+  return {
+    id: String(row.id),
+    opType: String(row.op_type) as SyncOpType,
+    itemId: typeof row.item_id === 'string' ? row.item_id : undefined,
+    payloadJson: String(row.payload_json),
+    attempts: Number(row.attempts ?? 0),
+    lastError: typeof row.last_error === 'string' ? row.last_error : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    state: row.state === 'dead' ? 'dead' : 'pending',
+    seq: Number(row.seq ?? 0),
+    nextAttemptAt: typeof row.next_attempt_at === 'string' ? row.next_attempt_at : undefined,
+    dedupeKey: typeof row.dedupe_key === 'string' ? row.dedupe_key : undefined,
+  };
 }
 
 function nowIso(): string {
@@ -597,6 +624,25 @@ export class DaemonStore {
     if (!actorCols.some((c) => String(c.name) === 'blocked')) {
       this.db.exec(`ALTER TABLE actors ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;`);
     }
+    this.migrateSyncQueue();
+  }
+
+  /** Adds ordering, dead-letter state, backoff and coalescing columns to `sync_queue`. */
+  private migrateSyncQueue(): void {
+    const cols = this.db.prepare(`PRAGMA table_info(sync_queue)`).all() as RawRow[];
+    const has = (name: string) => cols.some((c) => String(c.name) === name);
+    if (!has('seq')) this.db.exec(`ALTER TABLE sync_queue ADD COLUMN seq INTEGER;`);
+    if (!has('state')) {
+      this.db.exec(`ALTER TABLE sync_queue ADD COLUMN state TEXT NOT NULL DEFAULT 'pending';`);
+    }
+    if (!has('next_attempt_at')) this.db.exec(`ALTER TABLE sync_queue ADD COLUMN next_attempt_at TEXT;`);
+    if (!has('dedupe_key')) this.db.exec(`ALTER TABLE sync_queue ADD COLUMN dedupe_key TEXT;`);
+    // Rows written before this migration get a stable order from their insertion order.
+    this.db.exec(
+      `UPDATE sync_queue SET seq = rowid WHERE seq IS NULL;
+       CREATE INDEX IF NOT EXISTS idx_sync_queue_due ON sync_queue(state, next_attempt_at, seq);
+       CREATE INDEX IF NOT EXISTS idx_sync_queue_dedupe ON sync_queue(dedupe_key, state);`,
+    );
   }
 
   private seedDefaultIdentity(): void {
@@ -2106,6 +2152,8 @@ export class DaemonStore {
   }
 
   public deleteItem(id: string): boolean {
+    // A deleted item must not be sent to the DKG node afterwards (#129).
+    this.purgeSyncQueueForItem(id);
     const res = this.db.prepare(`DELETE FROM items WHERE id = ?`).run(id);
     return Number(res.changes ?? 0) > 0;
   }
@@ -2380,58 +2428,136 @@ export class DaemonStore {
   // Offline DKG Sync Queue & Seen SWM Packets
   // ---------------------------------------------------------------------------
 
-  public enqueueSync(opType: SyncOpType, payload: unknown, itemId?: string): SyncQueueEntry {
-    const id = `sync_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  /**
+   * Queues a DKG write. A pending entry with the same `dedupeKey` (default `<op>:<itemId>`) is
+   * replaced in place, keeping its position, so repeated edits of one item send only the latest
+   * state. Beyond {@link SYNC_QUEUE_MAX_PENDING} pending rows the oldest are dead-lettered.
+   */
+  public enqueueSync(
+    opType: SyncOpType,
+    payload: unknown,
+    itemId?: string,
+    options?: { dedupeKey?: string | null },
+  ): SyncQueueEntry {
     const now = nowIso();
     const payloadJson = JSON.stringify(payload);
+    const dedupeKey =
+      options?.dedupeKey === null ? null : (options?.dedupeKey ?? (itemId ? `${opType}:${itemId}` : null));
+
+    if (dedupeKey) {
+      const existing = this.db
+        .prepare(`SELECT * FROM sync_queue WHERE dedupe_key = ? AND state = 'pending' ORDER BY seq ASC LIMIT 1`)
+        .get(dedupeKey) as RawRow | undefined;
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE sync_queue SET payload_json = ?, attempts = 0, last_error = NULL, next_attempt_at = NULL, updated_at = ? WHERE id = ?`,
+          )
+          .run(payloadJson, now, String(existing.id));
+        return this.getSyncQueueEntry(String(existing.id))!;
+      }
+      // A newer state supersedes a rejected older one for the same key.
+      this.db.prepare(`DELETE FROM sync_queue WHERE dedupe_key = ? AND state = 'dead'`).run(dedupeKey);
+    }
+
+    const id = `sync_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const seqRow = this.db.prepare(`SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM sync_queue`).get() as RawRow;
+    const seq = Number(seqRow.next ?? 1);
     this.db
       .prepare(
-        `INSERT INTO sync_queue (id, op_type, item_id, payload_json, attempts, last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`,
+        `INSERT INTO sync_queue (id, op_type, item_id, payload_json, attempts, last_error, created_at, updated_at, seq, state, next_attempt_at, dedupe_key)
+         VALUES (?, ?, ?, ?, 0, NULL, ?, ?, ?, 'pending', NULL, ?)`,
       )
-      .run(id, opType, itemId ?? null, payloadJson, now, now);
+      .run(id, opType, itemId ?? null, payloadJson, now, now, seq, dedupeKey);
 
-    return {
-      id,
-      opType,
-      itemId,
-      payloadJson,
-      attempts: 0,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const overflow = this.countSyncQueue() - SYNC_QUEUE_MAX_PENDING;
+    if (overflow > 0) {
+      this.db
+        .prepare(
+          `UPDATE sync_queue SET state = 'dead', last_error = ?, updated_at = ?
+           WHERE id IN (SELECT id FROM sync_queue WHERE state = 'pending' ORDER BY seq ASC LIMIT ?)`,
+        )
+        .run(`Evicted: offline queue is full (${SYNC_QUEUE_MAX_PENDING} pending entries)`, now, overflow);
+    }
+
+    return this.getSyncQueueEntry(id)!;
   }
 
-  public listSyncQueue(limit = 50): SyncQueueEntry[] {
+  public getSyncQueueEntry(id: string): SyncQueueEntry | undefined {
+    const row = this.db.prepare(`SELECT * FROM sync_queue WHERE id = ?`).get(id) as RawRow | undefined;
+    return row ? mapSyncQueueRow(row) : undefined;
+  }
+
+  /** Pending entries whose backoff has elapsed, oldest first. */
+  public listSyncQueue(limit = 50, referenceIso: string = nowIso()): SyncQueueEntry[] {
     const rows = this.db
-      .prepare(`SELECT * FROM sync_queue ORDER BY created_at ASC LIMIT ?`)
+      .prepare(
+        `SELECT * FROM sync_queue
+         WHERE state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         ORDER BY seq ASC LIMIT ?`,
+      )
+      .all(referenceIso, limit) as RawRow[];
+    return rows.map(mapSyncQueueRow);
+  }
+
+  public listDeadSyncQueue(limit = 100): SyncQueueEntry[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sync_queue WHERE state = 'dead' ORDER BY seq ASC LIMIT ?`)
       .all(limit) as RawRow[];
-    return rows.map((row) => ({
-      id: String(row.id),
-      opType: String(row.op_type) as SyncOpType,
-      itemId: typeof row.item_id === 'string' ? row.item_id : undefined,
-      payloadJson: String(row.payload_json),
-      attempts: Number(row.attempts ?? 0),
-      lastError: typeof row.last_error === 'string' ? row.last_error : undefined,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    }));
+    return rows.map(mapSyncQueueRow);
   }
 
-  public deleteSyncQueueEntry(id: string): void {
-    this.db.prepare(`DELETE FROM sync_queue WHERE id = ?`).run(id);
+  public deleteSyncQueueEntry(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM sync_queue WHERE id = ?`).run(id);
+    return Number(res.changes ?? 0) > 0;
   }
 
-  public markSyncQueueAttempt(id: string, errorMessage: string): void {
+  /** Records a transient failure and schedules the next attempt. */
+  public markSyncQueueAttempt(id: string, errorMessage: string, nextAttemptAt?: string): void {
     this.db
       .prepare(
-        `UPDATE sync_queue SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE sync_queue SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(errorMessage, nextAttemptAt ?? null, nowIso(), id);
+  }
+
+  /** Moves an entry the node rejected permanently out of the way of the rest of the queue. */
+  public deadLetterSyncQueueEntry(id: string, errorMessage: string): void {
+    this.db
+      .prepare(
+        `UPDATE sync_queue SET state = 'dead', attempts = attempts + 1, last_error = ?, next_attempt_at = NULL, updated_at = ? WHERE id = ?`,
       )
       .run(errorMessage, nowIso(), id);
   }
 
+  /** Puts a dead-lettered entry back at its original position for one more try. */
+  public retrySyncQueueEntry(id: string): SyncQueueEntry | undefined {
+    const res = this.db
+      .prepare(
+        `UPDATE sync_queue SET state = 'pending', attempts = 0, next_attempt_at = NULL, updated_at = ? WHERE id = ? AND state = 'dead'`,
+      )
+      .run(nowIso(), id);
+    return Number(res.changes ?? 0) > 0 ? this.getSyncQueueEntry(id) : undefined;
+  }
+
+  /** Number of pending (not dead-lettered) entries. */
   public countSyncQueue(): number {
-    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM sync_queue`).get() as RawRow;
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM sync_queue WHERE state = 'pending'`)
+      .get() as RawRow;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /** Drops every queued (pending or dead) DKG write for an item. */
+  public purgeSyncQueueForItem(itemId: string): number {
+    const res = this.db.prepare(`DELETE FROM sync_queue WHERE item_id = ?`).run(itemId);
+    return Number(res.changes ?? 0);
+  }
+
+  public countDeadSyncQueue(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM sync_queue WHERE state = 'dead'`)
+      .get() as RawRow;
     return Number(row?.cnt ?? 0);
   }
 
@@ -2807,7 +2933,10 @@ export class DaemonStore {
         const delRuns = this.db.prepare(`DELETE FROM handoff_runs WHERE item_id = ?`);
         const delAcks = this.db.prepare(`DELETE FROM inbox_acks WHERE item_id = ?`);
         const delItem = this.db.prepare(`DELETE FROM items WHERE id = ?`);
+        // Cleared history must not be sent to the DKG node afterwards (#129).
+        const delQueued = this.db.prepare(`DELETE FROM sync_queue WHERE item_id = ?`);
         for (const itemId of matchedIds) {
+          delQueued.run(itemId);
           delLogs.run(itemId);
           delRuns.run(itemId);
           delAcks.run(itemId);

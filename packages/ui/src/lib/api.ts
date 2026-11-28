@@ -451,7 +451,7 @@ export const daemonApi = {
     }),
 
   anchorItemVm: (id: string) =>
-    apiFetch<{ item?: WorkspaceItem; ual?: string }>(
+    apiFetch<{ item?: WorkspaceItem; anchor?: { state: 'pending' | 'confirmed' | 'failed'; jobId?: string; kaUal?: string; error?: string } }>(
       `/api/items/${encodeURIComponent(id)}/anchor-vm`,
       { method: 'POST' },
     ),
