@@ -8,6 +8,16 @@ import {
   type ActorIdentity,
 } from '../identity.js';
 import { decryptSwmPayload, encryptSwmPayload } from '../crypto.js';
+import {
+  BlackboxStatusSchema,
+  DaemonWsEventSchema,
+  DkgStatusSchema,
+  ServiceHealthEntrySchema,
+  ServiceHealthStateSchema,
+  ServicesHealthSnapshotSchema,
+  type ServiceHealthEntry,
+  type ServicesHealthSnapshot,
+} from '../protocol.js';
 
 describe('@dkg-mini/shared identity', () => {
   it('validates human and agent handles accurately', () => {
@@ -58,5 +68,183 @@ describe('@dkg-mini/shared AES-256-GCM SWM crypto', () => {
     expect(() => decryptSwmPayload(envelope, 'wrong-passphrase-123')).toThrow();
     const tampered = { ...envelope, ciphertext: envelope.ciphertext.slice(0, -2) + 'aa' };
     expect(() => decryptSwmPayload(tampered, 'correct-passphrase-123')).toThrow();
+  });
+});
+
+const buildEntry = (service: 'blackbox' | 'dkg'): ServiceHealthEntry => ({
+  service,
+  state: 'running',
+  summary: `${service} healthy`,
+  detail: `${service} reachable`,
+  autoRepairEnabled: true,
+  repairing: false,
+  repairAttempts: 0,
+  lastCheckedAt: new Date().toISOString(),
+});
+
+const buildSnapshot = (): ServicesHealthSnapshot => ({
+  overall: 'running',
+  blackbox: buildEntry('blackbox'),
+  dkg: buildEntry('dkg'),
+  updatedAt: new Date().toISOString(),
+});
+
+describe('@dkg-mini/shared service health schemas', () => {
+  it('exposes the running/degraded/offline enum', () => {
+    expect(ServiceHealthStateSchema.options).toEqual(['running', 'degraded', 'offline']);
+    expect(ServiceHealthStateSchema.safeParse('running').success).toBe(true);
+    expect(ServiceHealthStateSchema.safeParse('degraded').success).toBe(true);
+    expect(ServiceHealthStateSchema.safeParse('offline').success).toBe(true);
+    expect(ServiceHealthStateSchema.safeParse('bogus').success).toBe(false);
+  });
+
+  it('parses a valid ServicesHealthSnapshot with both entries', () => {
+    const snapshot = buildSnapshot();
+    const parsed = ServicesHealthSnapshotSchema.safeParse(snapshot);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.overall).toBe('running');
+      expect(parsed.data.blackbox.service).toBe('blackbox');
+      expect(parsed.data.dkg.service).toBe('dkg');
+      expect(parsed.data.blackbox.repairAttempts).toBe(0);
+      expect(parsed.data.blackbox.autoRepairEnabled).toBe(true);
+      expect(parsed.data.dkg.repairing).toBe(false);
+    }
+  });
+
+  it('parses a ServiceHealthEntry without optional fields', () => {
+    const entry = {
+      service: 'dkg',
+      state: 'offline',
+      summary: 'DKG node unreachable',
+      autoRepairEnabled: true,
+      repairing: false,
+      repairAttempts: 2,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    expect(ServiceHealthEntrySchema.safeParse(entry).success).toBe(true);
+  });
+
+  it('rejects an invalid state enum value', () => {
+    const snapshot = { ...buildSnapshot(), overall: 'bogus' };
+    expect(ServicesHealthSnapshotSchema.safeParse(snapshot).success).toBe(false);
+  });
+
+  it('rejects negative repairAttempts', () => {
+    const snapshot = buildSnapshot();
+    const invalid = {
+      ...snapshot,
+      blackbox: { ...snapshot.blackbox, repairAttempts: -1 },
+    };
+    expect(ServicesHealthSnapshotSchema.safeParse(invalid).success).toBe(false);
+  });
+
+  it('rejects invalid service discriminator', () => {
+    const snapshot = buildSnapshot();
+    const invalid = {
+      ...snapshot,
+      dkg: { ...snapshot.dkg, service: 'wiki' },
+    };
+    expect(ServicesHealthSnapshotSchema.safeParse(invalid).success).toBe(false);
+  });
+});
+
+describe('@dkg-mini/shared status schemas', () => {
+  const baseBlackbox = {
+    mode: 'strict',
+    umanitekCliAvailable: false,
+    totalEvents: 0,
+    blockedCount: 0,
+    quarantinedCount: 0,
+    flaggedCount: 0,
+  };
+
+  it('parses BlackboxStatusSchema without optional healthState/lastError', () => {
+    expect(BlackboxStatusSchema.safeParse(baseBlackbox).success).toBe(true);
+  });
+
+  it('parses BlackboxStatusSchema with healthState and lastError', () => {
+    const parsed = BlackboxStatusSchema.safeParse({
+      ...baseBlackbox,
+      healthState: 'degraded',
+      lastError: 'umanitek CLI not found',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.healthState).toBe('degraded');
+      expect(parsed.data.lastError).toBe('umanitek CLI not found');
+    }
+  });
+
+  it('rejects BlackboxStatusSchema with invalid healthState', () => {
+    expect(
+      BlackboxStatusSchema.safeParse({ ...baseBlackbox, healthState: 'bogus' }).success,
+    ).toBe(false);
+  });
+
+  it('parses DkgStatusSchema with healthState included', () => {
+    const parsed = DkgStatusSchema.safeParse({
+      connected: true,
+      url: 'http://127.0.0.1:9200',
+      contextGraphId: 'context-graph-1',
+      checkedAt: new Date().toISOString(),
+      healthState: 'running',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.healthState).toBe('running');
+      expect(parsed.data.queuedSyncCount).toBe(0);
+    }
+  });
+
+  it('parses DkgStatusSchema offline with lastError', () => {
+    const parsed = DkgStatusSchema.safeParse({
+      connected: false,
+      url: 'http://127.0.0.1:9200',
+      contextGraphId: 'context-graph-1',
+      checkedAt: new Date().toISOString(),
+      healthState: 'offline',
+      lastError: 'DKG node unreachable',
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.healthState).toBe('offline');
+      expect(parsed.data.lastError).toBe('DKG node unreachable');
+    }
+  });
+});
+
+describe('@dkg-mini/shared DaemonWsEventSchema services_health', () => {
+  it('discriminates and parses a services_health event', () => {
+    const event = {
+      type: 'services_health',
+      health: buildSnapshot(),
+      timestamp: new Date().toISOString(),
+    };
+    const parsed = DaemonWsEventSchema.safeParse(event);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.type).toBe('services_health');
+      if (parsed.data.type === 'services_health') {
+        expect(parsed.data.health.overall).toBe('running');
+        expect(parsed.data.health.blackbox.service).toBe('blackbox');
+      }
+    }
+  });
+
+  it('rejects an unknown event type', () => {
+    expect(
+      DaemonWsEventSchema.safeParse({ type: 'unknown_event', timestamp: new Date().toISOString() })
+        .success,
+    ).toBe(false);
+  });
+
+  it('rejects a services_health event with a malformed health snapshot', () => {
+    const invalid = {
+      type: 'services_health',
+      health: { ...buildSnapshot(), overall: 'bogus' },
+      timestamp: new Date().toISOString(),
+    };
+    expect(DaemonWsEventSchema.safeParse(invalid).success).toBe(false);
   });
 });

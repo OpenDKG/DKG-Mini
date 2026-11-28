@@ -41,6 +41,7 @@ import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js'
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { detectHarnesses } from './harnesses.js';
+import { ServiceHealthSupervisor } from './health-supervisor.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
 import { LocalSecretVault } from './vault.js';
 import {
@@ -134,6 +135,10 @@ const OpenCapturesSchema = z.object({
   open: z.boolean().optional(),
 });
 
+const ServicesRepairSchema = z.object({
+  target: z.enum(['all', 'blackbox', 'dkg']).optional(),
+});
+
 const AddTeamMemberSchema = z.object({
   actorId: z.string().min(1),
 });
@@ -203,6 +208,7 @@ export interface DaemonApp {
   guard: BlackboxGuard;
   antiSpam: SwmAntiSpamGuard;
   dkg: DkgBridge;
+  healthSupervisor: ServiceHealthSupervisor;
   runner: AgentRunner;
   scheduler: ReminderScheduler;
   keyAuthService: KeyAuthService;
@@ -393,6 +399,20 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     passphraseResolver: () => resolveTeamSwmPassphrase(),
     onAutoAcceptHandoff: (item) => {
       runnerRef.startRun(item, { bypassApproval: false });
+    },
+  });
+
+  const healthSupervisor = new ServiceHealthSupervisor({
+    guard,
+    bridge: dkg,
+    getGuardMode: () => store.getRuntimeSettings(config).guardMode,
+    onHealthChanged: (snapshot) => {
+      broadcast({
+        type: 'services_health',
+        health: snapshot,
+        timestamp: new Date().toISOString(),
+      });
+      broadcast({ type: 'dkg_status', status: dkg.getCachedStatus() });
     },
   });
 
@@ -1322,6 +1342,24 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/services/health') {
+        sendJson(res, 200, { ok: true, health: healthSupervisor.getSnapshot() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/services/repair') {
+        const rawBody = await readJsonBody(req);
+        const input = ServicesRepairSchema.parse(rawBody);
+        const target = input.target ?? 'all';
+        await healthSupervisor.repair(target);
+        sendJson(res, 200, {
+          ok: true,
+          target,
+          health: healthSupervisor.getSnapshot(),
+        });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/settings') {
         sendJson(res, 200, { settings: getPublicSettings() });
         return;
@@ -1724,6 +1762,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       scheduler.start();
       dkg.startPolling();
       void dkg.checkStatus();
+      healthSupervisor.start();
     }
 
     const addr = server.address();
@@ -1735,6 +1774,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   const close = async (): Promise<void> => {
     scheduler.stop();
+    healthSupervisor.stop();
     dkg.stopPolling();
     wsHub.closeAll();
     await new Promise<void>((resolve) => {
@@ -1753,6 +1793,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     antiSpam,
     dkg,
+    healthSupervisor,
     runner: runnerRef,
     scheduler,
     keyAuthService,

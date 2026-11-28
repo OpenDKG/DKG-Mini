@@ -6,6 +6,7 @@ import {
   type DaemonWsEvent,
   type DkgStatus,
   type HandoffRun,
+  type ServiceHealthState,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
@@ -95,6 +96,7 @@ export class DkgBridge {
   private readonly passphraseResolver?: () => string;
   private pollTimer: NodeJS.Timeout | undefined;
   private lastStatus: DkgStatus;
+  private discoveredApiUrl: string | undefined;
 
   constructor(options: DkgBridgeOptions) {
     this.store = options.store;
@@ -120,6 +122,7 @@ export class DkgBridge {
       void this.syncNow().catch(() => {});
     }, intervalMs);
     this.pollTimer.unref();
+    void this.syncNow().catch(() => {});
   }
 
   public stopPolling(): void {
@@ -147,9 +150,9 @@ export class DkgBridge {
     let peerId: string | undefined;
     let lastError: string | undefined;
 
-    for (const probePath of ['/api/health', '/api/info', '/info']) {
+    for (const probePath of ['/api/health', '/api/info', '/info', '/health']) {
       try {
-        const res = await this.request(probePath, { method: 'GET' }, 4_000);
+        const res = await this.request(probePath, { method: 'GET' }, 2_500);
         if (res.ok) {
           connected = true;
           try {
@@ -186,6 +189,89 @@ export class DkgBridge {
       this.broadcast({ type: 'dkg_status', status: next });
     }
     return next;
+  }
+
+  public async repair(): Promise<{
+    repaired: boolean;
+    status: DkgStatus;
+    state: ServiceHealthState;
+    summary: string;
+    detail?: string;
+    actions: string[];
+  }> {
+    const actions: string[] = [];
+    let status = await this.checkStatus();
+
+    if (!status.connected) {
+      const currentUrl = this.getApiUrl();
+      const isLocal = /(?:127\.0\.0\.1|localhost)/i.test(currentUrl);
+      if (isLocal) {
+        for (const port of [9200, 8900, 9201]) {
+          let candidateUrl: string;
+          try {
+            const parsed = new URL(currentUrl);
+            parsed.port = String(port);
+            candidateUrl = parsed.toString().replace(/\/+$/, '');
+          } catch {
+            continue;
+          }
+          if (candidateUrl === currentUrl) continue;
+          try {
+            const res = await this.requestUrl(
+              candidateUrl,
+              '/api/health',
+              { method: 'GET' },
+              2_500,
+            );
+            if (res.ok) {
+              this.discoveredApiUrl = candidateUrl;
+              const storeWithSetter = this.store as unknown as {
+                setSetting?: (key: string, value: string) => void;
+              };
+              storeWithSetter.setSetting?.('dkgApiUrl', candidateUrl);
+              actions.push(`rediscovered-port-${port}`);
+              break;
+            }
+          } catch {
+            // try next port
+          }
+        }
+        status = await this.checkStatus();
+      }
+    }
+
+    if (status.connected) {
+      const flushed = await this.flushSyncQueue().catch(() => 0);
+      if (flushed > 0) actions.push(`flushed-${flushed}`);
+      return {
+        repaired: true,
+        status,
+        state: 'running',
+        summary: 'DKG node reachable',
+        actions,
+      };
+    }
+
+    const queued = this.store.countSyncQueue();
+    if (queued > 0) {
+      return {
+        repaired: false,
+        status,
+        state: 'degraded',
+        summary: 'DKG node unreachable · Local offline queue active',
+        detail: `${queued} item(s) queued for sync`,
+        actions,
+      };
+    }
+
+    return {
+      repaired: false,
+      status,
+      state: 'offline',
+      summary: 'DKG node unreachable',
+      ...(status.lastError ? { detail: status.lastError } : {}),
+      actions,
+    };
   }
 
   public async publishItem(item: WorkspaceItem): Promise<void> {
@@ -785,6 +871,7 @@ export class DkgBridge {
   }
 
   private getApiUrl(): string {
+    if (this.discoveredApiUrl) return this.discoveredApiUrl;
     return (this.store.getSetting('dkgApiUrl') ?? this.config.dkgApiUrl).replace(/\/+$/, '');
   }
 
@@ -797,6 +884,15 @@ export class DkgBridge {
     init: RequestInit,
     timeoutMs: number,
   ): Promise<Response> {
+    return this.requestUrl(this.getApiUrl(), routePath, init, timeoutMs);
+  }
+
+  private async requestUrl(
+    baseUrl: string,
+    routePath: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -804,7 +900,7 @@ export class DkgBridge {
       if (this.config.dkgAuthToken) {
         headers.set('Authorization', `Bearer ${this.config.dkgAuthToken}`);
       }
-      return await this.fetchFn(`${this.getApiUrl()}${routePath}`, {
+      return await this.fetchFn(`${baseUrl}${routePath}`, {
         ...init,
         headers,
         signal: controller.signal,

@@ -226,6 +226,32 @@ export type GuardMode = z.infer<typeof GuardModeSchema>;
 export const GuardSeveritySchema = z.enum(['low', 'medium', 'high', 'critical']);
 export type GuardSeverity = z.infer<typeof GuardSeveritySchema>;
 
+export const ServiceHealthStateSchema = z.enum(['running', 'degraded', 'offline']);
+export type ServiceHealthState = z.infer<typeof ServiceHealthStateSchema>;
+
+export const ServiceHealthEntrySchema = z.object({
+  service: z.enum(['blackbox', 'dkg']),
+  state: ServiceHealthStateSchema,
+  summary: z.string(),
+  detail: z.string().optional(),
+  autoRepairEnabled: z.boolean(),
+  repairing: z.boolean(),
+  repairAttempts: z.number().int().min(0),
+  lastCheckedAt: z.string(),
+  lastRepairAt: z.string().optional(),
+  lastRepairResult: z.string().optional(),
+  nextRetryAt: z.string().optional(),
+});
+export type ServiceHealthEntry = z.infer<typeof ServiceHealthEntrySchema>;
+
+export const ServicesHealthSnapshotSchema = z.object({
+  overall: ServiceHealthStateSchema,
+  blackbox: ServiceHealthEntrySchema,
+  dkg: ServiceHealthEntrySchema,
+  updatedAt: z.string(),
+});
+export type ServicesHealthSnapshot = z.infer<typeof ServicesHealthSnapshotSchema>;
+
 export const GuardCategorySchema = z.enum([
   'prompt_injection',
   'secret_exfiltration',
@@ -294,6 +320,8 @@ export const BlackboxStatusSchema = z.object({
   blockedCount: z.number().int().min(0),
   quarantinedCount: z.number().int().min(0),
   flaggedCount: z.number().int().min(0),
+  healthState: ServiceHealthStateSchema.optional(),
+  lastError: z.string().optional(),
 });
 export type BlackboxStatus = z.infer<typeof BlackboxStatusSchema>;
 
@@ -460,6 +488,7 @@ export const DkgStatusSchema = z.object({
   contextGraphId: z.string(),
   queuedSyncCount: z.number().int().min(0).default(0),
   lastError: z.string().optional(),
+  healthState: ServiceHealthStateSchema.optional(),
   checkedAt: z.string(),
 });
 export type DkgStatus = z.infer<typeof DkgStatusSchema>;
@@ -515,6 +544,11 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('security_event'),
     event: SecurityEventSchema,
+  }),
+  z.object({
+    type: z.literal('services_health'),
+    health: ServicesHealthSnapshotSchema,
+    timestamp: z.string(),
   }),
   z.object({
     type: z.literal('auth_session_changed'),
