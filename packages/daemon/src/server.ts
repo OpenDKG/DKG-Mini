@@ -64,7 +64,6 @@ import {
   KeyAuthService,
   KeyLoginSchema,
   KeyRegisterSchema,
-  RECOVERY_PHRASE_NOT_STORED_MESSAGE,
 } from './key-auth.js';
 import {
   OtpError,
@@ -857,7 +856,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'GET' && pathname === '/api/auth/key/recovery-phrase') {
         // #19: one read of this route used to be a permanent account takeover.
-        sendJson(res, 410, { error: RECOVERY_PHRASE_NOT_STORED_MESSAGE, code: 'RECOVERY_PHRASE_NOT_STORED' });
+        const status = keyAuthService.recoveryPhraseStatus();
+        sendJson(res, 410, {
+          error: status.message,
+          code: 'RECOVERY_PHRASE_NOT_SHOWN',
+          legacyCopyOnDevice: status.legacyCopyOnDevice,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/key/recovery-status') {
+        sendJson(res, 200, keyAuthService.recoveryPhraseStatus());
         return;
       }
 

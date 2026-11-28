@@ -65,11 +65,24 @@ export interface KeyLoginResult {
 }
 
 /**
- * #19: the 12-word phrase is the account's Ed25519 key. It is returned once, in the response
- * to registration, and never stored or served again.
+ * #19: the 12-word phrase is the account's Ed25519 key. This build returns it once, in the
+ * response to registration, and never stores or serves it. Builds before #19 stored it in
+ * `keypair_enc:<actorId>`; such a copy stays on disk until the founder decides how legacy
+ * phrases are removed, so the text must not claim it is gone.
  */
-export const RECOVERY_PHRASE_NOT_STORED_MESSAGE =
-  'The recovery phrase is shown only once, when the account is created, and is not stored on this device.';
+export const RECOVERY_PHRASE_NOT_SHOWN_MESSAGE =
+  'This version of DKG Mini shows the recovery phrase only once, when the account is created, and does not show it again.';
+export const RECOVERY_PHRASE_LEGACY_COPY_MESSAGE =
+  'An older DKG Mini version saved a copy of this account\'s phrase on this device. The copy is still there, but this version does not show it.';
+
+export interface RecoveryPhraseStatus {
+  actorId: string | null;
+  /** Always true in this build: the phrase is only in the registration response. */
+  shownOnlyAtCreation: true;
+  /** An older build left this account's phrase in the local database (never returned). */
+  legacyCopyOnDevice: boolean;
+  message: string;
+}
 
 export class KeyAuthError extends Error {
   public readonly status: number;
@@ -308,6 +321,29 @@ export class KeyAuthService {
       session,
       self,
       inviteCard: encodeInviteCard(self),
+    };
+  }
+
+  /** Whether a pre-#19 copy of the active account's phrase is still on disk; never returns it. */
+  public recoveryPhraseStatus(): RecoveryPhraseStatus {
+    const actorId = this.store.getSessionState().activeUser?.actorId ?? this.store.getSelfIdentity().actorId ?? null;
+    let legacyCopyOnDevice = false;
+    const encrypted = actorId ? this.store.getSetting(`keypair_enc:${actorId}`) : undefined;
+    if (encrypted) {
+      try {
+        const parsed = JSON.parse(this.vault.decrypt(encrypted)) as { recoveryPhrase?: unknown };
+        legacyCopyOnDevice = typeof parsed.recoveryPhrase === 'string' && parsed.recoveryPhrase.trim().length > 0;
+      } catch {
+        legacyCopyOnDevice = false;
+      }
+    }
+    return {
+      actorId,
+      shownOnlyAtCreation: true,
+      legacyCopyOnDevice,
+      message: legacyCopyOnDevice
+        ? `${RECOVERY_PHRASE_NOT_SHOWN_MESSAGE} ${RECOVERY_PHRASE_LEGACY_COPY_MESSAGE}`
+        : RECOVERY_PHRASE_NOT_SHOWN_MESSAGE,
     };
   }
 

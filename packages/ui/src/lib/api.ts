@@ -159,11 +159,12 @@ export interface KeyLoginResult extends AuthSessionResult {
   publicKey: string;
 }
 
-export interface RecoveryPhraseResult {
-  actorId: string;
-  handle: string;
-  publicKey: string;
-  recoveryPhrase: string;
+/** #19: the phrase is shown only once; this says whether an older build left a copy on disk. */
+export interface RecoveryPhraseStatus {
+  actorId: string | null;
+  shownOnlyAtCreation: true;
+  legacyCopyOnDevice: boolean;
+  message: string;
 }
 
 export interface HandleCheckResult {
@@ -825,7 +826,7 @@ export const daemonApi = {
       body: JSON.stringify(payload),
     }),
 
-  getRecoveryPhrase: () => apiFetch<RecoveryPhraseResult>('/api/auth/key/recovery-phrase'),
+  getRecoveryStatus: () => apiFetch<RecoveryPhraseStatus>('/api/auth/key/recovery-status'),
 
   // Device pairing (#6). start/list/revoke need the desktop app's install token.
   startDevicePairing: () =>

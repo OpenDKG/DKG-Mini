@@ -100,4 +100,37 @@ describe('#19 recovery phrase is shown once, never stored or served', () => {
     expect(everythingStored(app, dir)).not.toContain(phrase);
     expect((await fetch(`${base}/api/auth/key/recovery-phrase`)).status).toBe(410);
   });
+
+  it('an upgraded install is told the truth: no reveal, but an older copy is still on the device', async () => {
+    const { app, base } = await start();
+    const phrase = 'able acid aged also alto amid arch area army atom aunt auto';
+    const login = await fetch(`${base}/api/auth/key/login`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ recoveryPhrase: phrase }),
+    });
+    expect(login.status).toBe(200);
+    const fresh = (await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>;
+    expect(fresh).toMatchObject({ shownOnlyAtCreation: true, legacyCopyOnDevice: false });
+    expect(String(fresh.message)).not.toMatch(/not stored/);
+
+    // What a pre-#19 build wrote: the phrase itself, encrypted with the vault key beside it.
+    const vault = new LocalSecretVault(app.config.dataDir);
+    app.store.setSetting(
+      'keypair_enc:dkgm_u_0123456789abcdef',
+      vault.encrypt(JSON.stringify({ recoveryPhrase: phrase, publicKeyHex: 'ab'.repeat(32) })),
+    );
+    const status = await fetch(`${base}/api/auth/key/recovery-status`);
+    const statusText = await status.text();
+    expect(JSON.parse(statusText)).toMatchObject({ legacyCopyOnDevice: true });
+    expect(statusText).toMatch(/older DKG Mini version saved a copy/);
+    expect(statusText).not.toContain('able acid');
+
+    const gone = await fetch(`${base}/api/auth/key/recovery-phrase`);
+    expect(gone.status).toBe(410);
+    const goneText = await gone.text();
+    expect(JSON.parse(goneText)).toMatchObject({ code: 'RECOVERY_PHRASE_NOT_SHOWN', legacyCopyOnDevice: true });
+    expect(goneText).not.toMatch(/not stored on this device/);
+    expect(goneText).not.toContain('able acid');
+  });
 });
