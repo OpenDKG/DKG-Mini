@@ -8,7 +8,7 @@ import {
   type DaemonWsEvent,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
-import type { DaemonStore } from './db.js';
+import { RECOVERY_BACKUP_PENDING_PREFIX, type DaemonStore } from './db.js';
 import type { LocalSecretVault } from './vault.js';
 
 export const WORDLIST_256: readonly string[] = [
@@ -77,10 +77,11 @@ export interface KeyLoginResult {
 export const RECOVERY_PHRASE_NOT_SHOWN_MESSAGE =
   'DKG Mini shows the recovery phrase only once, when the account is created, and does not store it.';
 export const RECOVERY_PHRASE_LEGACY_COPY_MESSAGE =
-  "An older DKG Mini version saved this account's recovery phrase on this device. Back it up now: DKG Mini erases the stored copy as soon as you confirm the backup.";
+  "An older DKG Mini version saved this account's recovery phrase in its local database. Back it up now so DKG Mini can remove that copy.";
 export const RECOVERY_BACKUP_PENDING_MESSAGE =
   'The backup of this recovery phrase was not confirmed. Confirm it by entering the 12 words you wrote down.';
-const BACKUP_PENDING_PREFIX = 'recovery_backup_pending:';
+const RECOVERY_CLEANUP_PENDING_MESSAGE =
+  'The backup was verified, but local database cleanup is still pending. Retry confirmation or restart DKG Mini.';
 const BACKUP_CHALLENGE_WORDS = 3;
 
 export interface RecoveryBackupChallenge {
@@ -357,11 +358,13 @@ export class KeyAuthService {
       createdAt: account.createdAt,
       lastLoginAt: account.lastLoginAt,
     });
-    // Only the public key is kept; the phrase (= private key) never touches disk (#19).
-    this.store.setSetting(
-      `keypair_enc:${account.actorId}`,
-      this.vault.encrypt(JSON.stringify({ publicKeyHex: resolvedPublicKey })),
-    );
+    // Keep a legacy copy until the user verifies their backup, even on a fresh login.
+    if (!this.legacyPhrase(account.actorId)) {
+      this.store.setSetting(
+        `keypair_enc:${account.actorId}`,
+        this.vault.encrypt(JSON.stringify({ publicKeyHex: resolvedPublicKey })),
+      );
+    }
     const self = this.store.getSelfIdentity();
     this.emitSessionEvents(session, self);
     return {
@@ -412,8 +415,9 @@ export class KeyAuthService {
   public recoveryPhraseStatus(): RecoveryPhraseStatus {
     const actorId = this.activeActorId();
     const legacyCopyOnDevice = this.legacyPhrase(actorId) !== null;
-    const pendingFlag = actorId ? this.store.getSetting(`${BACKUP_PENDING_PREFIX}${actorId}`) === '1' : false;
-    const backupPending = legacyCopyOnDevice || pendingFlag;
+    const pendingFlag = actorId ? this.store.getSetting(`${RECOVERY_BACKUP_PENDING_PREFIX}${actorId}`) === '1' : false;
+    const cleanupPending = actorId ? this.store.hasPendingRecoveryCleanup(actorId) : false;
+    const backupPending = legacyCopyOnDevice || pendingFlag || cleanupPending;
     const challenge = actorId ? this.backupChallenges.get(actorId) : undefined;
     return {
       actorId,
@@ -423,9 +427,11 @@ export class KeyAuthService {
       challenge: challenge ? { indices: challenge.indices } : null,
       message: legacyCopyOnDevice
         ? RECOVERY_PHRASE_LEGACY_COPY_MESSAGE
-        : backupPending
-          ? RECOVERY_BACKUP_PENDING_MESSAGE
-          : RECOVERY_PHRASE_NOT_SHOWN_MESSAGE,
+        : cleanupPending
+          ? RECOVERY_CLEANUP_PENDING_MESSAGE
+          : backupPending
+            ? RECOVERY_BACKUP_PENDING_MESSAGE
+            : RECOVERY_PHRASE_NOT_SHOWN_MESSAGE,
     };
   }
 
@@ -471,20 +477,15 @@ export class KeyAuthService {
     if (!ok) {
       throw new KeyAuthError(400, 'Those words do not match the recovery phrase', 'BACKUP_WORDS_MISMATCH');
     }
-    this.backupChallenges.delete(actorId);
-    this.store.deleteSetting(`${BACKUP_PENDING_PREFIX}${actorId}`);
-    let legacyCopyErased = false;
-    if (legacy) {
-      // Scrub migration, step 2: keep only the public key, as this build writes it.
-      const publicKeyHex = record?.publicKeyHex;
-      if (publicKeyHex) {
-        this.store.setSetting(`keypair_enc:${actorId}`, this.vault.encrypt(JSON.stringify({ publicKeyHex })));
-      } else {
-        this.store.deleteSetting(`keypair_enc:${actorId}`);
-      }
-      legacyCopyErased = true;
+    const publicKeyHex = record?.publicKeyHex;
+    try {
+      const replacement = legacy ? (publicKeyHex ? this.vault.encrypt(JSON.stringify({ publicKeyHex })) : null) : undefined;
+      const legacyCopyErased = this.store.confirmRecoveryBackup(actorId, replacement);
+      this.backupChallenges.delete(actorId);
+      return { confirmed: true, legacyCopyErased };
+    } catch {
+      throw new KeyAuthError(503, 'Could not finish local recovery backup cleanup. Retry confirmation.', 'RECOVERY_CLEANUP_INCOMPLETE');
     }
-    return { confirmed: true, legacyCopyErased };
   }
 
   public async registerAccount(input: {
@@ -562,7 +563,7 @@ export class KeyAuthService {
     const { session, self, inviteCard } = this.persistKeySession(regResult.account, publicKeyHex);
 
     // Mandatory one-time backup (#219): pending until the user re-enters the challenge words.
-    this.store.setSetting(`${BACKUP_PENDING_PREFIX}${regResult.account.actorId}`, '1');
+    this.store.setSetting(`${RECOVERY_BACKUP_PENDING_PREFIX}${regResult.account.actorId}`, '1');
     const backupChallenge = this.newChallenge(regResult.account.actorId, recoveryPhrase);
 
     return {

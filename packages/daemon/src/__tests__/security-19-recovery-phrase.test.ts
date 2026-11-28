@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { LocalSecretVault } from '../vault.js';
@@ -37,9 +38,8 @@ const authMock = (async (input: string | URL | Request, init?: RequestInit) => {
   return new Response('not found', { status: 404 });
 }) as typeof fetch;
 
-async function start() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkgm-sec19-'));
-  dirs.push(dir);
+async function start(dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkgm-sec19-'))) {
+  if (!dirs.includes(dir)) dirs.push(dir);
   const app = createDaemonApp({
     config: loadConfig({ DKG_MINI_DATA_DIR: dir, DAEMON_PORT: '0', DKG_AUTH_SERVICE_URL: 'https://auth.example' }),
     dataDir: dir,
@@ -52,13 +52,41 @@ async function start() {
   return { app, dir, base: `http://127.0.0.1:${port}` };
 }
 
+async function stop(app: DaemonApp): Promise<void> {
+  await app.close();
+  apps.splice(apps.indexOf(app), 1);
+}
+
 const json = { 'Content-Type': 'application/json' };
+const actorId = 'dkgm_u_0123456789abcdef';
+const keypairKey = `keypair_enc:${actorId}`;
+const testPhrase = 'able acid aged also alto amid arch area army atom aunt auto';
+
+function fileContains(file: string, value: string): boolean {
+  return fs.existsSync(file) && fs.readFileSync(file).includes(Buffer.from(value));
+}
+
+function expectCleanDatabase(dbPath: string, ciphertext: string): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    expect(fileContains(`${dbPath}${suffix}`, ciphertext), `old record in SQLite ${suffix || 'database'}`).toBe(false);
+  }
+}
+
+async function writeLegacyRecord(app: DaemonApp, base: string) {
+  const login = await fetch(`${base}/api/auth/key/login`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: testPhrase }) });
+  expect(login.status).toBe(200);
+  const { publicKey } = (await login.json()) as { publicKey: string };
+  const vault = new LocalSecretVault(app.config.dataDir);
+  const ciphertext = vault.encrypt(JSON.stringify({ recoveryPhrase: testPhrase, publicKeyHex: publicKey }));
+  app.store.setSetting(keypairKey, ciphertext);
+  return { vault, publicKey, ciphertext };
+}
 
 function everythingStored(app: DaemonApp, dir: string): string {
   // Decrypt every vault-encrypted setting and dump the whole DB directory as text.
   const vault = new LocalSecretVault(dir);
   const out: string[] = [];
-  const row = app.store.getSetting('keypair_enc:dkgm_u_0123456789abcdef');
+  const row = app.store.getSetting(keypairKey);
   if (row) out.push(vault.decrypt(row));
   for (const f of fs.readdirSync(dir)) {
     const p = path.join(dir, f);
@@ -141,20 +169,18 @@ describe('#19 recovery phrase is shown once, never stored or served', () => {
     expect(ok.status).toBe(200);
   });
 
-  it('scrub migration: an upgraded account backs up its stored phrase once, then the copy is erased', async () => {
-    const { app, dir, base } = await start();
-    const phrase = 'able acid aged also alto amid arch area army atom aunt auto';
-    const login = await fetch(`${base}/api/auth/key/login`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: phrase }) });
-    expect(login.status).toBe(200);
-    expect(((await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>).backupPending).toBe(false);
+  it('removes the old encrypted record from active SQLite files and keeps unrelated data across restart', async () => {
+    const initial = await start();
+    const { vault, publicKey, ciphertext } = await writeLegacyRecord(initial.app, initial.base);
+    initial.app.store.setSetting('unrelated', 'keep this setting');
+    await stop(initial.app);
 
-    // What a pre-#19 build wrote: the phrase itself, encrypted with the vault key beside it.
-    const vault = new LocalSecretVault(app.config.dataDir);
-    const { publicKey } = (await login.clone().json().catch(() => ({}))) as { publicKey?: string };
-    app.store.setSetting(
-      'keypair_enc:dkgm_u_0123456789abcdef',
-      vault.encrypt(JSON.stringify({ recoveryPhrase: phrase, publicKeyHex: publicKey ?? 'ab'.repeat(32) })),
-    );
+    const { app, dir, base } = await start(initial.dir);
+    const { dbPath } = app.store;
+    // Ensure the fixture occupies both the main database and a committed WAL frame.
+    app.store.db.prepare('UPDATE settings SET updated_at = ? WHERE key = ?').run('legacy fixture', keypairKey);
+    expect(fileContains(dbPath, ciphertext)).toBe(true);
+    expect(fileContains(`${dbPath}-wal`, ciphertext)).toBe(true);
     const statusText = await (await fetch(`${base}/api/auth/key/recovery-status`)).text();
     expect(JSON.parse(statusText)).toMatchObject({ legacyCopyOnDevice: true, backupPending: true });
     expect(statusText).toMatch(/older DKG Mini version saved/);
@@ -166,17 +192,58 @@ describe('#19 recovery phrase is shown once, never stored or served', () => {
     const reveal = await fetch(`${base}/api/auth/key/legacy-backup/reveal`, { method: 'POST', headers: json, body: '{}' });
     expect(reveal.status).toBe(200);
     const { recoveryPhrase, challenge } = (await reveal.json()) as { recoveryPhrase: string; challenge: { indices: number[] } };
-    expect(recoveryPhrase).toBe(phrase);
-    const words = phrase.split(' ');
+    expect(recoveryPhrase).toBe(testPhrase);
+    const words = testPhrase.split(' ');
     const confirm = await fetch(`${base}/api/auth/key/backup/confirm`, {
       method: 'POST',
       headers: json,
       body: JSON.stringify({ words: Object.fromEntries(challenge.indices.map((i) => [String(i), words[i - 1]])) }),
     });
+    expect(confirm.status).toBe(200);
     expect(await confirm.json()).toEqual({ confirmed: true, legacyCopyErased: true });
-    expect(everythingStored(app, dir)).not.toContain(phrase);
+    expectCleanDatabase(dbPath, ciphertext);
     expect((await fetch(`${base}/api/auth/key/legacy-backup/reveal`, { method: 'POST', headers: json, body: '{}' })).status).toBe(410);
-    expect(((await (await fetch(`${base}/api/auth/key/recovery-status`)).json()) as Record<string, unknown>)).toMatchObject({ legacyCopyOnDevice: false, backupPending: false });
+    await stop(app);
+
+    const restarted = await start(dir);
+    expect(await (await fetch(`${restarted.base}/api/auth/key/recovery-status`)).json()).toMatchObject({ legacyCopyOnDevice: false, backupPending: false });
+    expectCleanDatabase(dbPath, ciphertext);
+    expect(JSON.parse(vault.decrypt(restarted.app.store.getSetting(keypairKey)!))).toEqual({ publicKeyHex: publicKey });
+    expect(restarted.app.store.getSetting('unrelated')).toBe('keep this setting');
+    expect(restarted.app.store.db.prepare('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' });
+  });
+
+  it('keeps cleanup pending when a reader blocks the checkpoint and finishes on restart', async () => {
+    const { app, dir, base } = await start();
+    const { ciphertext } = await writeLegacyRecord(app, base);
+    const { dbPath } = app.store;
+
+    const login = await fetch(`${base}/api/auth/key/login`, { method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: testPhrase }) });
+    expect(login.status).toBe(200);
+    expect(app.store.getSetting(keypairKey) === ciphertext).toBe(true);
+
+    app.store.db.exec('PRAGMA busy_timeout = 0');
+    const reader = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      reader.exec('BEGIN');
+      reader.prepare('SELECT value FROM settings WHERE key = ?').get(keypairKey);
+      const confirm = await fetch(`${base}/api/auth/key/backup/confirm`, {
+        method: 'POST', headers: json, body: JSON.stringify({ recoveryPhrase: testPhrase }),
+      });
+      expect(confirm.status).toBe(503);
+      expect(await confirm.json()).toMatchObject({ code: 'RECOVERY_CLEANUP_INCOMPLETE' });
+      expect(await (await fetch(`${base}/api/auth/key/recovery-status`)).json()).toMatchObject({ backupPending: true, legacyCopyOnDevice: false });
+      expect(app.store.hasPendingRecoveryCleanup(actorId)).toBe(true);
+      expect(fileContains(`${dbPath}-wal`, ciphertext)).toBe(true);
+      await stop(app);
+    } finally {
+      reader.close();
+    }
+
+    const restarted = await start(dir);
+    expect(await (await fetch(`${restarted.base}/api/auth/key/recovery-status`)).json()).toMatchObject({ backupPending: false, legacyCopyOnDevice: false });
+    expect(restarted.app.store.hasPendingRecoveryCleanup(actorId)).toBe(false);
+    expectCleanDatabase(dbPath, ciphertext);
   });
 
   it('a paired device cannot read the legacy phrase or confirm the backup', async () => {

@@ -259,7 +259,7 @@ export function RecoveryBackupGate({ daemonOnline, actorId }: RecoveryBackupGate
         {step.kind === 'done' && (
           <>
             <p className="text-xs leading-relaxed">
-              Backup confirmed.{step.erased ? ' The copy an older version had stored on this device is erased.' : ''}
+              Backup confirmed.{step.erased ? ' DKG Mini removed the old copy from its active local database files.' : ''}
             </p>
             <button
               type="button"
