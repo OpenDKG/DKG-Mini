@@ -36,6 +36,7 @@ function localHandoff(store: DaemonStore, title: string) {
     mode: 'handoff',
     title,
     body: 'Summarise the logs',
+    visibility: 'private',
     handoff: {
       taskId: `task_${title}`,
       sourceActorId: self.actorId,
