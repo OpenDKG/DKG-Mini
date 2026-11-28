@@ -20,21 +20,6 @@
     "delivery.handoff.mcp.delivered": [102],
     "delivery.handoff.mcp.not-run-on-sender": [103],
     "delivery.plan.untick-syncs": [111],
-    "delivery.offline.catch-up-burst": [89],
-    "api.errors.limit-not-a-number": [119],
-    "api.errors.bad-percent-encoding": [119],
-    "api.errors.invalid-handle": [119],
-    "api.errors.duplicate-handle": [119],
-    "api.errors.wiki-bad-url": [119],
-    "api.updates.release-source": [22],
-    "mcp.unknown-sender-refused": [90],
-    "mcp.stdio.unauthorized-is-jsonrpc": [91],
-    "ui.sidecar.first-run.no-failure-state": [116],
-    "ui.sidecar.privacy.no-third-party-requests": [65],
-    "ui.sidecar.live-item-survives-slow-reload": [220],
-    "ui.phone.first-run.no-failure-state": [116],
-    "ui.phone.privacy.no-third-party-requests": [65],
-    "ui.phone.live-item-survives-slow-reload": [220],
-    "storage.damaged-database-recoverable": [121]
+    "delivery.offline.catch-up-burst": [89]
   }
 }
