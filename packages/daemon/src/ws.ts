@@ -10,11 +10,20 @@ export const WS_MAX_CLIENT_FRAME_BYTES = 64 * 1024;
 /** A client whose unsent data exceeds this is too slow and is dropped instead of buffered forever. */
 export const WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 export const WS_MAX_CLIENTS = 64;
+/** Heartbeat (#130): ping every client this often; one that has not answered by the next tick is dead. */
+export const WS_PING_INTERVAL_MS = 30_000;
+
+export interface WsHubOptions {
+  /** Ping interval; a client silent for a whole interval after a ping is dropped. */
+  pingIntervalMs?: number;
+}
 
 interface WsClient {
   socket: Duplex;
   buffer: Buffer;
   closed: boolean;
+  /** No frame (pong or anything else) since the last ping. */
+  awaitingPong: boolean;
   /** Who authenticated this connection (for closing a revoked device's sockets). */
   tag?: string;
 }
@@ -41,10 +50,30 @@ function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
 }
 
 /**
+ * Half-close after a close handshake, but never wait on the peer: a peer that does not close
+ * its side would otherwise keep the socket (and its descriptor) forever (#130).
+ */
+function endThenDestroy(socket: Duplex, graceMs = 1000): void {
+  socket.end();
+  const timer = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, graceMs);
+  timer.unref();
+  socket.once('close', () => clearTimeout(timer));
+}
+
+/**
  * Minimal zero-dependency RFC 6455 WebSocket broadcaster built directly on node:http upgrades.
  */
 export class WsHub {
   private readonly clients = new Set<WsClient>();
+  private readonly pingIntervalMs: number;
+  /** One timer for all clients, running only while there are clients (no idle wake-ups). */
+  private heartbeat: NodeJS.Timeout | null = null;
+
+  constructor(options: WsHubOptions = {}) {
+    this.pingIntervalMs = options.pingIntervalMs ?? WS_PING_INTERVAL_MS;
+  }
 
   public get clientCount(): number {
     return this.clients.size;
@@ -75,26 +104,73 @@ export class WsHub {
       ].join('\r\n'),
     );
 
-    const client: WsClient = { socket, buffer: Buffer.alloc(0), closed: false, tag };
+    const client: WsClient = { socket, buffer: Buffer.alloc(0), closed: false, awaitingPong: false, tag };
     this.clients.add(client);
+    this.ensureHeartbeat();
 
+    const onData = (chunk: Buffer) => {
+      client.awaitingPong = false; // any frame proves the peer is alive
+      this.onData(client, chunk);
+    };
     const cleanup = () => {
       if (!client.closed) {
         client.closed = true;
         this.clients.delete(client);
       }
-      // Without this a peer that just goes away leaves a half-open socket behind, which
-      // also keeps server.close() waiting.
+      // #130: a peer that half-closes (FIN without a close frame) or errors must not leave
+      // its socket open; this also keeps server.close() from waiting.
       if (!socket.destroyed) socket.destroy();
+      socket.off('data', onData);
+      socket.off('end', cleanup);
+      socket.off('error', cleanup);
+      this.stopHeartbeatIfIdle();
     };
 
-    socket.on('data', (chunk: Buffer) => {
-      this.onData(client, chunk);
-    });
-    socket.on('close', cleanup);
+    socket.on('data', onData);
+    socket.once('close', cleanup);
     socket.on('error', cleanup);
     socket.on('end', cleanup);
     return true;
+  }
+
+  private ensureHeartbeat(): void {
+    if (this.heartbeat || this.pingIntervalMs <= 0) return;
+    this.heartbeat = setInterval(() => this.tick(), this.pingIntervalMs);
+    this.heartbeat.unref();
+  }
+
+  private stopHeartbeatIfIdle(): void {
+    if (this.clients.size === 0 && this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = null;
+    }
+  }
+
+  /** #130: drop peers that vanished without FIN (no pong for a whole interval); ping the rest. */
+  private tick(): void {
+    const ping = encodeWsFrame(0x9, Buffer.alloc(0));
+    for (const client of this.clients) {
+      if (client.closed || client.socket.destroyed) {
+        this.clients.delete(client);
+        continue;
+      }
+      if (client.awaitingPong) {
+        this.drop(client, 1001);
+        continue;
+      }
+      // A client that stopped reading is dropped here too, even with nothing to broadcast.
+      if (client.socket.writableLength > WS_MAX_BUFFERED_BYTES) {
+        this.drop(client);
+        continue;
+      }
+      client.awaitingPong = true;
+      try {
+        client.socket.write(ping);
+      } catch {
+        this.drop(client, 1011);
+      }
+    }
+    this.stopHeartbeatIfIdle();
   }
 
   public broadcast(event: DaemonWsEvent): void {
@@ -142,6 +218,7 @@ export class WsHub {
       // ignore
     }
     client.socket.destroy();
+    this.stopHeartbeatIfIdle();
   }
 
   public closeAll(): void {
@@ -150,7 +227,7 @@ export class WsHub {
       try {
         if (!client.socket.destroyed) {
           client.socket.write(closeFrame);
-          client.socket.end();
+          endThenDestroy(client.socket);
         }
       } catch {
         // Ignore teardown errors
@@ -158,6 +235,7 @@ export class WsHub {
       client.closed = true;
     }
     this.clients.clear();
+    this.stopHeartbeatIfIdle();
   }
 
   private onData(client: WsClient, chunk: Buffer): void {
@@ -215,12 +293,13 @@ export class WsHub {
         // Close frame
         try {
           client.socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
-          client.socket.end();
+          endThenDestroy(client.socket);
         } catch {
           // ignore
         }
         client.closed = true;
         this.clients.delete(client);
+        this.stopHeartbeatIfIdle();
         return;
       }
       if (opcode === 0x9) {

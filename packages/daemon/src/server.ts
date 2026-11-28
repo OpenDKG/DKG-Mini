@@ -90,7 +90,7 @@ import {
 } from './security/blackbox.js';
 import { UpdateChecker, type UpdateStatus as CheckerUpdateStatus } from './updater.js';
 import { DkgWikiBridge } from './wiki.js';
-import { WsHub } from './ws.js';
+import { WsHub, type WsHubOptions } from './ws.js';
 
 const UpdateSelfSchema = z.object({
   handle: z.string().min(2).optional(),
@@ -254,6 +254,8 @@ const WikiPromoteSchema = z
 
 export interface CreateDaemonAppOptions {
   config?: DaemonConfig;
+  /** WebSocket hub tuning (tests shorten the #130 heartbeat). */
+  wsHub?: WsHubOptions;
   dataDir?: string;
   guard?: BlackboxGuard;
   antiSpam?: SwmAntiSpamGuard;
@@ -435,7 +437,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const config = options.config ?? loadConfig();
   const dataDir = options.dataDir ?? config.dataDir;
   const store = new DaemonStore(dataDir);
-  const wsHub = new WsHub();
+  const wsHub = new WsHub(options.wsHub);
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
   const guard = options.guard ?? new BlackboxGuard();
   const antiSpam = options.antiSpam ?? new SwmAntiSpamGuard();
