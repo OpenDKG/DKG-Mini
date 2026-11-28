@@ -343,6 +343,18 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
+/** Error contract for other lanes: `status` 400-499 or 503 plus a stable string `code`. */
+export function isTypedClientError(err: unknown): err is Error & { status: number; code: string } {
+  if (!(err instanceof Error)) return false;
+  const { status, code } = err as { status?: unknown; code?: unknown };
+  return (
+    typeof status === 'number' &&
+    ((status >= 400 && status < 500) || status === 503) &&
+    typeof code === 'string' &&
+    /^[A-Z][A-Z0-9_]{2,63}$/.test(code)
+  );
+}
+
 /** Routes that change where secrets go or how content is guarded: install token only (#6). */
 const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ['PUT', '/api/settings'],
@@ -1958,6 +1970,13 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
       if (err instanceof z.ZodError) {
         sendJson(res, 400, { error: 'Validation error', issues: err.issues });
+        return;
+      }
+      // Typed errors from other modules (for example "no AI provider configured" from
+      // ai/assist.ts): an Error with a numeric `status` (4xx or 503) and a string `code` is
+      // answered with that status and code, never as a generic 500.
+      if (isTypedClientError(err)) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);

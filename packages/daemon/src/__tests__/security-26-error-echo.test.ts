@@ -86,3 +86,17 @@ describe('#26 no internal error text or upstream bodies in responses', () => {
     expect(status).not.toContain('10.0.0.7');
   });
 });
+
+describe('typed client errors keep their status and code (review of #186)', () => {
+  it('maps an Error with status 4xx/503 and a stable code; anything else stays a masked 500', async () => {
+    const { isTypedClientError } = await import('../server.js');
+    const typed = (status: number, code: string) => Object.assign(new Error('No AI provider is configured'), { status, code });
+    expect(isTypedClientError(typed(503, 'AI_PROVIDER_NOT_CONFIGURED'))).toBe(true);
+    expect(isTypedClientError(typed(409, 'CONFLICT_STATE'))).toBe(true);
+    expect(isTypedClientError(typed(500, 'AI_PROVIDER_NOT_CONFIGURED'))).toBe(false);
+    expect(isTypedClientError(typed(502, 'UPSTREAM'))).toBe(false);
+    expect(isTypedClientError(typed(503, 'lower case or /path'))).toBe(false);
+    expect(isTypedClientError({ status: 503, code: 'NOT_AN_ERROR' })).toBe(false);
+  });
+});
+
