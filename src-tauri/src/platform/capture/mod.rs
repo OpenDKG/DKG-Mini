@@ -45,6 +45,7 @@ pub struct NormalizedRegion {
 #[derive(Debug)]
 pub enum CaptureError {
     /// No backend on this OS yet.
+    #[allow(dead_code)]
     Unsupported,
     Failed(String),
 }
