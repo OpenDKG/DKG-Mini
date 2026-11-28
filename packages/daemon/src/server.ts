@@ -1770,7 +1770,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   });
 
   server.on('upgrade', (req, socket) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    // Same Host/Origin policy as HTTP: browsers let any page open a WebSocket to
+    // 127.0.0.1, so the Origin check is the only thing that stops cross-site hijacking (#5).
+    try {
+      checkRequestContext(req);
+    } catch (err) {
+      const status = err instanceof AccessDeniedError ? err.status : 400;
+      socket.write(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Bad Request'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (url.pathname !== '/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
