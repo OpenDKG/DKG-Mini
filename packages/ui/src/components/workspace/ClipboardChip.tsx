@@ -189,44 +189,45 @@ export function ClipboardChip({
         <div className="flex shrink-0 items-center gap-1">
           {latest && (
             <>
+              {/* Icon-only actions (#154): the clipboard text keeps the room. Labels stay in title and aria-label. */}
               <button
                 type="button"
                 title="Summarize clipboard"
+                aria-label="Summarize clipboard"
                 onClick={() => onQuickAction('summarize', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Sparkles size={10} style={{ color: modeTheme.accentHex }} />
-                <span>Summarize</span>
               </button>
               <button
                 type="button"
                 title="Translate clipboard"
+                aria-label="Translate clipboard"
                 onClick={() => onQuickAction('translate', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <Languages size={10} />
-                <span>Translate</span>
               </button>
               <button
                 type="button"
                 title="Save as Sticky"
+                aria-label="Save as Sticky"
                 onClick={() => onQuickAction('sticky', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg bg-[var(--surface-chip)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg bg-[var(--surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <StickyNote size={10} />
-                <span>Sticky</span>
               </button>
               <button
                 type="button"
                 title="Insert into Magic Input"
+                aria-label="Insert into Magic Input"
                 onClick={() => onQuickAction('send', latest.text)}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg px-1.5 py-0.5 text-[10px] font-bold text-slate-950"
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-lg text-slate-950"
                 style={{
                   background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
                 }}
               >
                 <Send size={9} />
-                <span>Send</span>
               </button>
             </>
           )}
