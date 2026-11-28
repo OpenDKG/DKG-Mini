@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Every protected daemon route (aliases included). ':x' segments are filled with a dummy id.
+export const ROUTES: ReadonlyArray<readonly [string, string]> = [
+  ['POST', '/mcp'], ['GET', '/api/mcp/info'], ['GET', '/api/harnesses'],
+  ['GET', '/api/auth/session'], ['POST', '/api/auth/register'],
+  ['POST', '/api/auth/otp/request'], ['POST', '/api/auth/login/request-otp'], ['POST', '/api/identity/otp/request'],
+  ['POST', '/api/auth/otp/verify'], ['POST', '/api/auth/login/verify-otp'], ['POST', '/api/identity/otp/verify'],
+  ['GET', '/api/auth/check-handle'], ['POST', '/api/auth/key/register'], ['POST', '/api/auth/key/login'],
+  ['GET', '/api/auth/key/recovery-phrase'], ['POST', '/api/auth/switch'], ['POST', '/api/auth/logout'],
+  ['GET', '/api/items'], ['POST', '/api/items'], ['POST', '/api/items/reorder'],
+  ['PATCH', '/api/items/x'], ['DELETE', '/api/items/x'], ['POST', '/api/items/x/anchor-vm'],
+  ['POST', '/api/parse'], ['POST', '/api/ai/assist'],
+  ['GET', '/api/identity/self'], ['PUT', '/api/identity/self'], ['POST', '/api/identity/agents'], ['DELETE', '/api/identity/agents/x'],
+  ['GET', '/api/contacts'], ['POST', '/api/contacts'], ['POST', '/api/contacts/import-card'], ['POST', '/api/contacts/x/offboard'],
+  ['PATCH', '/api/contacts/x'], ['DELETE', '/api/contacts/x'],
+  ['GET', '/api/teams'], ['POST', '/api/teams'], ['PATCH', '/api/teams/x'], ['DELETE', '/api/teams/x'],
+  ['POST', '/api/teams/x/members'], ['DELETE', '/api/teams/x/members/y'],
+  ['GET', '/api/inbox/x'], ['POST', '/api/inbox/x/ack'],
+  ['GET', '/api/handoffs'], ['POST', '/api/handoffs/x/run'], ['POST', '/api/handoffs/x/approve'], ['POST', '/api/handoffs/x/reject'],
+  ['GET', '/api/dkg/status'], ['POST', '/api/dkg/sync'], ['GET', '/api/services/health'], ['POST', '/api/services/repair'],
+  ['GET', '/api/settings'], ['PUT', '/api/settings'],
+  ['GET', '/api/staging'], ['POST', '/api/staging/upload'], ['DELETE', '/api/staging/x'],
+  ['GET', '/api/clipboard/history'], ['POST', '/api/clipboard/history'], ['DELETE', '/api/clipboard/history'],
+  ['DELETE', '/api/history/x'], ['GET', '/api/sandbox/policy'], ['POST', '/api/tools/open-captures'], ['POST', '/api/tools/save-capture'],
+  ['GET', '/api/security/status'], ['GET', '/api/security/events'], ['POST', '/api/security/scan'], ['DELETE', '/api/security/events'],
+  ['GET', '/api/updates/status'], ['POST', '/api/updates/check'], ['POST', '/api/updates/dismiss'], ['PATCH', '/api/updates/settings'],
+  ['GET', '/api/wiki/status'], ['PATCH', '/api/wiki/settings'], ['POST', '/api/wiki/promote'],
+];

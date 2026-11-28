@@ -52,6 +52,73 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm --filter @dkg-mini/ui run --if-present test
 
+  e2e:
+    name: E2E (stand-in relay, not a DKG node)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Install Chromium for Playwright
+        run: pnpm --filter @dkg-mini/e2e exec playwright install --with-deps chromium
+      # A row listed in e2e/known-failures.json fails this job as soon as it starts passing:
+      # delete its line in the pull request that fixes it.
+      - name: End-to-end suite
+        run: pnpm e2e
+      - name: Upload summary, screenshots and daemon logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-stand-in
+          path: e2e/artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  e2e-real-dkg:
+    # Optional. Runs on manual dispatch, or on every run once the repository variable
+    # E2E_REAL_DKG is "true". It joins the DKG testnet; nothing is published on chain.
+    name: E2E (real DKG node, optional)
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.E2E_REAL_DKG == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Start a throwaway DKG node
+        run: e2e/scripts/dkg-node.sh start "$RUNNER_TEMP/dkg" 19200 19201
+      - name: Delivery and transport suites on the real node
+        env:
+          DKG_NODE_URLS: http://127.0.0.1:19200
+          DKG_NODE_TOKEN_FILE: ${{ runner.temp }}/dkg/home/auth.token
+        run: pnpm e2e
+      - name: Stop the node
+        if: ${{ always() }}
+        run: e2e/scripts/dkg-node.sh stop "$RUNNER_TEMP/dkg"
+      - name: Upload summary and daemon logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-real-dkg
+          path: e2e/artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
   tauri:
     name: Tauri (${{ matrix.os }})
     # macOS minutes cost 10x: it runs on pushes to integration/hardening and manual runs, not on PRs.
