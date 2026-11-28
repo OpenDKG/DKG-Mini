@@ -51,7 +51,6 @@ async function startUiServer(daemon: Daemon): Promise<{ url: string; close: () =
   });
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/ws', 'http://ui');
-    url.searchParams.set('token', daemon.token);
     const upstream = net.connect(daemon.port, '127.0.0.1', () => {
       const headers = Object.entries(upstreamHeaders(req.headers)).map(([k, v]) => `${k}: ${v}`).join('\r\n');
       upstream.write(`GET ${url.pathname}${url.search} HTTP/1.1\r\n${headers}\r\n\r\n`);

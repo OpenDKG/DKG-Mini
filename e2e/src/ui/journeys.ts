@@ -53,7 +53,7 @@ export function defineJourneys(name: ViewportProfile['name']): void {
 
   describe(`ui ${name}: first run`, () => {
     journey('first-run', 'a new user sees a working empty workspace with no page errors', async (r, page) => {
-      const text = await bodyText(page);
+      const text = await see(page, /Working Memory is quiet[\s\S]*@owner|@owner[\s\S]*Working Memory is quiet/);
       await ui.shot(page, 'first-screen');
       await r.expect('empty notes workspace as @owner', () => {
         expect(text).toContain('Working Memory is quiet');
@@ -63,10 +63,11 @@ export function defineJourneys(name: ViewportProfile['name']): void {
     });
 
     journey('first-run.no-failure-state', 'with no DKG node set up, the app shows no degraded or offline warning', async (r, page) => {
-      await sleep(1_500);
-      const label = await page.getByRole('button', { name: /^DKG Node status/ }).getAttribute('aria-label')
-        ?? await page.getByRole('button', { name: /^DKG Node status/ }).getAttribute('title') ?? '';
-      expect(label, 'set-up: the status control is labelled').toMatch(/DKG/);
+      const control = page.getByRole('button', { name: /^DKG Node status/ });
+      const read = async () => (await control.getAttribute('aria-label')) ?? (await control.getAttribute('title')) ?? '';
+      expect(await read(), 'set-up: the status control is labelled').toMatch(/DKG/);
+      // Watch for a while: the warning appears only once the daemon's probe has answered.
+      const label = await until(read, (x) => /Degraded|Offline/.test(x), 8_000, 250);
       await r.expect('neutral state', () => expect(label).not.toMatch(/Degraded|Offline/));
     });
 
@@ -199,11 +200,12 @@ export function defineJourneys(name: ViewportProfile['name']): void {
 
     journey('command-palette-search', 'find a note with the command palette', async (r, page) => {
       await daemon.ok('POST', '/api/items', { mode: 'note', title: 'palette needle note' });
-      await sleep(600);
+      expect(await see(page, /palette needle note/), 'set-up: the open app shows the new note').toContain('palette needle note');
       await page.keyboard.press('Control+k');
       await page.getByPlaceholder(/Jump to mode/).fill('needle');
+      const match = page.getByRole('button', { name: /palette needle note/ });
       await r.expect('the note is the match', async () =>
-        expect(await page.getByRole('button', { name: /palette needle note/ }).count()).toBeGreaterThan(0));
+        expect(await until(() => match.count(), (n) => n > 0, 10_000)).toBeGreaterThan(0));
       await ui.shot(page, 'palette-open');
     });
 
@@ -219,12 +221,12 @@ export function defineJourneys(name: ViewportProfile['name']): void {
     journey('clear-command-asks-first', 'typing /clear does not delete anything without a confirmation', async (r, page) => {
       await daemon.ok('POST', '/api/items', { mode: 'message', title: 'keep this chat', recipient: { kind: 'team', handle: '@team' } });
       await sleep(600);
-      const before = (await items()).filter((i) => i.mode === 'message' || i.mode === 'handoff').length;
+      const chats = async () => (await items()).filter((i) => i.mode === 'message' || i.mode === 'handoff').length;
+      const before = await chats();
       expect(before).toBeGreaterThan(0);
       await compose(page, '/clear');
-      await sleep(1_500);
-      await r.expect('nothing deleted yet', async () =>
-        expect((await items()).filter((i) => i.mode === 'message' || i.mode === 'handoff').length).toBe(before));
+      const after = await until(chats, (n) => n !== before, 6_000);
+      await r.expect('nothing deleted yet', () => expect(after).toBe(before));
     });
 
     journey('update-check-truthful', 'a failed update check is not reported as "up to date"', async (r, page) => {

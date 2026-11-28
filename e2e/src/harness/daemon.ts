@@ -32,9 +32,21 @@ export interface WsTap {
 export interface DaemonOptions {
   name: string;
   env?: Record<string, string>;
-  /** Set to '' to run without a device token. */
-  token?: string;
+  /**
+   * Default: behave like a new install and use the token the daemon writes to its connection file
+   * (#198). A build that writes none gets a random DEVICE_BEARER_TOKEN instead.
+   * 'none': set nothing and send nothing unless the daemon wrote a token (see freshInstallToken).
+   */
+  token?: 'none';
   dataDir?: string;
+}
+
+/**
+ * A WebSocket with request headers (Node's client accepts them). Both the current build and #198
+ * take the token this way; #198 no longer accepts it in the URL.
+ */
+export function openSocket(url: string, headers: Record<string, string> = {}): WebSocket {
+  return new WebSocket(url, { headers } as unknown as string[]);
 }
 
 const running = new Set<Daemon>();
@@ -49,10 +61,19 @@ export class Daemon {
   readonly home: string;
   readonly netLog: string;
   readonly logFile: string;
-  token: string;
+  /** The token the harness sends. */
+  token = '';
+  /** DEVICE_BEARER_TOKEN given to the process; empty on a build that creates its own. */
+  private configuredToken = '';
+  private readonly tokenMode: DaemonOptions['token'];
+  /** True when the token came from the daemon's connection file. */
+  usesConnectionFile = false;
   env: Record<string, string>;
   port = 0;
   proc: ChildProcess | undefined;
+  /** Set when the process ended without the suite asking: a crash, or another process killing it. */
+  unexpectedExit: string | undefined;
+  private stopping = false;
   private taps = new Set<WsTap>();
 
   private constructor(options: DaemonOptions) {
@@ -63,7 +84,7 @@ export class Daemon {
     fs.mkdirSync(this.home, { recursive: true });
     this.netLog = path.join(this.root, 'outbound.log');
     this.logFile = artifactPath('daemon-logs', `${options.name}-${process.pid}-${path.basename(this.root).slice(-6)}.log`);
-    this.token = options.token ?? crypto.randomBytes(24).toString('hex');
+    this.tokenMode = options.token;
     this.env = options.env ?? {};
   }
 
@@ -91,7 +112,7 @@ export class Daemon {
       DAEMON_HOST: '127.0.0.1',
       DAEMON_PORT: String(this.port),
       DKG_MINI_DATA_DIR: this.dataDir,
-      ...(this.token ? { DEVICE_BEARER_TOKEN: this.token } : {}),
+      ...(this.configuredToken ? { DEVICE_BEARER_TOKEN: this.configuredToken } : {}),
       DKG_API_URL: CLOSED_URL,
       DKG_AUTH_SERVICE_URL: CLOSED_URL,
       OPENCODE_URL: CLOSED_URL,
@@ -109,10 +130,17 @@ export class Daemon {
     const log = fs.openSync(this.logFile, 'a');
     const logStart = fs.fstatSync(log).size;
     const preload = pathToFileURL(path.join(E2E_DIR, 'src/harness/netguard.mjs')).href;
+    this.unexpectedExit = undefined;
+    this.stopping = false;
     this.proc = spawn(process.execPath, ['--import', preload, DAEMON_ENTRY], {
       env: this.childEnv(),
       cwd: this.home,
       stdio: ['ignore', log, log],
+    });
+    this.proc.once('exit', (code, signal) => {
+      if (this.stopping) return;
+      this.unexpectedExit = `daemon ${this.name} (port ${this.port}) ended without the suite stopping it: ${signal ? `signal ${signal}` : `exit code ${code}`} at ${new Date().toISOString()}`;
+      fs.appendFileSync(this.logFile, `[e2e] ${this.unexpectedExit}\n`);
     });
     fs.closeSync(log);
     running.add(this);
@@ -134,7 +162,36 @@ export class Daemon {
     return false;
   }
 
+  get connectionFile(): string {
+    return path.join(this.dataDir, 'connection.json');
+  }
+
+  /** The token this process published in its connection file, if it publishes one. */
+  private publishedToken(): string | undefined {
+    try {
+      const file = JSON.parse(fs.readFileSync(this.connectionFile, 'utf8'));
+      return file.pid === this.proc?.pid && typeof file.token === 'string' && file.token ? file.token : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async boot(): Promise<void> {
+    await this.bootOnce();
+    const published = this.publishedToken();
+    if (published) {
+      this.token = published;
+      this.usesConnectionFile = true;
+    } else if (this.tokenMode !== 'none' && !this.configuredToken) {
+      // This build creates no token of its own: restart it with one, as its operator would.
+      this.configuredToken = crypto.randomBytes(24).toString('hex');
+      this.token = this.configuredToken;
+      await this.stop();
+      await this.bootOnce();
+    }
+  }
+
+  private async bootOnce(): Promise<void> {
     for (let attempt = 0; attempt < 5; attempt++) {
       const logStart = fs.existsSync(this.logFile) ? fs.statSync(this.logFile).size : 0;
       if (await this.tryBoot()) return;
@@ -166,6 +223,7 @@ export class Daemon {
     for (const tap of this.taps) tap.close();
     this.taps.clear();
     const proc = this.proc;
+    this.stopping = true;
     if (!proc || !this.alive) return;
     const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
     fs.appendFileSync(this.logFile, `[e2e] harness sends ${signal} at ${new Date().toISOString()}\n`);
@@ -189,7 +247,7 @@ export class Daemon {
   }
 
   async api<T = any>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<ApiReply<T>> {
-    const res = await fetch(`${this.base}${route}`, {
+    const send = () => fetch(`${this.base}${route}`, {
       method,
       headers: {
         'content-type': 'application/json',
@@ -198,6 +256,15 @@ export class Daemon {
       },
       body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
     });
+    let res: Response;
+    try {
+      res = await send();
+    } catch (err) {
+      await sleep(200); // let the exit event arrive, so the error can say why
+      const why = this.unexpectedExit ?? (this.alive ? `daemon ${this.name} is still running` : `daemon ${this.name} is stopped`);
+      const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+      throw new Error(`${method} ${route} got no reply (${cause?.code ?? cause?.message ?? String(err)}); ${why}\n${this.logTail(800)}`, { cause: err });
+    }
     const text = await res.text();
     let data: unknown = text;
     try {
@@ -218,7 +285,7 @@ export class Daemon {
   }
 
   async ws(): Promise<WsTap> {
-    const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws?token=${encodeURIComponent(this.token)}`);
+    const socket = openSocket(`ws://127.0.0.1:${this.port}/ws`, this.token ? { authorization: `Bearer ${this.token}` } : {});
     await new Promise<void>((resolve, reject) => {
       socket.addEventListener('open', () => resolve(), { once: true });
       socket.addEventListener('error', () => reject(new Error(`${this.name}: WebSocket failed to open`)), { once: true });
