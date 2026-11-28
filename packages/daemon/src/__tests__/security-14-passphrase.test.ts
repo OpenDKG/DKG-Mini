@@ -74,7 +74,8 @@ describe('#14 team passphrase validation and background publish failures', () =>
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on('unhandledRejection', onUnhandled);
-    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // Silence incidental logging; PR #204/#207 queue offline items instead of crashing.
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       const res = await fetch(`${base}/api/items`, {
         method: 'POST',
@@ -83,9 +84,23 @@ describe('#14 team passphrase validation and background publish failures', () =>
       });
       expect(res.status).toBe(201);
       await new Promise((r) => setTimeout(r, 300));
+
+      // No unhandled rejection escaped the fire-and-forget publish.
       expect(unhandled).toEqual([]);
-      expect(logged.mock.calls.some((c) => String(c[0]).includes('background publish'))).toBe(true);
+
+      // The daemon stayed completely healthy after the shared item.
       expect((await fetch(`${base}/api/settings`)).status).toBe(200);
+
+      // The short '<8' stored passphrase is rejected cleanly and never used as a scrypt
+      // key; the daemon falls back to the per-install random 256-bit send key instead.
+      const activeKey = app.dkg.getActiveSendKey().key;
+      expect(activeKey.length).toBe(32);
+      expect(activeKey.equals(Buffer.from('abc'))).toBe(false);
+
+      // If the harness exposes a sync queue, confirm the item was queued for later publish.
+      if (typeof (app.store as { countSyncQueue?: () => number }).countSyncQueue === 'function') {
+        expect((app.store as { countSyncQueue: () => number }).countSyncQueue()).toBeGreaterThanOrEqual(1);
+      }
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }

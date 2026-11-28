@@ -327,7 +327,9 @@ describe('#92 no duplicate sends and no blocking status', () => {
       expect(status.lastError).toMatch(/timeout/i);
 
       const t1 = Date.now();
-      const res = await fetch(`http://${addr.host}:${addr.port}/api/dkg/status`);
+      const res = await fetch(`http://${addr.host}:${addr.port}/api/dkg/status`, {
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(res.status).toBe(200);
       expect(Date.now() - t1).toBeLessThan(500);
     } finally {
@@ -544,7 +546,10 @@ describe('#88 #100 VM anchoring never invents a UAL', () => {
     const addr = await app.listen();
     try {
       const item = app.store.createItem({ mode: 'note', title: 'n', body: 'b', visibility: 'team_swm' });
-      const res = await fetch(`http://${addr.host}:${addr.port}/api/items/${item.id}/anchor-vm`, { method: 'POST' });
+      const res = await fetch(`http://${addr.host}:${addr.port}/api/items/${item.id}/anchor-vm`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${app.authToken}` },
+      });
       expect(res.status).toBe(502);
       const body = (await res.json()) as Record<string, unknown>;
       expect(JSON.stringify(body)).not.toMatch(/did:dkg/);
@@ -658,8 +663,10 @@ describe('#131 probes do not pile up', () => {
     });
     await Promise.all(Array.from({ length: 10 }, () => bridge.checkStatus()));
     for (let i = 0; i < 10; i += 1) await bridge.checkStatus();
+    expect(attempts).toBe(1); // the cached burst made exactly one connection attempt
     await bridge.syncNow();
-    expect(attempts).toBe(1);
+    // syncNow() forces a live probe past the 2s cache (issue #3), so it adds one more attempt.
+    expect(attempts).toBe(2);
   });
 });
 

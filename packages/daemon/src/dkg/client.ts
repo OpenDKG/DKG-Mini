@@ -438,9 +438,14 @@ export class DkgBridge {
       lastError = this.lastWriteError ?? this.lastPollError;
     } else if (this.undecryptablePacketIds.size > 0) {
       healthState = 'degraded';
-      summary =
+      const undecryptable = this.undecryptablePacketIds.size;
+      const decryptSummary =
         this.lastDecryptError ??
-        `Cannot decrypt ${this.undecryptablePacketIds.size} team packet(s): check the team key or passphrase`;
+        `Cannot decrypt ${undecryptable} team packet(s): check the team key or passphrase`;
+      summary =
+        dead > 0
+          ? `${decryptSummary} · ${undecryptable} undecryptable team packet(s) · ${dead} item(s) rejected by the node`
+          : decryptSummary;
       lastError = this.lastDecryptError;
     } else if (dead > 0) {
       healthState = 'degraded';
@@ -2166,7 +2171,7 @@ export class DkgBridge {
   }
 
   private async syncOnce(): Promise<DkgSyncSummary> {
-    const statusBefore = await this.checkStatus();
+    const statusBefore = await this.checkStatus({ force: true });
     if (!statusBefore.connected) {
       return { status: statusBefore, flushed: 0, pulled: 0 };
     }
