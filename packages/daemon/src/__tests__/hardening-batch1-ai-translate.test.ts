@@ -41,6 +41,7 @@ describe('AI assist translate without a provider (#114)', () => {
     );
     expect(err).toBeInstanceOf(AiProviderRequiredError);
     expect((err as AiProviderRequiredError).code).toBe('AI_PROVIDER_REQUIRED');
+    expect((err as AiProviderRequiredError).status).toBe(503);
     expect((err as Error).message).toBe(
       'Translate needs an AI provider. Choose one in Settings, then try again.',
     );

@@ -819,6 +819,8 @@ async function callOllamaAssist(
 /** Thrown when an action needs a real AI provider and none answered. */
 export class AiProviderRequiredError extends Error {
   public readonly code = 'AI_PROVIDER_REQUIRED';
+  /** 503: a provider must be configured before this action can run (#114 review, S4). */
+  public readonly status = 503;
 
   constructor(action: string) {
     super(
