@@ -107,9 +107,15 @@ export function validateWorkspaceRoot(root: string): string {
 }
 
 /** The per-handoff scratch directory used when no receiver workspace root applies. */
+/**
+ * One scratch folder per handoff item. The readable part is cleaned and cut to
+ * 64 characters; a hash of the full id keeps ids that clean or cut to the same
+ * text (`a.b` and `a_b`, long shared prefixes) in different folders (review N3).
+ */
 export function getHandoffScratchDir(dataDir: string, itemId: string): string {
-  const safeId = itemId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'handoff';
-  return path.join(resolveBaseDataDir(dataDir), 'handoff-workspaces', safeId);
+  const readable = itemId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'handoff';
+  const hash = crypto.createHash('sha256').update(itemId, 'utf8').digest('hex').slice(0, 12);
+  return path.join(resolveBaseDataDir(dataDir), 'handoff-workspaces', `${readable}-${hash}`);
 }
 
 /**
