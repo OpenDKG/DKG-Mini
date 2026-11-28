@@ -101,6 +101,8 @@ export const AgentHandoffPayloadSchema = z.object({
    * but `false` never removes an approval the receiver's policy requires.
    */
   requireApproval: z.boolean().default(true),
+  lastRunOutput: z.string().optional(),
+  lastRunError: z.string().optional(),
 });
 export type AgentHandoffPayload = z.infer<typeof AgentHandoffPayloadSchema>;
 
