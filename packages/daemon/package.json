@@ -12,7 +12,8 @@
     "dev": "tsx watch --conditions=@dkg-mini/source src/index.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit --customConditions @dkg-mini/source",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:live": "vitest run src/__tests__/live-dkg-node.test.ts"
   },
   "dependencies": {
     "@dkg-mini/shared": "workspace:*",
