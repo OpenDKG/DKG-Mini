@@ -112,6 +112,7 @@ import {
   startTauriWindowDrag,
   type DockSide,
 } from './lib/tauri';
+import { isExpandedGeometryUndersized, needsExpandedGeometryResync } from './lib/windowSync';
 import {
   getModeStyleVars,
   loadUiCustomization,
@@ -233,6 +234,7 @@ export function App() {
     if (isTauriRuntime()) return 'pill';
     return 'expanded';
   });
+  const [tauriExpandedReady, setTauriExpandedReady] = useState<boolean>(() => !isTauriRuntime());
   const [pinned, setPinned] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     const saved = window.localStorage.getItem(PINNED_STORAGE_KEY);
@@ -352,6 +354,7 @@ export function App() {
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
   const lastTauriDockSideRef = useRef<DockSide>(dockSide);
+  const expandResyncAttemptsRef = useRef(0);
   const recordingStartBusyRef = useRef(false);
   const recordingPrevModeRef = useRef<WindowDisplayMode>('expanded');
   const skipRecordingRestoreRef = useRef(false);
@@ -580,8 +583,77 @@ export function App() {
     }
     lastTauriWindowModeRef.current = windowMode;
     lastTauriDockSideRef.current = dockSide;
-    void setTauriWindowMode(windowMode, dockSide);
+
+    let cancelled = false;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    if (windowMode === 'expanded') {
+      expandResyncAttemptsRef.current = 0;
+      if (isExpandedGeometryUndersized(window.innerWidth, window.innerHeight)) {
+        setTauriExpandedReady(false);
+      }
+      // Fallback: never keep the panel unmounted forever if the native resize stalls.
+      safetyTimer = setTimeout(() => {
+        if (!cancelled && windowModeRef.current === 'expanded') {
+          setTauriExpandedReady(true);
+        }
+      }, 450);
+      void (async () => {
+        let geom = await setTauriWindowMode('expanded', dockSide);
+        if (
+          !cancelled &&
+          windowModeRef.current === 'expanded' &&
+          geom &&
+          isExpandedGeometryUndersized(geom.width, geom.height)
+        ) {
+          geom = await setTauriWindowMode('expanded', dockSide);
+        }
+        if (!cancelled && windowModeRef.current === 'expanded') {
+          if (safetyTimer) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+          }
+          setTauriExpandedReady(true);
+        }
+      })();
+    } else {
+      setTauriExpandedReady(false);
+      void setTauriWindowMode(windowMode, dockSide);
+    }
+
+    return () => {
+      cancelled = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+    };
   }, [windowMode, dockSide]);
+
+  // Self-heal an undersized native window after an expanded mode change.
+  useEffect(() => {
+    if (!isTauriRuntime() || windowMode !== 'expanded' || !tauriExpandedReady) return;
+    const check = () => {
+      if (
+        needsExpandedGeometryResync(true, 'expanded', window.innerWidth, window.innerHeight) &&
+        expandResyncAttemptsRef.current < 2
+      ) {
+        expandResyncAttemptsRef.current += 1;
+        void setTauriWindowMode('expanded', dockSide);
+      }
+    };
+    check();
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    const onResize = () => {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        check();
+      }, 120);
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (resizeTimer) clearTimeout(resizeTimer);
+    };
+  }, [windowMode, dockSide, tauriExpandedReady]);
 
   // Listen to Tauri events + browser Ctrl+K
   useEffect(() => {
@@ -2884,7 +2956,7 @@ export function App() {
                   onContextMenu={handleContextMenu}
                 />
               )
-            ) : (
+            ) : inTauri && expanded && !tauriExpandedReady ? null : (
               <motion.main
                 ref={panelRef}
                 key="sidecar-panel"

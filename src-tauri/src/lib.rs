@@ -221,6 +221,15 @@ fn is_overlay_mode(mode: &str) -> bool {
     matches!(mode, "capture_overlay" | "capture_picker")
 }
 
+/// Whether the startup background thread may still apply the initial (pill) window
+/// placement. It waits up to 15 s for the daemon, by which time the UI may have
+/// already shown the window or expanded it; applying the initial placement then
+/// would clobber a visible / expanded window back to pill size, so skip it whenever
+/// the window is already visible or the live mode is `"hidden"`.
+fn should_apply_initial_window_placement(window_visible: bool, current_mode: &str) -> bool {
+    !window_visible && current_mode != "hidden"
+}
+
 fn mode_logical_size(mode: &str, pill_size: (f64, f64)) -> (f64, f64) {
     match mode {
         "expanded" => (EXPANDED_WIDTH, EXPANDED_HEIGHT),
@@ -1621,25 +1630,62 @@ pub fn run() {
                 let _ = handle
                     .state::<daemon::Supervisor>()
                     .wait_connection(std::time::Duration::from_secs(15));
-                if let Some(main_win) = handle.get_webview_window("main") {
-                    let state = handle.state::<AppState>();
-                    if let Err(err) = apply_window_geometry(
-                        &main_win,
-                        "pill",
-                        DockPlacement {
-                            side: &persisted.dock_side,
-                            snapped: persisted.snapped,
-                            anchor_y_ratio: persisted.anchor_y_ratio,
-                            custom_pos: persisted.custom_pos,
-                        },
-                        (PILL_WIDTH, PILL_HEIGHT),
-                        Some(&state),
-                    ) {
-                        eprintln!("[dkg-mini] initial pill placement failed: {err}");
-                    }
-                    // The window starts hidden; never leave it that way because placement failed.
-                    let _ = main_win.show();
+                let Some(main_win) = handle.get_webview_window("main") else {
+                    return;
+                };
+                // While we waited for the daemon the UI may already have shown the
+                // window or expanded it; never clobber that back to pill size.
+                let already_visible = main_win.is_visible().unwrap_or(false);
+                let state = handle.state::<AppState>();
+                let current_mode = state
+                    .window_mode
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "pill".to_string());
+                if !should_apply_initial_window_placement(already_visible, &current_mode) {
+                    return;
                 }
+                let dock_side = state
+                    .dock_side
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| persisted.dock_side.clone());
+                let snapped = state
+                    .snapped
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(persisted.snapped);
+                let anchor_y_ratio = state
+                    .anchor_y_ratio
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(persisted.anchor_y_ratio);
+                let custom_pos = state
+                    .custom_pos
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(persisted.custom_pos);
+                let pill_size = state
+                    .pill_size
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
+                if let Err(err) = apply_window_geometry(
+                    &main_win,
+                    &current_mode,
+                    DockPlacement {
+                        side: &dock_side,
+                        snapped,
+                        anchor_y_ratio,
+                        custom_pos,
+                    },
+                    pill_size,
+                    Some(&state),
+                ) {
+                    eprintln!("[dkg-mini] initial window placement failed: {err}");
+                }
+                // The window starts hidden; never leave it that way because placement failed.
+                let _ = main_win.show();
             });
 
             // Saved or default (Ctrl+Shift+Space) global shortcut, with fallback and a message.
@@ -1822,7 +1868,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_external_url, pick_monitor};
+    use super::{is_allowed_external_url, pick_monitor, should_apply_initial_window_placement};
 
     #[test]
     fn picks_the_monitor_that_holds_a_free_position() {
@@ -1862,5 +1908,17 @@ mod tests {
         assert!(!is_allowed_external_url("file:///C:/Windows/win.ini"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
         assert!(!is_allowed_external_url("http://example.com"));
+    }
+
+    #[test]
+    fn initial_placement_skips_visible_or_hidden_window() {
+        // Hidden window in a regular mode: the startup thread still places it.
+        assert!(should_apply_initial_window_placement(false, "pill"));
+        assert!(should_apply_initial_window_placement(false, "expanded"));
+        assert!(should_apply_initial_window_placement(false, "micro"));
+        // Explicitly hidden, or already visible: never clobber the live geometry.
+        assert!(!should_apply_initial_window_placement(false, "hidden"));
+        assert!(!should_apply_initial_window_placement(true, "pill"));
+        assert!(!should_apply_initial_window_placement(true, "expanded"));
     }
 }
