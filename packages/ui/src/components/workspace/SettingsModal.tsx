@@ -753,7 +753,7 @@ export function SettingsModal({
               </p>
               {sandboxPolicy?.osIsolation === false && (
                 <p className="text-amber-300">
-                  The agent runs with your user rights inside its working folder; OS-level isolation is not built yet.
+                  The agent starts in its working folder, but a command you approve runs with your user rights and can reach anything your account can. OS-level isolation is not built yet.
                 </p>
               )}
               {sandboxPolicy?.stagingDir && (

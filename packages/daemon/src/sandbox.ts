@@ -184,7 +184,7 @@ export const HANDOFF_PROTECTION_LAYERS = [
     id: 'workspace',
     title: 'Working folder you chose',
     guarantee:
-      "The agent starts in an empty scratch folder or in one of your workspace roots. A sender's path is used only inside your roots. OpenCode is told to refuse files outside that folder.",
+      "The agent starts in an empty scratch folder or in one of your workspace roots. A sender's path is used only inside your roots. OpenCode refuses commands and files that name a path outside that folder, but a command you approve can reach anything your user account can (a path built while the command runs is not caught). OS-level isolation (#201) is not built yet.",
   },
   {
     id: 'executor_permissions',
