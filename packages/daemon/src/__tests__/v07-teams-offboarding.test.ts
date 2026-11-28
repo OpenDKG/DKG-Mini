@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SwmWirePacket } from '@dkg-mini/shared/crypto';
-import type { ActorIdentity, DaemonWsEvent, TeamGroup, WorkspaceItem } from '@dkg-mini/shared';
+import { encodeInviteCard, type ActorIdentity, type DaemonWsEvent, type TeamGroup, type WorkspaceItem } from '@dkg-mini/shared';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { createDaemonApp, type DaemonApp } from '../server.js';
@@ -311,11 +311,7 @@ describe('v0.7 Teams, Member Blocking, Offboarding, SWM Key Rotation & Item Reor
     })(appReceiver.wsHub.broadcast.bind(appReceiver.wsHub));
 
     // Receiver has @ex-member blocked (via offboarding or contact update)
-    const contact = appReceiver.store.addContact({
-      kind: 'human',
-      handle: senderSelf.handle,
-      displayName: 'Ex Member',
-      capabilities: [],
+    const contact = appReceiver.store.importContactCard(encodeInviteCard(senderSelf), {
       trustLevel: 'known',
       autoAcceptHandoffs: true,
     });

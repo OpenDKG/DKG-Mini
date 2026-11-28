@@ -6,7 +6,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SwmWirePacketSchema, encryptSwmPayload } from '@dkg-mini/shared/crypto';
+import {
+  computeKeyId,
+  deriveTeamKeyScrypt,
+  encryptSwmPacketV2,
+  generateSwmSalt,
+  generateSwmSigningKeypair,
+} from '@dkg-mini/shared/crypto';
 import { loadConfig } from '../config.js';
 import { DaemonStore, SYNC_QUEUE_MAX_PENDING } from '../db.js';
 import {
@@ -104,6 +110,8 @@ describe('#81 SWM polling uses SPARQL over the shared-working-memory view', () =
     const memberNode = network.createNode();
     const curator = setup(curatorNode);
     const member = setup(memberNode);
+    curator.store.updateSelfIdentity({ handle: '@curator', displayName: 'Curator' });
+    member.store.updateSelfIdentity({ handle: '@member', displayName: 'Member' });
     await joinTeam(curator.bridge, member.bridge, curatorNode);
 
     for (let i = 0; i < 130; i += 1) {
@@ -202,7 +210,9 @@ describe('#85 offline queue: dead letters, coalescing, cap, bounded backoff', ()
     expect(store.countSyncQueue()).toBe(3);
 
     node.faults.down = false;
-    node.faults.rejectAssetNames = new RegExp(bad.id);
+    const badRow = store.listSyncQueue().find((q) => q.itemId === bad.id)!;
+    const badPacketId = (JSON.parse(badRow.payloadJson) as { packet: { packetId: string } }).packet.packetId;
+    node.faults.rejectAssetNames = new RegExp(badPacketId);
     expect(await bridge.flushSyncQueue()).toBe(2);
     expect(store.countSyncQueue()).toBe(0);
     expect(store.countDeadSyncQueue()).toBe(1);
@@ -677,15 +687,39 @@ describe('fake node contract', () => {
     });
     expect(oldPoll.status).toBe(400);
     expect(await oldPoll.json()).toEqual({ error: 'Missing "sparql"' });
-    const packet = SwmWirePacketSchema.parse({
-      packetId: 'swm_x_12345678',
-      mode: 'note',
-      subGraph: 'decisions',
+    const salt = generateSwmSalt();
+    const key = deriveTeamKeyScrypt(TEST_TEAM_PASSPHRASE, salt);
+    const packet = encryptSwmPacketV2({
+      payload: {
+        kind: 'item',
+        mode: 'note',
+        subGraph: 'decisions',
+        senderHandle: '@x',
+        senderKind: 'human',
+        recipientIds: [],
+        recipientHandles: [],
+        targetActorIds: [],
+        isBroadcast: true,
+        item: {
+          id: 'item_x_1',
+          mode: 'note',
+          title: 'x',
+          body: 'x',
+          senderId: 'dkgm_u_0000000000000001',
+          senderHandle: '@x',
+          senderKind: 'human',
+          status: 'active',
+          visibility: 'team_swm',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      key,
+      kid: computeKeyId(key),
+      kdfSalt: salt.toString('base64url'),
       senderId: 'dkgm_u_0000000000000001',
-      senderHandle: '@x',
-      senderKind: 'human',
-      timestamp: new Date().toISOString(),
-      encrypted: encryptSwmPayload('{}', TEST_TEAM_PASSPHRASE),
+      senderSigningKey: generateSwmSigningKeypair(),
+      seq: 1,
     });
     injectSwmPacket(node, 'cg', packet);
     expect(node.swm.get('cg')).toHaveLength(1);

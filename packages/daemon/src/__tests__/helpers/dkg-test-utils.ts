@@ -1,11 +1,69 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Shared helpers for tests that run DkgBridge against the contract-faithful fake DKG node.
-import { SwmWirePacketSchema, type SwmWirePacket } from '@dkg-mini/shared/crypto';
+import {
+  SwmWirePacketSchema,
+  computeKeyId,
+  decryptSwmPacketV2,
+  deriveTeamKeyScrypt,
+  encryptSwmPacketV2,
+  generateSwmSalt,
+  generateSwmSigningKeypair,
+  type SwmKeypair,
+  type SwmPlaintextPayloadV2,
+  type SwmWirePacket,
+} from '@dkg-mini/shared/crypto';
+import type { WorkspaceItem } from '@dkg-mini/shared';
 import { loadConfig, type DaemonConfig } from '../../config.js';
-import { SWM_PREDICATES, buildSwmPacketQuads, parseRdfLiteral, type DkgBridge } from '../../dkg/client.js';
+import { SWM_PREDICATES, buildSwmPacketQuads, mapModeToSubGraph, parseRdfLiteral, type DkgBridge } from '../../dkg/client.js';
 import { FakeDkgNetwork, type FakeDkgNode, type FakeQuad } from './fake-dkg-node.js';
 
 export const TEST_TEAM_PASSPHRASE = 'secret-team-passphrase-2026';
+
+export function decryptPacketForTest(packet: SwmWirePacket, passphrase: string): SwmPlaintextPayloadV2 {
+  if (!packet.kdfSalt) throw new Error('Packet has no kdfSalt for passphrase derivation');
+  const key = deriveTeamKeyScrypt(passphrase, Buffer.from(packet.kdfSalt, 'base64url'));
+  return decryptSwmPacketV2(packet, key);
+}
+
+export function makeSignedItemPacketV2(input: {
+  item: WorkspaceItem;
+  passphrase: string;
+  signingKey?: SwmKeypair;
+  seq?: number;
+  packetId?: string;
+}): SwmWirePacket {
+  const salt = generateSwmSalt();
+  const key = deriveTeamKeyScrypt(input.passphrase, salt);
+  const kid = computeKeyId(key);
+  const signingKey = input.signingKey ?? generateSwmSigningKeypair();
+  const allRecipients = [
+    ...(input.item.recipient ? [input.item.recipient] : []),
+    ...(input.item.recipients ?? []),
+  ];
+  const primary = allRecipients[0];
+  return encryptSwmPacketV2({
+    payload: {
+      kind: 'item',
+      mode: input.item.mode,
+      subGraph: mapModeToSubGraph(input.item.mode),
+      senderHandle: input.item.senderHandle,
+      senderKind: input.item.senderKind,
+      recipientId: primary?.actorId,
+      recipientHandle: primary?.handle,
+      recipientKind: primary?.kind,
+      isBroadcast: allRecipients.length === 0 || primary?.kind === 'team',
+      item: input.item,
+    },
+    key,
+    kid,
+    kdfSalt: salt.toString('base64url'),
+    senderId: input.item.senderId,
+    senderSigningKey: signingKey,
+    seq: input.seq ?? 1,
+    timestamp: input.item.updatedAt,
+    packetId: input.packetId,
+  });
+}
 
 export function nodeConfig(
   dataDir: string,

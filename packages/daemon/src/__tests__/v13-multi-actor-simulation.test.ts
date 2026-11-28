@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HandoffRun, WorkspaceItem } from '@dkg-mini/shared';
+import { decryptPacketForTest } from './helpers/dkg-test-utils.js';
 import {
+  SIM_SWM_PASSPHRASE,
   apiJson,
   bootSimCluster,
   waitFor,
@@ -240,7 +242,14 @@ function delay(ms: number): Promise<void> {
 }
 
 function packetsForItem(itemId: string) {
-  return cluster.hub.swmPackets.filter((entry) => entry.packet.packetId.includes(itemId));
+  return cluster.hub.swmPackets.filter((entry) => {
+    try {
+      const p = decryptPacketForTest(entry.packet, SIM_SWM_PASSPHRASE);
+      return p.kind === 'item' && p.item.id === itemId;
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function expectNoSwmPackets(durationMs = 300): Promise<void> {
@@ -272,10 +281,18 @@ async function waitForCompletionPacket(
 ): Promise<void> {
   await waitFor(
     () =>
-      cluster.hub.swmPackets.some(
-        (entry) =>
-          entry.packet.senderId === senderActorId && entry.packet.recipientId === recipientActorId,
-      ),
+      cluster.hub.swmPackets.some((entry) => {
+        if (entry.packet.senderId !== senderActorId) return false;
+        try {
+          const p = decryptPacketForTest(entry.packet, SIM_SWM_PASSPHRASE);
+          return (
+            p.kind === 'item' &&
+            (p.recipientId === recipientActorId || (p.targetActorIds ?? []).includes(recipientActorId))
+          );
+        } catch {
+          return false;
+        }
+      }),
     timeoutMs,
   );
 }
@@ -765,8 +782,9 @@ describe('v13 multi-actor simulation (5 humans + 5 agents)', () => {
     expect(alice.executedSteps).toHaveLength(0);
 
     const wire = packetsForItem(remoteHandoff.id)[0].packet;
-    expect(wire.encrypted.alg).toBe('aes-256-gcm');
-    expect(Object.keys(wire.encrypted).length).toBeGreaterThan(1);
+    expect(wire.v).toBe(2);
+    expect(wire.alg).toBe('aes-256-gcm');
+    expect(wire.ct.length).toBeGreaterThan(10);
     expect(JSON.stringify(wire)).not.toContain(secretMarker);
 
     expect(await sync(bob)).toBeGreaterThanOrEqual(1);
@@ -838,11 +856,18 @@ describe('v13 multi-actor simulation (5 humans + 5 agents)', () => {
 
       await waitFor(() => packetsForItem(item.id).length > 0, 8_000);
       const wire = packetsForItem(item.id)[0].packet;
-      expect(wire.senderKind).toBe('agent');
-      expect(wire.senderHandle).toBe(AGENT_HANDLES[hop.from]);
-      expect(wire.recipientHandle).toBe(AGENT_HANDLES[hop.to]);
-      expect(wire.encrypted.alg).toBe('aes-256-gcm');
+      expect(wire.v).toBe(2);
+      expect(wire.alg).toBe('aes-256-gcm');
+      expect((wire as Record<string, unknown>).senderHandle).toBeUndefined();
+      expect((wire as Record<string, unknown>).recipientHandle).toBeUndefined();
       expect(JSON.stringify(wire)).not.toContain(hop.secret);
+      const plain = decryptPacketForTest(wire, SIM_SWM_PASSPHRASE);
+      expect(plain.kind).toBe('item');
+      if (plain.kind === 'item') {
+        expect(plain.senderKind).toBe('agent');
+        expect(plain.senderHandle).toBe(AGENT_HANDLES[hop.from]);
+        expect(plain.recipientHandles).toContain(AGENT_HANDLES[hop.to]);
+      }
 
       expect(await sync(targetMachine)).toBeGreaterThanOrEqual(1);
       await waitFor(
@@ -926,6 +951,7 @@ describe('v13 multi-actor simulation (5 humans + 5 agents)', () => {
   it('scenario 10: Named Core Squad expands to Bob, then offboarding/blocking Eve isolates inbound SWM', async () => {
     const alice = machine('alice');
     const bob = machine('bob');
+    const dave = machine('dave');
     const eve = machine('eve');
     const coreMembers = ['alice', 'bob', 'carol'] as const;
 
@@ -951,6 +977,12 @@ describe('v13 multi-actor simulation (5 humans + 5 agents)', () => {
     const bobInbox = await inboxItems(bob, HUMAN_HANDLES.bob);
     expect(bobInbox.some((item) => item.id === coreSquadItem.id)).toBe(true);
 
+    // Non-members on the same context graph must not import @core-squad items (#104).
+    await sync(dave);
+    await sync(eve);
+    expect((await listItems(dave, '')).some((item) => item.id === coreSquadItem.id)).toBe(false);
+    expect((await listItems(eve, '')).some((item) => item.id === coreSquadItem.id)).toBe(false);
+
     for (let i = 0; i < 5; i += 1) {
       const pulled = await sync(alice);
       if (pulled === 0) break;
@@ -975,11 +1007,8 @@ describe('v13 multi-actor simulation (5 humans + 5 agents)', () => {
 
     await waitFor(
       () =>
-        cluster.hub.swmPackets.some(
-          (entry) =>
-            entry.packet.senderId === eve.self.actorId &&
-            entry.packet.recipientId === alice.self.actorId &&
-            entry.packet.packetId.includes(blockedInbound.id),
+        packetsForItem(blockedInbound.id).some(
+          (entry) => entry.packet.senderId === eve.self.actorId,
         ),
       8_000,
     );
