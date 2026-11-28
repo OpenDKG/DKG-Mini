@@ -6,7 +6,8 @@
 //! `~/Library/Application Support/org.origintrail.dkgmini`,
 //! `$XDG_DATA_HOME/org.origintrail.dkgmini`). On first use, data from the old locations
 //! (`~/.dkg-mini`, and `H:\DKG-Mini-Runtime\data` on Windows) is moved or copied in once.
-//! Nothing is ever deleted.
+//! Nothing is deleted, except the old plaintext vault key in a copied-from directory once
+//! its copy is verified (#20).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -15,6 +16,9 @@ use tauri::Manager;
 
 /// SQLite file the daemon creates; its presence marks a directory as holding user data.
 const DB_FILE: &str = "dkg-mini.sqlite";
+/// The daemon's pre-#20 plaintext vault key. The daemon moves the new dir's copy into the
+/// OS key store; a copy left in the old dir would keep the key in plaintext for good.
+const VAULT_KEY_FILE: &str = "local-vault.key";
 /// Written into the new directory after a migration, so it never runs twice.
 const MIGRATION_MARKER: &str = "migrated-from.txt";
 
@@ -139,12 +143,13 @@ enum Migration {
     None,
     /// The old directory was renamed into place (same volume).
     Moved(PathBuf),
-    /// The old directory was copied; it is left untouched as a backup.
+    /// The old directory was copied; it stays as a backup, minus the plaintext vault key.
     Copied(PathBuf),
 }
 
 /// Moves (or, across volumes, copies) the first legacy directory holding a database into
-/// `target`, unless `target` already holds data or a marker. Never deletes anything.
+/// `target`, unless `target` already holds data or a marker. After a copy, only the old
+/// vault key is removed from the source, and only if the target holds the same bytes.
 fn migrate(legacy: &[PathBuf], target: &Path) -> std::io::Result<Migration> {
     if target.join(DB_FILE).exists() || target.join(MIGRATION_MARKER).exists() {
         return Ok(Migration::None);
@@ -177,6 +182,9 @@ fn migrate(legacy: &[PathBuf], target: &Path) -> std::io::Result<Migration> {
         } else {
             std::fs::rename(&staging, target)?;
         }
+        if let Err(err) = drop_copied_vault_key(src, target) {
+            eprintln!("[dkg-mini] could not remove the old vault key from {}: {err}", src.display());
+        }
         Migration::Copied(src.clone())
     };
     std::fs::write(
@@ -184,6 +192,19 @@ fn migrate(legacy: &[PathBuf], target: &Path) -> std::io::Result<Migration> {
         format!("{}\n", src.display()),
     )?;
     Ok(outcome)
+}
+
+/// Removes `src/local-vault.key` when `target` has a byte-identical copy. A missing or
+/// different target key keeps the source key, so no key is ever lost.
+fn drop_copied_vault_key(src: &Path, target: &Path) -> std::io::Result<()> {
+    let old = src.join(VAULT_KEY_FILE);
+    let Ok(old_bytes) = std::fs::read(&old) else {
+        return Ok(());
+    };
+    match std::fs::read(target.join(VAULT_KEY_FILE)) {
+        Ok(new_bytes) if new_bytes == old_bytes => std::fs::remove_file(old),
+        _ => Ok(()),
+    }
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -292,6 +313,35 @@ mod tests {
         assert_eq!(std::fs::read(target.join("window-state.json")).unwrap(), b"new");
         assert!(legacy.join(DB_FILE).is_file(), "copy must leave the source intact");
         assert!(!target.with_extension("migrating").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_removes_the_old_vault_key_only_when_the_copy_matches() {
+        let root = tmp("vault-key");
+        let legacy = root.join(".dkg-mini");
+        let target = root.join("target");
+        seed(&legacy);
+        std::fs::write(legacy.join(VAULT_KEY_FILE), b"k1").unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("window-state.json"), b"new").unwrap();
+        assert_eq!(
+            migrate(std::slice::from_ref(&legacy), &target).unwrap(),
+            Migration::Copied(legacy.clone())
+        );
+        assert_eq!(std::fs::read(target.join(VAULT_KEY_FILE)).unwrap(), b"k1");
+        assert!(!legacy.join(VAULT_KEY_FILE).exists(), "plaintext key must not stay behind");
+        assert!(legacy.join(DB_FILE).is_file(), "the rest of the backup stays");
+
+        // The target already had a different key (merge never overwrites): keep both.
+        let legacy2 = root.join("old2");
+        let target2 = root.join("target2");
+        seed(&legacy2);
+        std::fs::write(legacy2.join(VAULT_KEY_FILE), b"k-old").unwrap();
+        std::fs::create_dir_all(&target2).unwrap();
+        std::fs::write(target2.join(VAULT_KEY_FILE), b"k-new").unwrap();
+        migrate(std::slice::from_ref(&legacy2), &target2).unwrap();
+        assert_eq!(std::fs::read(legacy2.join(VAULT_KEY_FILE)).unwrap(), b"k-old");
         std::fs::remove_dir_all(root).unwrap();
     }
 
