@@ -30,6 +30,39 @@ pub(crate) fn captures_dir(app: &tauri::AppHandle) -> PathBuf {
     data_dir(app).join("Captures")
 }
 
+/// Resolves a caller-supplied path to an existing entry inside `captures`, or refuses it.
+///
+/// `raw` is a name relative to `captures` or an absolute path under it. `..`, other roots,
+/// UNC shares and symlinks that leave the folder are refused. The lexical check runs first,
+/// so a path outside the folder is never touched on disk (no SMB connection for
+/// `\\host\share`). Returns the joined, non-canonical path, which file managers accept
+/// (Windows Explorer does not take `\\?\` paths).
+pub(crate) fn capture_target(captures: &Path, raw: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let outside = || format!("Not inside the Captures folder: {raw}");
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err(outside());
+    }
+    let candidate = Path::new(raw);
+    let rest = if candidate.is_absolute() {
+        candidate.strip_prefix(captures).map_err(|_| outside())?
+    } else {
+        candidate
+    };
+    if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(outside());
+    }
+    let joined = captures.join(rest);
+    let root = captures
+        .canonicalize()
+        .map_err(|e| format!("Captures folder is not available: {e}"))?;
+    let real = joined.canonicalize().map_err(|_| outside())?;
+    if !real.starts_with(&root) {
+        return Err(outside());
+    }
+    Ok(joined)
+}
+
 /// The data directory if it was already resolved (code paths without an `AppHandle`).
 pub(crate) fn resolved() -> Option<PathBuf> {
     DATA_DIR.get().cloned()
@@ -306,6 +339,39 @@ mod tests {
             migrate(&[root.join("missing")], &target).unwrap(),
             Migration::None
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capture_target_accepts_only_entries_inside_captures() {
+        let root = tmp("capture-target");
+        let captures = root.join("Captures");
+        std::fs::create_dir_all(captures.join("sub")).unwrap();
+        std::fs::write(captures.join("a.png"), b"png").unwrap();
+        std::fs::write(root.join("secret.txt"), b"x").unwrap();
+
+        assert_eq!(capture_target(&captures, "a.png").unwrap(), captures.join("a.png"));
+        let abs = captures.join("a.png");
+        assert_eq!(capture_target(&captures, abs.to_str().unwrap()).unwrap(), abs);
+        assert!(capture_target(&captures, "sub").is_ok());
+
+        for bad in [
+            "../secret.txt",
+            "sub/../../secret.txt",
+            "missing.png",
+            "/etc/passwd",
+            "\\\\host\\share\\x.exe",
+            "//host/share/x",
+        ] {
+            assert!(capture_target(&captures, bad).is_err(), "{bad} must be refused");
+        }
+        let outside = root.join("secret.txt");
+        assert!(capture_target(&captures, outside.to_str().unwrap()).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), captures.join("link")).unwrap();
+            assert!(capture_target(&captures, "link").is_err(), "symlink out must be refused");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

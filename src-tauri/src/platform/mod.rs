@@ -17,3 +17,15 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
         fallback::open_folder(path)
     }
 }
+
+/// Shows `path` selected in the OS file manager without opening or launching it.
+pub fn reveal_item(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::reveal_item(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fallback::reveal_item(path)
+    }
+}

@@ -1254,35 +1254,29 @@ fn capture_screen_png(
     }
 }
 
-fn resolve_captures_dir(path: Option<String>) -> PathBuf {
-    if let Some(custom) = path {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-
-    resolve_data_dir().join("Captures")
-}
-
-/// Ensures the Captures directory exists (or selects an existing capture file), opens it via the OS abstraction module, and returns its path.
+/// Opens the Captures folder, or reveals (selects, never opens) one entry inside it.
+/// `path` is a name in Captures or an absolute path under it; anything else is refused.
+/// Only the Captures folder itself is ever created.
 #[tauri::command]
-fn open_captures_folder(path: Option<String>) -> Result<String, String> {
-    if let Some(ref raw) = path {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                platform::open_folder(&candidate)?;
-                return Ok(candidate.to_string_lossy().to_string());
+fn open_captures_folder(app: tauri::AppHandle, path: Option<String>) -> Result<String, String> {
+    let captures = paths::captures_dir(&app);
+    std::fs::create_dir_all(&captures)
+        .map_err(|e| format!("Failed to create Captures directory: {e}"))?;
+    match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        None => {
+            platform::open_folder(&captures)?;
+            Ok(captures.to_string_lossy().into_owned())
+        }
+        Some(raw) => {
+            let target = paths::capture_target(&captures, raw)?;
+            if target == captures {
+                platform::open_folder(&target)?;
+            } else {
+                platform::reveal_item(&target)?;
             }
+            Ok(target.to_string_lossy().into_owned())
         }
     }
-    let target_dir = resolve_captures_dir(path);
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create Captures directory: {e}"))?;
-    platform::open_folder(&target_dir)?;
-    Ok(target_dir.to_string_lossy().to_string())
 }
 
 /// Displays a native desktop notification and emits a `notify-user` event to the webview.
@@ -1596,9 +1590,7 @@ pub fn run() {
                     "hide" => set_mode_from_shell(app, "hidden"),
                     "dock_right" => dock_from_tray(app, "right"),
                     "dock_left" => dock_from_tray(app, "left"),
-                    "open_captures" => match open_captures_folder(Some(
-                        paths::captures_dir(app).to_string_lossy().into_owned(),
-                    )) {
+                    "open_captures" => match open_captures_folder(app.clone(), None) {
                         Ok(path) => {
                             let _ = app.emit("open-captures", path);
                         }
