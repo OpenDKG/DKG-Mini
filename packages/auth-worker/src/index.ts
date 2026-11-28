@@ -167,6 +167,18 @@ const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
 const MAX_IP_REQUESTS_PER_WINDOW = 15;
 const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
+const MAX_KEY_REGISTRATIONS_PER_IP_PER_DAY = 10;
+// Compared with `.`, `_` and `-` removed. Existing accounts keep any of these they hold.
+const RESERVED_HANDLES = new Set(
+  (
+    'abuse admin administrator agent agents all anonymous api auth billing blackbox channel contact ' +
+    'dkg dkgmini everyone help helpdesk here hostmaster info legal login mail mailer mod moderator ' +
+    'neuroweb noreply null official owner postmaster privacy root security staff status superuser ' +
+    'support sysadmin system team trac undefined verified verify webmaster www'
+  ).split(' ')
+);
+// Project and partner names are reserved wherever they appear in a handle.
+const RESERVED_BRANDS = ['opendkg', 'origintrail', 'tracelabs', 'umanitek'];
 const MAX_OTP_ATTEMPTS = 5;
 // Across all codes of one address: past this, verification is locked until the window ends.
 const MAX_OTP_GUESSES_PER_EMAIL = 10;
@@ -218,6 +230,15 @@ function normalizeHandle(raw: string): { valid: boolean; normalizedHandle: strin
     };
   }
   return { valid: true, normalizedHandle: normalized };
+}
+
+function isReservedHandle(normalizedHandle: string): boolean {
+  const compact = normalizedHandle.replace(/[@._-]/g, '');
+  return RESERVED_HANDLES.has(compact) || RESERVED_BRANDS.some((brand) => compact.includes(brand));
+}
+
+function handleReservedError(): HttpError {
+  return new HttpError(409, 'Handle is reserved', 'HANDLE_RESERVED');
 }
 
 function normalizeAndValidateEmail(raw: unknown): { valid: boolean; email: string; emailNormalized: string } {
@@ -341,7 +362,7 @@ function otpCodeHash(pepper: string, challengeId: string, code: string): Promise
 /** Rate-limit keys never contain the email or IP address itself. */
 async function rateLimitBucket(
   pepper: string,
-  kind: 'ip' | 'email' | 'key_ip' | 'otp_fail',
+  kind: 'ip' | 'email' | 'key_ip' | 'otp_fail' | 'reg_ip',
   value: string
 ): Promise<string> {
   return `v2:${kind}:${await hmacSha256Hex(pepper, `rate-limit:${kind}:${value}`)}`;
@@ -669,7 +690,8 @@ function sanitizeHandleBaseFromEmail(emailNormalized: string): string {
 }
 
 async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: string): Promise<string> {
-  const base = sanitizeHandleBaseFromEmail(emailNormalized);
+  let base = sanitizeHandleBaseFromEmail(emailNormalized);
+  if (isReservedHandle(`@${base}`)) base = `user-${randomHex(8)}`;
   for (let suffixNum = 1; suffixNum <= 1000; suffixNum++) {
     const suffix = suffixNum === 1 ? '' : String(suffixNum);
     const maxBaseLen = 32 - suffix.length;
@@ -677,7 +699,7 @@ async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: strin
     if (stem.length === 0) stem = 'u';
     if (stem.length + suffix.length < 2) stem = `${stem}0`;
     const candidate = `@${stem}${suffix}`;
-    if (!(await isHandleRegisteredElsewhere(db, candidate))) {
+    if (!isReservedHandle(candidate) && !(await isHandleRegisteredElsewhere(db, candidate))) {
       return candidate;
     }
   }
@@ -724,14 +746,18 @@ async function handleCheckHandle(url: URL, env: AuthWorkerEnv): Promise<Response
     return jsonResponse(result, 200);
   }
 
-  const taken = await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle);
+  const unavailable = isReservedHandle(check.normalizedHandle)
+    ? 'Handle is reserved'
+    : (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle))
+      ? 'Handle is already registered'
+      : null;
 
-  const result: HandleCheckResult = taken
+  const result: HandleCheckResult = unavailable
     ? {
         valid: true,
         available: false,
         normalizedHandle: check.normalizedHandle,
-        reason: 'Handle is already registered',
+        reason: unavailable,
       }
     : {
         valid: true,
@@ -1003,6 +1029,9 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
       if (!check.valid) {
         throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
       }
+      if (isReservedHandle(check.normalizedHandle)) {
+        throw handleReservedError();
+      }
       if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
         throw handleTakenError();
       }
@@ -1203,6 +1232,7 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
   // An `email` field, which older clients may send, is ignored: nothing here proves who owns
   // that mailbox. Only the OTP flow records an address.
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
   const challenge = await consumeKeyChallenge(env.DB, challengeId, 'register', publicKey, nowMs);
 
@@ -1238,6 +1268,9 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     return alreadyRegistered(existing);
   }
 
+  if (isReservedHandle(check.normalizedHandle)) {
+    throw handleReservedError();
+  }
   if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
     // A concurrent request for this same key may have just taken the handle.
     const concurrent = await findKeyAccount();
@@ -1250,6 +1283,17 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
       ? body.displayName.trim().slice(0, 80)
       : check.normalizedHandle.slice(1);
   const actorId = `dkgm_u_${(await sha256Hex(publicKey)).slice(0, 16)}`;
+
+  // Spent only when an account is about to be created.
+  const registrationBucket = await rateLimitBucket(pepper, 'reg_ip', ipRateLimitKey(getClientIp(request)));
+  if (
+    !(await consumeRateLimit(env.DB, registrationBucket, MAX_KEY_REGISTRATIONS_PER_IP_PER_DAY, DAY_MS, nowMs))
+  ) {
+    // A concurrent request for this same key may have used the last slot.
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    throw new HttpError(429, 'Too many new accounts from this network today. Please try again tomorrow.', 'REGISTRATION_LIMIT');
+  }
 
   try {
     await env.DB.prepare(

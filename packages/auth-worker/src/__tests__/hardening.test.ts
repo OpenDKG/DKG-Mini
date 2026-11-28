@@ -843,3 +843,91 @@ describe('#38 one handle namespace for email and key accounts', () => {
     expect(fresh.count('handles')).toBe(1);
   });
 });
+
+describe('#39 reserved handles and a registration limit', () => {
+  it.each(['@admin', '@opendkg', '@support', '@security', '@Open.DKG', '@a-d_m.in', '@opendkg-support', '@real.origintrail', '@umanitek1', '@owner'])(
+    'does not offer or register %s',
+    async (handle) => {
+      const db = new SqliteD1();
+      const h = mailEnv(db);
+      const check = await h.call(new Request(`${BASE_URL}/v1/handles/check?handle=${encodeURIComponent(handle)}`));
+      expect(await check.json()).toMatchObject({ valid: true, available: false, reason: 'Handle is reserved' });
+
+      const result = await (await signedRegistration(h, handle.toLowerCase()))();
+      expect(result).toMatchObject({ status: 409, body: { code: 'HANDLE_RESERVED' } });
+
+      const issued = await requestOtp(h, 'someone@example.com');
+      const verified = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: handle });
+      expect(verified).toMatchObject({ status: 409, body: { code: 'HANDLE_RESERVED' } });
+      expect(db.count('accounts') + db.count('key_accounts')).toBe(0);
+    }
+  );
+
+  it('leaves ordinary handles that merely contain a generic word available', async () => {
+    const h = mailEnv(new SqliteD1());
+    for (const handle of ['@badminton', '@helpful', '@teammate', '@alice']) {
+      expect((await (await signedRegistration(h, handle))()).status).toBe(201);
+    }
+  });
+
+  it.each(['admin', 'support', 'opendkg.fan'])(
+    'does not derive a reserved handle from the address %s@',
+    async (localPart) => {
+      const h = mailEnv(new SqliteD1());
+      const issued = await requestOtp(h, `${localPart}@example.com`);
+      const verified = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code });
+      expect(verified.status).toBe(200);
+      expect(verified.body.account.handle).toMatch(/^@user-[0-9a-f]{8}$/);
+    }
+  );
+
+  it('keeps existing owners of a now-reserved handle signed in', async () => {
+    const h = mailEnv(new SqliteD1());
+    const db = h.env.DB as SqliteD1;
+    db.sqlite.exec("INSERT INTO accounts VALUES ('boss@example.com', 'boss@example.com', 'dkgm_u_cccccccccccccccc', '@admin', 'Boss', 1, 't', 't')");
+    const key = await newKey();
+    db.sqlite
+      .prepare("INSERT INTO key_accounts VALUES (?, 'dkgm_u_dddddddddddddddd', '@support', 'S', NULL, 't', 't')")
+      .run(key.publicKey);
+
+    const issued = await requestOtp(h, 'boss@example.com', { desiredHandle: '@admin' });
+    const verified = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: '@admin' });
+    expect(verified).toMatchObject({ status: 200, body: { account: { handle: '@admin' } } });
+    expect(await (await signedRegistration(h, '@support', { key }))()).toMatchObject({
+      status: 200,
+      body: { registered: false, account: { handle: '@support' } },
+    });
+  });
+
+  it('allows 10 new key accounts per client per day, also when requested concurrently across an IPv6 /64', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-28T10:00:00.000Z'));
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const registrations = [];
+    for (let i = 0; i < 20; i++) {
+      registrations.push(await signedRegistration(h, `@bulk${i}`, { ip: `2001:db8:5:6::${i + 1}` }));
+    }
+    db.latencyMs = 3;
+    const results = await Promise.all(registrations.map((register) => register()));
+    db.latencyMs = 0;
+    expect(tally(results.map((r) => r.status))).toEqual({ 201: 10, 429: 10 });
+    expect(results.find((r) => r.status === 429)!.body.code).toBe('REGISTRATION_LIMIT');
+    expect(db.count('key_accounts')).toBe(10);
+
+    expect((await (await signedRegistration(h, '@elsewhere', { ip: '203.0.113.99' }))()).status).toBe(201);
+    vi.setSystemTime(new Date('2026-11-29T10:00:00.000Z'));
+    expect((await (await signedRegistration(h, '@tomorrow', { ip: '2001:db8:5:6::1' }))()).status).toBe(201);
+  });
+
+  it('does not spend the registration limit on taken handles or on an existing key', async () => {
+    const h = mailEnv(new SqliteD1());
+    const key = await newKey();
+    expect((await (await signedRegistration(h, '@first', { key }))()).status).toBe(201);
+    for (let i = 0; i < 6; i++) {
+      expect((await (await signedRegistration(h, '@first'))()).status).toBe(409);
+      expect((await (await signedRegistration(h, '@first', { key }))()).status).toBe(200);
+    }
+    expect((await (await signedRegistration(h, '@second'))()).status).toBe(201);
+  });
+});
