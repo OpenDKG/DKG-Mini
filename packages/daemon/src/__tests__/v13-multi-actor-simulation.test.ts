@@ -284,9 +284,18 @@ async function runHandoffItem(targetMachine: SimMachine, itemId: string): Promis
   const encodedItemId = encodeURIComponent(itemId);
 
   try {
-    await apiJson<unknown>(targetMachine, `/api/handoffs/${encodedItemId}/run`, {
+    const started = await apiJson<{ run?: HandoffRun }>(targetMachine, `/api/handoffs/${encodedItemId}/run`, {
       method: 'POST',
     });
+    // #9: a handoff from another machine waits for the receiver's approval;
+    // the human on this machine started it by hand, so they approve it too.
+    if (started.run?.status === 'awaiting_approval') {
+      await apiJson<unknown>(
+        targetMachine,
+        `/api/handoffs/${encodeURIComponent(started.run.runId)}/approve`,
+        { method: 'POST' },
+      );
+    }
     return;
   } catch (directError) {
     let runs: HandoffRun[] = [];

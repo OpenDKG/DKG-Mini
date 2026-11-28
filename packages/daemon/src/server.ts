@@ -1299,12 +1299,54 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      // Runner state errors (wrong status, bad workspace root) carry their own HTTP status.
+      const asHandoffHttpError = (err: unknown): never => {
+        const status = (err as { status?: unknown } | null)?.status;
+        if (err instanceof Error && typeof status === 'number') throw new HttpError(status, err.message);
+        throw err;
+      };
+
+      // Receiver-side policy: who may start without approval, where agents may work (#7, #9).
+      if (pathname === '/api/handoffs/policy' && (method === 'GET' || method === 'PUT')) {
+        if (method === 'GET') {
+          sendJson(res, 200, { policy: runnerRef.getPolicy() });
+          return;
+        }
+        const rawBody = await readJsonBody(req);
+        let policy;
+        try {
+          policy = runnerRef.updatePolicy(rawBody);
+        } catch (err) {
+          if (err instanceof z.ZodError) throw err;
+          asHandoffHttpError(err);
+        }
+        sendJson(res, 200, { policy });
+        return;
+      }
+
       const handoffRunMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/run$/);
       if (method === 'POST' && handoffRunMatch) {
         const itemId = decodeURIComponent(handoffRunMatch[1]);
         const item = store.getItemById(itemId);
         if (!item) throw new HttpError(404, `Item ${itemId} not found`);
-        const run = runnerRef.startRun(item);
+        // One active run per handoff and target (#13): a second /run returns the active run with 409.
+        // A handoff for an agent on another machine never runs here (#103).
+        const { run, created, remoteTarget } = runnerRef.startRunDetailed(item);
+        if (remoteTarget) {
+          sendJson(res, 409, {
+            error: `Handoff ${itemId} is addressed to ${run.targetHandle} on another machine; it runs there, not here`,
+            run,
+            remoteTarget: true,
+          });
+          return;
+        }
+        if (!created) {
+          sendJson(res, 409, {
+            error: `Handoff ${itemId} already has an active run ${run.runId} (status=${run.status})`,
+            run,
+          });
+          return;
+        }
         sendJson(res, 202, { run });
         return;
       }
@@ -1312,17 +1354,28 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const approveMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/approve$/);
       if (method === 'POST' && approveMatch) {
         const runId = decodeURIComponent(approveMatch[1]);
-        const run = runnerRef.approveRun(runId);
+        let run;
+        try {
+          run = runnerRef.approveRun(runId);
+        } catch (err) {
+          asHandoffHttpError(err);
+        }
         sendJson(res, 200, { run });
         return;
       }
 
-      const rejectMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/reject$/);
+      const rejectMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/(reject|cancel)$/);
       if (method === 'POST' && rejectMatch) {
         const runId = decodeURIComponent(rejectMatch[1]);
         const rawBody = await readJsonBody(req);
         const parsed = RejectRunSchema.parse(rawBody);
-        const run = runnerRef.rejectRun(runId, parsed.reason);
+        const defaultReason = rejectMatch[2] === 'cancel' ? 'Cancelled by user' : undefined;
+        let run;
+        try {
+          run = runnerRef.rejectRun(runId, parsed.reason ?? defaultReason);
+        } catch (err) {
+          asHandoffHttpError(err);
+        }
         sendJson(res, 200, { run });
         return;
       }
