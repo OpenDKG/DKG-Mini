@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -127,6 +128,11 @@ export function AboutModal({
   const summary = updateStatus?.summary ?? updateStatus?.summaryText;
   const publishedLabel = formatReleaseDate(updateStatus?.publishedAt);
   const checkedLabel = formatCheckedAt(updateStatus?.lastCheckedAt);
+  // "Up to date" only when the last check succeeded and returned a release that is not newer.
+  // A failed check or an empty result must never read as up to date.
+  const latestKnown = updateStatus?.lastCheckSucceeded === true && Boolean(updateStatus.latestVersion);
+  const isUpToDate = latestKnown && !updateStatus?.updateAvailable;
+  const isDismissedUpdate = latestKnown && Boolean(updateStatus?.updateAvailable) && !hasNewRelease;
 
   const handleCheckForUpdates = async () => {
     if (!daemonOnline || checking) return;
@@ -361,11 +367,32 @@ export function AboutModal({
                       </button>
                     </div>
                   </div>
-                ) : (
+                ) : isUpToDate ? (
                   <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-input)] px-2.5 py-2 text-[11px]">
                     <span className="flex items-center gap-1.5 font-medium text-emerald-300">
                       <CheckCircle2 size={13} />
-                      <span>You are up to date (v1.2.0)</span>
+                      <span>You are up to date (v{updateStatus?.currentVersion})</span>
+                    </span>
+                    {checkedLabel && (
+                      <span className="font-mono-axiom text-[9px] text-[var(--text-muted)]">
+                        Checked {checkedLabel}
+                      </span>
+                    )}
+                  </div>
+                ) : isDismissedUpdate ? (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-input)] px-2.5 py-2 text-[11px]">
+                    <span className="font-medium text-slate-300">Update {latestTag} dismissed</span>
+                    {checkedLabel && (
+                      <span className="font-mono-axiom text-[9px] text-[var(--text-muted)]">
+                        Checked {checkedLabel}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-input)] px-2.5 py-2 text-[11px]">
+                    <span className="flex items-center gap-1.5 font-medium text-amber-300">
+                      <AlertCircle size={13} />
+                      <span>Update information is not available</span>
                     </span>
                     {checkedLabel && (
                       <span className="font-mono-axiom text-[9px] text-[var(--text-muted)]">
