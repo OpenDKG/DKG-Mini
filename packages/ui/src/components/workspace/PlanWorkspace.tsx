@@ -44,6 +44,7 @@ import {
   TeamRecipientPicker,
   type TeamRecipientPickerValue,
 } from './TeamRecipientPicker';
+import { PlanCompleteCheck } from './PlanCompleteCheck';
 
 function actorToRecipientRef(actor: ActorIdentity): RecipientRef {
   return {
@@ -471,6 +472,7 @@ export function PlanWorkspace({
             return (
               <div
                 key={item.id}
+                data-item-id={item.id}
                 draggable={!dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
@@ -520,6 +522,10 @@ export function PlanWorkspace({
                           >
                             {completedCount}/{steps.length} · {pct}%
                           </span>
+                          <PlanCompleteCheck
+                            complete={steps.length > 0 && completedCount === steps.length}
+                            color={theme.accentHex}
+                          />
                           {justShared ? (
                             <span className="font-mono-axiom inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
                               <Check size={9} />

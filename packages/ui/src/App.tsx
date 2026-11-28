@@ -108,11 +108,14 @@ import {
   resolveModeTheme,
   saveUiCustomization,
   SPRING_COZY,
+  TAB_ENTER,
+  TAB_EXIT,
 } from './lib/theme';
 import { MotionPausedContext, useDocumentVisible } from './lib/visibility';
 import { dueReminders, nextReminderDelayMs } from './lib/reminders';
 import { isOwnSendEcho, rememberCapped, routePeek } from './lib/notifications';
 import { useStageMotion, type CardRequest } from './lib/useStageMotion';
+import { ModeGlow } from './components/workspace/ModeGlow';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -331,6 +334,20 @@ export function App() {
     reveal: revealCard,
     saved: savedCard,
   });
+
+  // Fetch the lazy screens shortly after start so the first tab switch is not a blank wait.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void import('./components/workspace/StickyWorkspace');
+      void import('./components/workspace/ReminderWorkspace');
+      void import('./components/workspace/PlanWorkspace');
+      void import('./components/workspace/MessageWorkspace');
+      void import('./components/workspace/HandoffWorkspace');
+      void import('./components/workspace/CommandPalette');
+      void import('./components/workspace/DropShelf');
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // Read by the WebSocket handler without re-subscribing when they change.
   const selfActorIdRef = useRef(selfIdentity.actorId);
@@ -2554,8 +2571,8 @@ export function App() {
 
   const inTauri = isTauriRuntime();
 
-  // OpenBot-grade Matte Obsidian interior with mode-reactive outer accent glow
-  const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 38%), #111216`;
+  // Matte obsidian interior; the mode-reactive tint is drawn by <ModeGlow>.
+  const panelSurfaceBackground = '#111216';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -2754,15 +2771,7 @@ export function App() {
                     : `0 24px 64px -15px rgba(0,0,0,0.78), 0 0 42px -10px ${modeTheme.glowRgba}, inset 0 0 0 1px rgba(255,255,255,0.04)`,
                 }}
               >
-                {/* Top specular accent shimmer bar */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-0 right-4 left-4 h-[2px] cozy-morph"
-                  style={{
-                    background: `linear-gradient(90deg, transparent, ${modeTheme.accentHex}, ${modeTheme.secondaryHex}, transparent)`,
-                    boxShadow: `0 0 12px ${modeTheme.accentHex}`,
-                  }}
-                />
+                <ModeGlow activeMode={activeMode} customization={customization} />
 
                 {/* Axiom geometric corner emblems */}
                 <svg
@@ -3345,16 +3354,20 @@ export function App() {
                 )}
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
-                <div ref={modeStageRef} className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
-                  <Suspense fallback={null}>
-                    <AnimatePresence mode="wait">
+                <div
+                  ref={modeStageRef}
+                  className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5"
+                >
+                    <AnimatePresence mode="popLayout">
                       <motion.div
                         key={activeMode}
-                        initial={{ opacity: 0, y: 8 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -6 }}
-                        transition={SPRING_COZY}
+                        data-stage-mode={activeMode}
+                        className="w-full"
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0, transition: TAB_ENTER }}
+                        exit={{ opacity: 0, transition: TAB_EXIT }}
                       >
+                      <Suspense fallback={null}>
                         {activeMode === 'note' && (
                         <NoteWorkspace
                           items={modeItems}
@@ -3480,13 +3493,16 @@ export function App() {
                           onDeleteItem={handleDeleteItem}
                         />
                       )}
+                      </Suspense>
                     </motion.div>
                     </AnimatePresence>
-                  </Suspense>
                 </div>
 
                 {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
-                <div className="relative z-20 flex shrink-0 flex-col gap-1.5 border-t border-white/[0.06] bg-[#111216]/85 px-3 pt-2 pb-3 backdrop-blur-xl">
+                <div
+                  data-composer
+                  className="relative z-20 flex shrink-0 flex-col gap-1.5 border-t border-white/[0.06] bg-[#111216] px-3 pt-2 pb-3"
+                >
                   <ClipboardChip
                     expanded={expanded}
                     activeMode={activeMode}

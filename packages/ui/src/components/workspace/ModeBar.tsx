@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import { WORKSPACE_MODES, type UiCustomization, type WorkspaceMode } from '@dkg-mini/shared';
-import { getIconShapeStyle, resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { getIconShapeStyle, resolveModeTheme, SPRING_TAB } from '../../lib/theme';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { MODE_ICON_MAP } from '../animated-icons';
@@ -25,6 +25,9 @@ export function ModeBar({
 }: ModeBarProps) {
   const [hoveredMode, setHoveredMode] = useState<WorkspaceMode | null>(null);
   const shapeStyle = getIconShapeStyle(customization.iconShape);
+  // <MotionConfig> does not stop shared-layout travel, so drop the shared id: the highlight
+  // then fades in on the chosen tab instead of sliding to it.
+  const reducedMotion = useReducedMotion();
 
   return (
     <nav
@@ -67,8 +70,16 @@ export function ModeBar({
           >
             {active && (
               <motion.span
-                layoutId={variant === 'top' ? 'mode-bar-active-top' : 'mode-bar-active-mobile'}
-                transition={SPRING_COZY}
+                layoutId={
+                  reducedMotion
+                    ? undefined
+                    : variant === 'top'
+                      ? 'mode-bar-active-top'
+                      : 'mode-bar-active-mobile'
+                }
+                initial={reducedMotion ? { opacity: 0 } : false}
+                animate={{ opacity: 1 }}
+                transition={reducedMotion ? { duration: 0.12 } : SPRING_TAB}
                 className="absolute inset-0"
                 style={{
                   ...shapeStyle,

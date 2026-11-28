@@ -15,7 +15,7 @@ import {
 import type { StagedAttachment, UiCustomization, WorkspaceMode } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { openTauriCapturesFolder } from '../../lib/tauri';
-import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { resolveModeTheme, SHELF_ENTER, SHELF_EXIT } from '../../lib/theme';
 import { cn } from '../../lib/cn';
 
 interface QueuedLocalFile {
@@ -279,14 +279,16 @@ export function DropShelf({
   };
 
   return (
+    // A zero-height anchor above the composer: the shelf overlays the content over it, so
+    // opening and closing is transform and opacity only, with no layout work per frame.
+    <div className="relative z-30 -mt-1.5 h-0">
     <motion.div
-      initial={{ opacity: 0, height: 0 }}
-      animate={{ opacity: 1, height: 'auto' }}
-      exit={{ opacity: 0, height: 0 }}
-      transition={SPRING_COZY}
-      className="overflow-hidden rounded-2xl p-2.5 cozy-morph"
+      initial={{ opacity: 0, y: 14 }}
+      animate={{ opacity: 1, y: 0, transition: SHELF_ENTER }}
+      exit={{ opacity: 0, y: 14, transition: SHELF_EXIT }}
+      className="cozy-scroll absolute inset-x-0 bottom-0 max-h-[300px] overflow-y-auto rounded-2xl p-2.5 cozy-morph"
       style={{
-        background: 'rgba(12, 15, 28, 0.92)',
+        background: '#0c0f1c',
         border: `1px solid ${dragOver ? modeTheme.accentHex : `${modeTheme.accentHex}45`}`,
         boxShadow: dragOver ? `0 0 18px ${modeTheme.glowRgba}` : 'none',
       }}
@@ -481,5 +483,6 @@ export function DropShelf({
         </p>
       )}
     </motion.div>
+    </div>
   );
 }
