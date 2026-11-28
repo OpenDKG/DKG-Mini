@@ -320,7 +320,7 @@ public static class DkgWin {
   }
   if (isMac) {
     const swift = path.join(workDir, 'windows.swift');
-    fs.writeFileSync(
+    if (!fs.existsSync(swift)) fs.writeFileSync(
       swift,
       `import CoreGraphics
 let pid = Int(CommandLine.arguments[1])!
@@ -331,12 +331,20 @@ for w in list where (w[kCGWindowOwnerPID as String] as? Int) == pid {
 }
 `,
     );
-    return run('swift', [swift, String(pid)], { timeout: 120_000 }).trim().split('\n').filter(Boolean);
+    const bin = path.join(workDir, 'windows-bin');
+    if (!fs.existsSync(bin)) run('swiftc', ['-O', swift, '-o', bin], { timeout: 300_000 });
+    return run(bin, [String(pid)]).trim().split('\n').filter(Boolean);
   }
   const ids = (args) => {
     try {
-      return run('xdotool', ['search', ...args]).trim().split('\n').filter(Boolean);
-    } catch {
+      return run('xdotool', ['search', ...args], { env: { ...process.env, ...startDisplayOnce() } })
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+    } catch (err) {
+      if (err.status !== 1 || String(err.stderr ?? '').trim()) {
+        notes.push(`xdotool ${args.join(' ')}: ${String(err.stderr ?? err.message).trim()}`);
+      }
       return []; // xdotool exits 1 when nothing matches
     }
   };
@@ -399,6 +407,11 @@ function startDisplay() {
   if (isWin || isMac) return {};
   const display = ':99';
   xvfb = spawn('Xvfb', [display, '-screen', '0', '1280x800x24', '-nolisten', 'tcp'], { stdio: 'ignore' });
+  const socket = `/tmp/.X11-unix/X${display.slice(1)}`;
+  const waitUntil = Date.now() + 5000;
+  while (!fs.existsSync(socket) && Date.now() < waitUntil) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
   // One session bus for every launch, as in a desktop session (single-instance uses D-Bus).
   const [address, pid] = run('dbus-daemon', ['--session', '--fork', '--print-address=1', '--print-pid=1'])
     .trim()
@@ -417,7 +430,10 @@ function launch(exe, label) {
 
 let displayEnv = null;
 function startDisplayOnce() {
-  if (!displayEnv) displayEnv = startDisplay();
+  if (!displayEnv) {
+    displayEnv = startDisplay();
+    Object.assign(process.env, displayEnv);
+  }
   return displayEnv;
 }
 
