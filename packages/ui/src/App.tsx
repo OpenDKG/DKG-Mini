@@ -93,7 +93,7 @@ import {
   stopReminderAlarmLoop,
 } from './lib/sound';
 import {
-  captureTauriScreenPng,
+  captureTauriScreen,
   getTauriWindowAnchorState,
   hideTauriToTray,
   isCursorInsideTauriWindow,
@@ -110,7 +110,6 @@ import {
   setTauriWindowMode,
   snapTauriAfterDrag,
   startTauriWindowDrag,
-  writeTauriClipboardText,
   type DockSide,
 } from './lib/tauri';
 import {
@@ -1210,113 +1209,38 @@ export function App() {
     showBanner('Captures folder available in desktop/daemon runtime.');
   }, [daemonOnline, showBanner]);
 
-  const captureWebDisplayFrame = useCallback(
-    async (region?: { x: number; y: number; width: number; height: number }): Promise<string | null> => {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
-        return null;
-      }
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: false,
-      });
-      try {
-        const video = document.createElement('video');
-        video.srcObject = stream;
-        video.muted = true;
-        await video.play();
-        await new Promise((r) => setTimeout(r, 120));
-
-        const vw = video.videoWidth || window.innerWidth;
-        const vh = video.videoHeight || window.innerHeight;
-        const canvas = document.createElement('canvas');
-
-        if (region && region.width >= 4 && region.height >= 4) {
-          const scaleX = vw / Math.max(1, window.innerWidth);
-          const scaleY = vh / Math.max(1, window.innerHeight);
-          const sx = Math.max(0, Math.round(region.x * scaleX));
-          const sy = Math.max(0, Math.round(region.y * scaleY));
-          const sw = Math.max(1, Math.min(vw - sx, Math.round(region.width * scaleX)));
-          const sh = Math.max(1, Math.min(vh - sy, Math.round(region.height * scaleY)));
-          canvas.width = sw;
-          canvas.height = sh;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
-        } else {
-          canvas.width = vw;
-          canvas.height = vh;
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(video, 0, 0, vw, vh);
-        }
-        const dataUrl = canvas.toDataURL('image/png');
-        return dataUrl.split(',')[1] ?? null;
-      } finally {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-    },
-    [],
-  );
-
-  const persistCapturedAsset = useCallback(
-    async (
-      kind: 'screenshot' | 'recording',
-      mimeType: string,
-      base64Data: string,
-      fileNameHint?: string,
-    ) => {
-      const ext = kind === 'screenshot' ? 'png' : 'webm';
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const name = fileNameHint ?? `dkg-${kind}-${stamp}.${ext}`;
+  const saveScreenshotBlob = useCallback(
+    async (blob: Blob): Promise<void> => {
+      const name = `dkg-screenshot-${captureFileStamp()}.png`;
       if (daemonOnline) {
-        const res = await daemonApi.saveCapture({
+        const res = await uploadCaptureBlob(blob, {
           name,
-          kind,
-          mimeType,
-          base64Data,
-          stageToDropShelf: kind === 'screenshot',
+          kind: 'screenshot',
+          mimeType: 'image/png',
+          stageToDropShelf: true,
         });
         if (res.attachment) {
-          setStagedAttachments((prev) => [
-            res.attachment!,
-            ...prev.filter((a) => a.id !== res.attachment!.id),
-          ]);
+          const att = res.attachment;
+          setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         }
-        void writeTauriClipboardText(res.path);
-        if (kind === 'screenshot') {
-          const opened = await openTauriCapturesFolder(res.path);
-          if (!opened && daemonOnline) {
-            void daemonApi.openCaptures(true).catch(() => {});
-          }
-        }
-        showBanner(`Saved ${res.fileName} to Captures/`);
+        showBanner(`Screenshot saved to Captures: ${res.fileName}`);
         return;
       }
-      const bin = atob(base64Data);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showBanner('Captured media downloaded.');
+      downloadBlob(blob, name);
+      showBanner('Screenshot downloaded.');
     },
     [daemonOnline, showBanner],
   );
 
-  const stageNativeScreenshot = useCallback(
-    (fileName: string, base64Png: string) => {
-      if (!daemonOnline || !base64Png) return;
-      void daemonApi
-        .uploadStaging({
-          name: fileName,
-          mimeType: 'image/png',
-          base64Data: base64Png,
-          exifStripped: false,
-        })
-        .then((att) => {
-          setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+  // The shell already wrote the file into the shared Captures folder; the daemon
+  // only adds a Drop Shelf entry that points at it (no second copy, #60).
+  const registerNativeScreenshot = useCallback(
+    (fileName: string) => {
+      if (!daemonOnline) return;
+      void registerNativeCapture(fileName, true)
+        .then((res) => {
+          const att = res.attachment;
+          if (att) setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         })
         .catch(() => {});
     },
@@ -1332,38 +1256,32 @@ export function App() {
         await new Promise((r) => setTimeout(r, 150));
       }
       if (isTauriRuntime()) {
-        const native = await captureTauriScreenPng();
-        if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
-          void writeTauriClipboardText(native.path);
-          void openTauriCapturesFolder(native.path).then((opened) => {
-            if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
-          });
-          stageNativeScreenshot(native.fileName, native.base64Png);
+        const native = await captureTauriScreen();
+        if (native) {
+          registerNativeScreenshot(native.fileName);
           flashMood('happy', 1500);
           playChimeIfAllowed(playSuccessChime);
-          showBanner(`Screenshot saved: ${native.fileName}`);
+          showBanner(`Screenshot saved to Captures: ${native.fileName}`);
           return;
         }
       }
-      const b64 = await captureWebDisplayFrame();
-      if (!b64) {
+      const blob = await captureDisplayFramePng();
+      if (!blob) {
         showBanner('Screen capture canceled or unavailable.');
         return;
       }
-      await persistCapturedAsset('screenshot', 'image/png', b64);
+      await saveScreenshotBlob(blob);
       flashMood('happy', 1500);
       playChimeIfAllowed(playSuccessChime);
     } catch (err) {
       showBanner(err instanceof Error ? err.message : 'Screenshot failed');
     }
   }, [
-    captureWebDisplayFrame,
-    daemonOnline,
     flashMood,
-    persistCapturedAsset,
     playChimeIfAllowed,
+    registerNativeScreenshot,
+    saveScreenshotBlob,
     showBanner,
-    stageNativeScreenshot,
     windowMode,
   ]);
 
@@ -1445,50 +1363,44 @@ export function App() {
   }, []);
 
   const handleCaptureRegion = useCallback(
-    async (region: { x: number; y: number; width: number; height: number }) => {
-      handleCancelAreaSelection();
-      await new Promise((r) => setTimeout(r, 160));
+    async (region: NormalizedRegion) => {
       try {
         if (isTauriRuntime()) {
-          const native = await captureTauriScreenPng({
-            x: Math.round(region.x),
-            y: Math.round(region.y),
-            width: Math.max(1, Math.round(region.width)),
-            height: Math.max(1, Math.round(region.height)),
-          });
-          if (native && native.base64Png !== 'USE_WEBVIEW_CAPTURE') {
-            void writeTauriClipboardText(native.path);
-            void openTauriCapturesFolder(native.path).then((opened) => {
-              if (!opened && daemonOnline) void daemonApi.openCaptures(true).catch(() => {});
-            });
-            stageNativeScreenshot(native.fileName, native.base64Png);
+          // Capture while the overlay still covers the selected monitor so the
+          // fractions map onto that monitor; the shell hides the window first
+          // and leaves it hidden until the mode is restored below.
+          const native = await captureTauriScreen(region, true);
+          if (native) {
+            handleCancelAreaSelection();
+            registerNativeScreenshot(native.fileName);
             flashMood('happy', 1500);
             playChimeIfAllowed(playSuccessChime);
-            showBanner(`Area screenshot saved: ${native.fileName}`);
+            showBanner(`Area screenshot saved to Captures: ${native.fileName}`);
             return;
           }
         }
-        const b64 = await captureWebDisplayFrame(region);
-        if (!b64) {
+        handleCancelAreaSelection();
+        await new Promise((r) => setTimeout(r, 160));
+        const blob = await captureDisplayFramePng(region);
+        if (!blob) {
           showBanner('Area capture canceled.');
           return;
         }
-        await persistCapturedAsset('screenshot', 'image/png', b64);
+        await saveScreenshotBlob(blob);
         flashMood('happy', 1500);
         playChimeIfAllowed(playSuccessChime);
       } catch (err) {
+        handleCancelAreaSelection();
         showBanner(err instanceof Error ? err.message : 'Area capture failed');
       }
     },
     [
-      captureWebDisplayFrame,
-      daemonOnline,
       flashMood,
       handleCancelAreaSelection,
-      persistCapturedAsset,
       playChimeIfAllowed,
+      registerNativeScreenshot,
+      saveScreenshotBlob,
       showBanner,
-      stageNativeScreenshot,
     ],
   );
 

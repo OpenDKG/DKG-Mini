@@ -31,6 +31,7 @@ import type { WikiPromoteResponse } from '../../lib/api';
 import { openExternalUrl } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
 import { cn } from '../../lib/cn';
+import { normalizeSelection, type CssRect, type NormalizedRegion } from '../../lib/capture';
 import { MiniCalculator } from '../workspace/MiniCalculator';
 
 export type CapturePillMode = 'idle' | 'screenshot' | 'recording';
@@ -258,8 +259,13 @@ interface AreaSelectionOverlayProps {
   open: boolean;
   accentHex: string;
   onCancel: () => void;
-  onCaptureRegion: (region: { x: number; y: number; width: number; height: number }) => void;
+  /** Selection in monitor fractions, measured on this overlay before the window changes size (#61). */
+  onCaptureRegion: (region: NormalizedRegion) => void;
   onCaptureFullScreen: () => void;
+}
+
+function selectionToRegion(rect: CssRect): NormalizedRegion {
+  return normalizeSelection(rect, { width: window.innerWidth, height: window.innerHeight });
 }
 
 export function AreaSelectionOverlay({
@@ -286,7 +292,7 @@ export function AreaSelectionOverlay({
         onCancel();
       } else if (e.key === 'Enter' && rect && rect.width >= 12 && rect.height >= 12) {
         e.preventDefault();
-        onCaptureRegion(rect);
+        onCaptureRegion(selectionToRegion(rect));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -351,7 +357,7 @@ export function AreaSelectionOverlay({
         <button
           type="button"
           disabled={!rect || rect.width < 12 || rect.height < 12}
-          onClick={() => rect && onCaptureRegion(rect)}
+          onClick={() => rect && onCaptureRegion(selectionToRegion(rect))}
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-40"
           style={{ backgroundColor: accentHex }}
         >
