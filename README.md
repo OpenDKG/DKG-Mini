@@ -149,22 +149,17 @@ The first start after an update moves an old `local-vault.key` out of the data f
 
 ---
 
-## External Runtime Storage (`H:\DKG-Mini-Runtime`)
+## Where Data Lives
 
-To keep the Git repository clean and free of multi-gigabyte Rust targets, SQLite databases, and pnpm caches, runtime state and build caches are kept outside the repository on `H:\DKG-Mini-Runtime`:
+The desktop app and its daemon keep all user data in one per-user folder. Installers, upgrades and uninstallers leave it alone.
 
-```text
-H:\DKG-Mini-Runtime\
-├── env.ps1                 # PowerShell environment script (dot-source before cargo/pnpm/node)
-├── data\                   # DKG_MINI_DATA_DIR (SQLite DB, WAL/SHM, staging/, Captures/)
-└── cargo-target\           # CARGO_TARGET_DIR (all Tauri/Rust build artifacts; never in src-tauri/target/)
-```
+| OS | Folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\org.origintrail.dkgmini` |
+| macOS | `~/Library/Application Support/org.origintrail.dkgmini` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/org.origintrail.dkgmini` |
 
-Dot-source the environment before running Cargo or daemon commands on Windows:
-
-```powershell
-. H:\DKG-Mini-Runtime\env.ps1
-```
+It holds `dkg-mini.sqlite` (with WAL/SHM), `Captures/`, `staging/`, `logs/daemon.log`, `window-state.json` and `daemon.json` (pid and port of the running daemon). On first start the app moves an existing `~/.dkg-mini` (or `H:\DKG-Mini-Runtime\data` on Windows) into this folder once; where a move is not possible it copies and leaves the original in place. `DKG_MINI_DATA_DIR` overrides the folder for development. A daemon started on its own with `pnpm dev` still defaults to `~/.dkg-mini`.
 
 ---
 
@@ -175,6 +170,7 @@ Dot-source the environment before running Cargo or daemon commands on Windows:
 - **Node.js `>= 22.13`** (uses built-in `node:sqlite` `DatabaseSync`)
 - **pnpm `>= 10`** (`packageManager: pnpm@11.21.0`)
 - **Rust + Cargo** (for `src-tauri` desktop shell)
+- Users of the desktop installers need none of the above: the installer brings its own daemon runtime.
 - **Optional:** Local OriginTrail DKG V10 node at `http://127.0.0.1:9200`, `opencode serve` at `http://127.0.0.1:4096`, or Ollama at `http://127.0.0.1:11434`
 
 ### 1. Configure Environment
@@ -199,14 +195,19 @@ pnpm dev:ui
 
 ### 3. Desktop Sidecar (Tauri v2)
 
+The installers ship their own daemon: the official Node.js 22 runtime as the `dkg-mini-daemon` sidecar plus a one-file bundle of `packages/daemon`. The app starts it hidden on `127.0.0.1` (port 43110 if free, otherwise another free port, then it keeps that port), shows the pill once `GET /api/health` answers, restarts the daemon with backoff if it exits, and stops it on quit. Only one copy of the app runs at a time. Details: [`docs/DESKTOP_DAEMON.md`](docs/DESKTOP_DAEMON.md).
+
 ```powershell
-. H:\DKG-Mini-Runtime\env.ps1
+# Stage the sidecar (downloads Node 22.23.5 once, checksum-pinned) and run the shell with it:
 pnpm dev:tauri
 
-# Verify Rust shell without creating src-tauri/target/:
+# Use a daemon you started with `pnpm dev` instead of the bundled one:
+$env:DKG_MINI_EXTERNAL_DAEMON_URL = "http://127.0.0.1:43110"; pnpm dev:tauri
+
+# Check the Rust shell (stages the sidecar first, which tauri-build requires):
 pnpm tauri:check
 
-# Build native installer (.msi / .exe / .AppImage / .deb / .dmg):
+# Build native installers (.msi / .exe / .AppImage / .deb / .rpm / .dmg):
 pnpm tauri:build
 ```
 

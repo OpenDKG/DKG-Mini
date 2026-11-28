@@ -1,3 +1,5 @@
+mod daemon;
+mod paths;
 mod platform;
 
 use std::path::PathBuf;
@@ -106,28 +108,11 @@ impl Default for AppState {
     }
 }
 
+/// The shared data directory (see `paths`). Resolved in `setup` before any window state is read.
 fn resolve_data_dir() -> PathBuf {
-    if let Ok(data_dir) = std::env::var("DKG_MINI_DATA_DIR") {
-        let trimmed = data_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        PathBuf::from(r"H:\DKG-Mini-Runtime\data")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join(".dkg-mini");
-            }
-        }
-        std::env::temp_dir().join("dkg-mini")
-    }
+    paths::resolved()
+        .or_else(paths::env_override)
+        .unwrap_or_else(|| std::env::temp_dir().join("dkg-mini"))
 }
 
 fn window_state_path() -> PathBuf {
@@ -1122,6 +1107,25 @@ fn read_clipboard_text(app: tauri::AppHandle) -> Result<String, String> {
         .map_err(|e| format!("Failed to read clipboard text: {e}"))
 }
 
+/// `{ url, token }` of the bundled daemon once it is healthy (waits up to 20 s).
+#[tauri::command]
+async fn daemon_connection(
+    supervisor: tauri::State<'_, daemon::Supervisor>,
+) -> Result<daemon::Connection, String> {
+    let supervisor = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        supervisor.wait_connection(std::time::Duration::from_secs(20))
+    })
+    .await
+    .map_err(|e| format!("daemon_unavailable: {e}"))?
+}
+
+/// Current daemon lifecycle state (`starting`, `running`, `restarting`, `failed`, `stopped`).
+#[tauri::command]
+fn daemon_status(supervisor: tauri::State<'_, daemon::Supervisor>) -> daemon::Status {
+    supervisor.status()
+}
+
 /// Writes plain text directly to the OS clipboard via `tauri-plugin-clipboard-manager`.
 #[tauri::command]
 fn write_clipboard_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
@@ -1431,7 +1435,15 @@ pub fn run() {
     let fallback_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
 
     tauri::Builder::default()
+        // Must be the first plugin: a second launch focuses this instance and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .manage(AppState::default())
+        .manage(daemon::Supervisor::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
@@ -1446,6 +1458,8 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            daemon_connection,
+            daemon_status,
             open_external_url,
             set_panel_expanded,
             set_window_mode,
@@ -1466,6 +1480,11 @@ pub fn run() {
             notify_user
         ])
         .setup(move |app| {
+            // One data dir for shell and daemon (migrates old locations once), then the daemon.
+            let data_dir = paths::data_dir(app.handle());
+            app.state::<daemon::Supervisor>()
+                .start(app.handle(), data_dir);
+
             // Restore persisted dock side, snap state, and Y anchor ratio for the initial pill.
             let persisted = load_persisted_window_state();
             {
@@ -1483,21 +1502,33 @@ pub fn run() {
                     *pos_guard = persisted.custom_pos;
                 };
             }
-            if let Some(main_win) = app.get_webview_window("main") {
-                let state = app.state::<AppState>();
-                let _ = apply_window_geometry(
-                    &main_win,
-                    "pill",
-                    DockPlacement {
-                        side: &persisted.dock_side,
-                        snapped: persisted.snapped,
-                        anchor_y_ratio: persisted.anchor_y_ratio,
-                        custom_pos: persisted.custom_pos,
-                    },
-                    (PILL_WIDTH, PILL_HEIGHT),
-                    Some(&state),
-                );
-            }
+            // Show the pill once the daemon is healthy (or after 15 s, so a broken daemon
+            // still gets a visible app that can report it).
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = handle
+                    .state::<daemon::Supervisor>()
+                    .wait_connection(std::time::Duration::from_secs(15));
+                if let Some(main_win) = handle.get_webview_window("main") {
+                    let state = handle.state::<AppState>();
+                    if let Err(err) = apply_window_geometry(
+                        &main_win,
+                        "pill",
+                        DockPlacement {
+                            side: &persisted.dock_side,
+                            snapped: persisted.snapped,
+                            anchor_y_ratio: persisted.anchor_y_ratio,
+                            custom_pos: persisted.custom_pos,
+                        },
+                        (PILL_WIDTH, PILL_HEIGHT),
+                        Some(&state),
+                    ) {
+                        eprintln!("[dkg-mini] initial pill placement failed: {err}");
+                    }
+                    // The window starts hidden; never leave it that way because placement failed.
+                    let _ = main_win.show();
+                }
+            });
 
             // Register global shortcut: Alt+Space, falling back to Ctrl+Shift+Space.
             if app.global_shortcut().register(primary_shortcut).is_err() {
@@ -1565,7 +1596,9 @@ pub fn run() {
                     "hide" => set_mode_from_shell(app, "hidden"),
                     "dock_right" => dock_from_tray(app, "right"),
                     "dock_left" => dock_from_tray(app, "left"),
-                    "open_captures" => match open_captures_folder(None) {
+                    "open_captures" => match open_captures_folder(Some(
+                        paths::captures_dir(app).to_string_lossy().into_owned(),
+                    )) {
                         Ok(path) => {
                             let _ = app.emit("open-captures", path);
                         }
@@ -1656,8 +1689,14 @@ pub fn run() {
                 });
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running DKG Mini Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building DKG Mini Tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Stop the daemon before the process ends, so nothing is orphaned.
+                app.state::<daemon::Supervisor>().stop();
+            }
+        });
 }
 
 #[cfg(test)]

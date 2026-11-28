@@ -247,11 +247,15 @@ When running inside the Tauri v2 desktop shell (`'__TAURI_INTERNALS__' in window
 | `get_window_position` | `() => Promise<[number, number]>` | Returns current physical outer window coordinates `(x, y)` |
 | `hide_to_tray` | `() => Promise<void>` | Hides the window to the system tray and emits `window-mode-changed` `"hidden"` |
 | `read_clipboard_text` | `() => Promise<string>` | Reads plain text from the OS clipboard via `tauri-plugin-clipboard-manager` |
-| `open_captures_folder` | `(path?: string) => Promise<string>` | Creates and opens the Captures directory (`path`, `DKG_MINI_DATA_DIR/Captures`, or `H:\DKG-Mini-Runtime\data\Captures`) via `platform::open_folder` |
+| `open_captures_folder` | `(path?: string) => Promise<string>` | Creates and opens the Captures directory (`path` or `<data_dir>/Captures` in the OS app-data folder) via `platform::open_folder` |
+| `daemon_connection` | `() => Promise<{ url: string; token: string }>` | Waits for the bundled daemon to report healthy (up to 20 s) and returns its loopback URL and per-install token |
+| `daemon_status` | `() => Promise<{ state: string; ... }>` | Returns current daemon lifecycle state (`starting`, `running`, `restarting`, `failed`, `stopped`) |
 | `notify_user` | `(title: string, body: string) => Promise<void>` | Displays a native OS desktop notification and emits `notify-user` |
 
 ### Emitted Tauri Events
 
+- `daemon://status`: Emitted on every daemon lifecycle transition (`starting`, `running`, `restarting`, `failed`, `stopped`).
+- `daemon://connection`: Emitted with `{ url, token }` whenever the daemon starts or restarts healthy.
 - `toggle-panel`: Emitted when `Alt+Space` (fallback `Ctrl+Shift+Space`) is pressed or the tray *Show / Toggle Pocket Bot* / tray icon is clicked while visible.
 - `window-mode-changed`: Emitted with `'expanded' | 'pill' | 'micro' | 'hidden'` on tray mode switches, `hide_to_tray`, or restoring from `'hidden'` / `'micro'`.
 - `dock-side-changed`: Emitted with `'right'` or `'left'` when changed from the system tray menu.
