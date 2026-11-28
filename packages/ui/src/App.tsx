@@ -110,6 +110,7 @@ import {
   SPRING_COZY,
 } from './lib/theme';
 import { mergeRun, mergeRunList } from './lib/runState';
+import { ConnectionNotice } from './components/workspace/ConnectionNotice';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -233,6 +234,9 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
+  // Whether saved data has been read at all; an empty list means nothing until it has (#152).
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable'>('loading');
+  const [reconnecting, setReconnecting] = useState(false);
   const [wsNonce, setWsNonce] = useState(0);
 
   // v0.2 states: DropShelf, Smart Clipboard, Voice, Peek Notifications, Context Menu, Drag
@@ -641,10 +645,22 @@ export function App() {
       setLogsByRun((prev) => ({ ...normalizedLogs, ...prev }));
       if (fetchedDkg) setDkgStatus(fetchedDkg);
       if (fetchedServicesHealth) setServicesHealth(fetchedServicesHealth);
+      setLoadState('ready');
     } catch {
       setDaemonOnline(false);
+      setLoadState((prev) => (prev === 'ready' ? 'ready' : 'unreachable'));
     }
   }, []);
+
+  const handleRetryConnection = useCallback(async () => {
+    setReconnecting(true);
+    try {
+      await refreshAll();
+      setWsNonce((n) => n + 1);
+    } finally {
+      setReconnecting(false);
+    }
+  }, [refreshAll]);
 
   useEffect(() => {
     if (!daemonOnline) {
@@ -3300,6 +3316,21 @@ export function App() {
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
                 <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+                  {loadState === 'ready' && !daemonOnline && (
+                    <ConnectionNotice
+                      state="stale"
+                      retrying={reconnecting}
+                      onRetry={() => void handleRetryConnection()}
+                    />
+                  )}
+                  {loadState !== 'ready' ? (
+                    // No "nothing here yet" screen before the saved items have been read.
+                    <ConnectionNotice
+                      state={loadState}
+                      retrying={reconnecting}
+                      onRetry={() => void handleRetryConnection()}
+                    />
+                  ) : (
                   <Suspense fallback={null}>
                     <AnimatePresence mode="wait">
                       <motion.div
@@ -3440,6 +3471,7 @@ export function App() {
                     </motion.div>
                     </AnimatePresence>
                   </Suspense>
+                  )}
                 </div>
 
                 {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
