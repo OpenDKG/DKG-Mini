@@ -68,6 +68,17 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { connectDaemonWs, daemonApi, type UpdateStatusResponse, type WikiPromoteResponse } from './lib/api';
+import {
+  captureDisplayFramePng,
+  captureFileStamp,
+  createRecordingSink,
+  downloadBlob,
+  registerNativeCapture,
+  uploadCaptureBlob,
+  type NormalizedRegion,
+  type RecordingSink,
+  type RecordingSinkResult,
+} from './lib/capture';
 import { cn } from './lib/cn';
 import {
   isSoundMuted,
@@ -156,21 +167,6 @@ const SettingsModal = lazy(() =>
 const AboutModal = lazy(() =>
   import('./components/workspace/AboutModal').then((m) => ({ default: m.AboutModal })),
 );
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => {
-      reject(reader.error ?? new Error('Failed to read recording blob'));
-    };
-    reader.readAsDataURL(blob);
-  });
-}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -293,7 +289,7 @@ export function App() {
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recChunksRef = useRef<Blob[]>([]);
+  const recordingSinkRef = useRef<RecordingSink | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
   const lastTauriDockSideRef = useRef<DockSide>(dockSide);
@@ -1421,7 +1417,9 @@ export function App() {
     mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
     mediaStreamRef.current = null;
     mediaRecorderRef.current = null;
-    recChunksRef.current = [];
+    const orphanSink = recordingSinkRef.current;
+    recordingSinkRef.current = null;
+    if (orphanSink) void orphanSink.finish({ partial: true });
     setCapturePillMode('idle');
     setRecordingPaused(false);
     void restoreRecordingPrevMode();
@@ -1588,9 +1586,26 @@ export function App() {
         : { videoBitsPerSecond: 2_500_000 };
 
       const recorder = new MediaRecorder(activeStream, recorderOptions);
+      const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
+      // Chunks go to the daemon as they arrive (#57); at most
+      // MAX_PENDING_RECORDING_BYTES of unsaved video is kept in the webview.
+      const sink = await createRecordingSink(daemonOnline, {
+        name: `dkg-recording-${captureFileStamp()}.webm`,
+        mimeType: finalMimeType,
+        onOverLimit: (reason) => {
+          showBanner(
+            reason === 'local'
+              ? 'Recording stopped: memory limit reached without the daemon. Saving what was recorded.'
+              : 'Recording stopped: the daemon is not accepting data. Saving what was recorded.',
+            'warning',
+          );
+          handleStopScreenRecording();
+        },
+        onWarning: (message) => showBanner(message, 'warning'),
+      });
       mediaStreamRef.current = activeStream;
       mediaRecorderRef.current = recorder;
-      recChunksRef.current = [];
+      recordingSinkRef.current = sink;
       setRecordingDurationSec(0);
       setRecordingPaused(false);
 
@@ -1609,9 +1624,7 @@ export function App() {
       }, 1000);
 
       recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          recChunksRef.current.push(ev.data);
-        }
+        if (ev.data && ev.data.size > 0) sink.push(ev.data);
       };
 
       let endedTriggered = false;
@@ -1623,64 +1636,78 @@ export function App() {
         });
       });
 
-      recorder.onerror = () => {
+      const finishRecording = (partial: boolean) => {
         if (recTimerRef.current) {
           clearInterval(recTimerRef.current);
           recTimerRef.current = null;
         }
         activeStream.getTracks().forEach((t) => t.stop());
-        recChunksRef.current = [];
         mediaRecorderRef.current = null;
         mediaStreamRef.current = null;
+        if (recordingSinkRef.current === sink) recordingSinkRef.current = null;
         setCapturePillMode('idle');
         setRecordingPaused(false);
         void restoreRecordingPrevMode();
-        flashMood('error', 2000);
-        playChimeIfAllowed(playErrorChime);
-        showBanner('Screen recorder encountered a media encoding error.');
-      };
-
-      recorder.onstop = () => {
-        if (recTimerRef.current) {
-          clearInterval(recTimerRef.current);
-          recTimerRef.current = null;
-        }
-        activeStream.getTracks().forEach((t) => t.stop());
-        const chunks = recChunksRef.current;
-        recChunksRef.current = [];
-        const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
-        mediaRecorderRef.current = null;
-        mediaStreamRef.current = null;
-        setCapturePillMode('idle');
-        setRecordingPaused(false);
-        void restoreRecordingPrevMode();
-
-        if (chunks.length === 0) {
-          showBanner('Recording was empty - keep recording for at least 1 second.');
-          return;
-        }
-
-        void (async () => {
-          try {
-            const blob = new Blob(chunks, { type: finalMimeType });
-            const b64 = await blobToBase64(blob);
-            if (!b64) {
-              showBanner('Recording produced empty video data.');
-              return;
-            }
-            await persistCapturedAsset('recording', finalMimeType, b64);
-            flashMood('happy', 1600);
-            playChimeIfAllowed(playSuccessChime);
-          } catch (saveErr) {
+        void sink
+          .finish({ partial })
+          .then((result) => reportRecordingResult(result, partial))
+          .catch((saveErr) => {
             flashMood('error', 2000);
             playChimeIfAllowed(playErrorChime);
             showBanner(
-              saveErr instanceof Error
-                ? `Save recording failed: ${saveErr.message}`
-                : 'Save recording failed',
+              saveErr instanceof Error ? `Save recording failed: ${saveErr.message}` : 'Save recording failed',
+              'warning',
             );
+          });
+      };
+
+      const reportRecordingResult = (result: RecordingSinkResult, partial: boolean) => {
+        switch (result.kind) {
+          case 'saved': {
+            const recovered = result.recovered.length
+              ? ` Also recovered: ${result.recovered.join(', ')}.`
+              : '';
+            showBanner(
+              `${partial ? 'Recording ended on an error; saved what was recorded' : 'Recording saved'} to Captures: ${result.capture.fileName}.${recovered}`,
+              partial ? 'warning' : 'default',
+            );
+            if (partial) {
+              flashMood('error', 2000);
+              playChimeIfAllowed(playErrorChime);
+            } else {
+              flashMood('happy', 1600);
+              playChimeIfAllowed(playSuccessChime);
+            }
+            return;
           }
-        })();
+          case 'partial-local':
+            showBanner(
+              `${result.capture ? `Recording partly saved to Captures: ${result.capture.fileName}.` : 'Recording partly saved by the daemon.'} The unsaved end was downloaded as ${result.localFileName}.`,
+              'warning',
+            );
+            return;
+          case 'downloaded':
+            showBanner(`Recording downloaded as ${result.localFileName}.`);
+            return;
+          case 'kept-by-daemon':
+            showBanner(
+              'Recording data is on disk; the daemon finishes saving it as a "-recovered" file on its next start.',
+              'warning',
+            );
+            return;
+          case 'empty':
+            showBanner('Recording was empty - keep recording for at least 1 second.');
+            return;
+        }
+      };
+
+      recorder.onerror = () => {
+        showBanner('Screen recorder encountered a media encoding error.', 'warning');
+        finishRecording(true);
+      };
+
+      recorder.onstop = () => {
+        finishRecording(false);
       };
 
       recorder.start(1000);
@@ -1690,7 +1717,9 @@ export function App() {
         clearInterval(recTimerRef.current);
         recTimerRef.current = null;
       }
-      recChunksRef.current = [];
+      const startedSink = recordingSinkRef.current;
+      recordingSinkRef.current = null;
+      if (startedSink) void startedSink.finish({ partial: true });
       mediaRecorderRef.current = null;
       mediaStreamRef.current = null;
       setCapturePillMode('idle');
@@ -1715,8 +1744,8 @@ export function App() {
     closeTransientMenus,
     dockSide,
     flashMood,
+    daemonOnline,
     handleStopScreenRecording,
-    persistCapturedAsset,
     playChimeIfAllowed,
     restoreRecordingPrevMode,
     showBanner,

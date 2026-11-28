@@ -245,7 +245,7 @@ export function buildWsUrl(): string {
   return `${proto}//${window.location.host}/ws${query}`;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getConfiguredBearerToken();
   const headers = new Headers(init?.headers);
   if (!headers.has('Content-Type') && init?.body) {
