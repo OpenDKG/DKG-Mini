@@ -6,6 +6,27 @@
 //   * fetch / WebSocket: add `Authorization: Bearer <that token>` for remembered daemons when the
 //     test did not set an Authorization header itself. Other URLs pass through untouched.
 // Tests about authentication keep using the global fetch so nothing is added behind their back.
+//
+// Moving an existing HTTP test over (a test that now fails with 401 after #6):
+//
+//   import { createDaemonApp, fetch, WebSocket } from './helpers/authed-daemon.js';
+//   const app = createDaemonApp({ config, dataDir, startSchedulers: false, uiDir: null });
+//   const { port } = await app.listen();            // remembers this origin's token
+//   await fetch(`http://127.0.0.1:${port}/api/items`); // Authorization added for you
+//
+// JSON bodies need `Content-Type: application/json` (#4: other types get 415 from readJsonBody).
+// Binary routes must not go through readJsonBody; they read the stream themselves, and the
+// helper adds only the header, so a binary body works unchanged:
+//
+//   await fetch(`${base}/api/captures/uploads/${id}?offset=0`, {
+//     method: 'PUT',
+//     headers: { 'Content-Type': 'application/octet-stream' },
+//     body: new Uint8Array(chunk),
+//   });
+//
+// To call as someone else (a paired device, an MCP agent, nobody), set `Authorization`
+// yourself; the helper never overrides it. WebSocket: `new WebSocket(url)` from here sends the
+// header on the upgrade.
 
 import { createDaemonApp as realCreateDaemonApp, type CreateDaemonAppOptions, type DaemonApp } from '../../server.js';
 
