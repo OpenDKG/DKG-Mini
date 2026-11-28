@@ -620,7 +620,13 @@ export class AgentRunner {
       throw new Error(`Workspace item ${run.itemId} not found`);
     }
     const handoff = buildHandoffFromItem(item, this.store);
-    if (this.remoteTargetOf(handoff)) {
+    if (
+      this.remoteTargetOf({
+        ...handoff,
+        targetHandle: run.targetHandle,
+        ...(run.targetActorId ? { targetActorId: run.targetActorId } : {}),
+      })
+    ) {
       throw new HandoffStateError(`Handoff run ${runId} is addressed to an agent on another machine and cannot run here`);
     }
     const internals = this.store.getHandoffRunInternals(runId);
