@@ -1791,22 +1791,12 @@ export function App() {
           showBanner('Nothing deleted. Name a target, e.g. /clear @handle or /clear all');
           break;
         }
-        // Count what would go, using the same match rules as the daemon's clear.
-        const pending = items.filter(
-          (i) =>
-            (i.mode === 'message' || i.mode === 'handoff') &&
-            (target === 'all' ||
-              i.recipient?.handle === target ||
-              i.recipient?.actorId === target ||
-              i.senderHandle === target ||
-              i.senderId === target),
-        ).length;
-        if (pending === 0) {
-          showBanner(`Nothing to clear for ${target}`);
-          break;
-        }
+        // The count shown before deleting can be wrong: the UI holds only part of the history, and the
+        // daemon matches more (case, recipients, handoffs). So the prompt names the target and says
+        // plainly what goes, without a number (#101 review, S5). The daemon's count is shown afterwards.
+        const scope = target === 'all' ? 'all chat and handoff history' : `all chats and handoffs involving ${target}`;
         const confirmed = window.confirm(
-          `Delete ${pending} chat and handoff item(s) for ${target}? This cannot be undone.`,
+          `Delete ${scope}? This includes items not shown on screen and cannot be undone.`,
         );
         if (!confirmed) {
           showBanner('Clear cancelled. Nothing deleted.');
