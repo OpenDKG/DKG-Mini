@@ -140,6 +140,7 @@ import {
 } from './lib/saveMessages';
 import { ClipboardAiReview } from './components/workspace/ClipboardAiReview';
 import { ConnectionNotice } from './components/workspace/ConnectionNotice';
+import type { QueuedLocalFile } from './components/workspace/DropShelf';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -266,6 +267,8 @@ export function App() {
   // Whether saved data has been read at all; an empty list means nothing until it has (#152).
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable'>('loading');
   const [reconnecting, setReconnecting] = useState(false);
+  // Files picked in the Drop Shelf and not attached yet. Kept here so Send can see them (#145).
+  const [shelfQueue, setShelfQueue] = useState<QueuedLocalFile[]>([]);
   const [clipboardAi, setClipboardAi] = useState<ClipboardAiState | null>(null);
   const [clipboardSaving, setClipboardSaving] = useState(false);
   const pendingSaves = usePendingSaves();
@@ -3638,6 +3641,8 @@ export function App() {
                           customization={customization}
                           stagedAttachments={stagedAttachments}
                           attachedIds={attachedIds}
+                          queue={shelfQueue}
+                          onQueueChange={setShelfQueue}
                           incomingFiles={incomingDropFiles}
                           onClearIncomingFiles={() => setIncomingDropFiles([])}
                           onStagedChange={setStagedAttachments}
@@ -3674,6 +3679,8 @@ export function App() {
                       setAttachedIds((prev) => prev.filter((x) => x !== id));
                     }}
                     saveNotice={composerSaveNotice}
+                    unattachedFileCount={shelfQueue.length}
+                    onShowDropShelf={() => setDropShelfOpen(true)}
                     onToggleVoiceTts={() =>
                       updateCustomization({
                         ...customization,

@@ -111,6 +111,9 @@ interface MagicInputProps {
   onSubmit: (text: string) => Promise<void>;
   /** The state of a save that is running, waiting or just confirmed. */
   saveNotice?: ComposerNotice | null;
+  /** Files waiting in the Drop Shelf that are not attached yet (#145). */
+  unattachedFileCount?: number;
+  onShowDropShelf?: () => void;
 }
 
 const VISIBILITY_OPTIONS: Array<{
@@ -160,8 +163,11 @@ export function MagicInput({
   onTypingChange,
   onSubmit,
   saveNotice,
+  unattachedFileCount = 0,
+  onShowDropShelf,
 }: MagicInputProps) {
   const [text, setText] = usePersistedDraft(COMPOSER_TEXT_DRAFT, '');
+  const [sendHeldForFiles, setSendHeldForFiles] = useState(false);
   const [focused, setFocused] = useState(false);
   const [recipientMenuOpen, setRecipientMenuOpen] = useState(false);
   const [visibilityMenuOpen, setVisibilityMenuOpen] = useState(false);
@@ -398,7 +404,11 @@ export function MagicInput({
     }
   };
 
-  const handleSend = async () => {
+  useEffect(() => {
+    if (unattachedFileCount === 0) setSendHeldForFiles(false);
+  }, [unattachedFileCount]);
+
+  const handleSend = async (withoutShelfFiles = false) => {
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
 
@@ -409,6 +419,12 @@ export function MagicInput({
       speakIfEnabled(microToolResult.title);
       return;
     }
+
+    if (unattachedFileCount > 0 && !withoutShelfFiles) {
+      setSendHeldForFiles(true);
+      return;
+    }
+    setSendHeldForFiles(false);
 
     // The text stays here. It is cleared when the save is confirmed (#137, #99).
     onTypingChange(false);
@@ -854,6 +870,45 @@ export function MagicInput({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {unattachedFileCount > 0 && (
+        <div
+          data-testid="composer-unattached-files"
+          role={sendHeldForFiles ? 'alert' : 'status'}
+          className={cn(
+            'mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5',
+            sendHeldForFiles
+              ? 'border-amber-400/70 bg-amber-400/20'
+              : 'border-amber-400/35 bg-amber-500/10',
+          )}
+        >
+          <p className="min-w-0 text-[10px] font-semibold leading-snug text-amber-200">
+            {sendHeldForFiles ? 'Not sent: ' : ''}
+            {unattachedFileCount} file{unattachedFileCount === 1 ? ' is' : 's are'} not attached yet.
+            Press “Stage” in the Drop Shelf to attach {unattachedFileCount === 1 ? 'it' : 'them'}.
+          </p>
+          <div className="flex shrink-0 items-center gap-1">
+            {!dropShelfOpen && onShowDropShelf && (
+              <button
+                type="button"
+                onClick={onShowDropShelf}
+                className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white"
+              >
+                Show Drop Shelf
+              </button>
+            )}
+            {sendHeldForFiles && (
+              <button
+                type="button"
+                onClick={() => void handleSend(true)}
+                className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white"
+              >
+                Send without {unattachedFileCount === 1 ? 'it' : 'them'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Whether the text below is saved */}
       <div aria-live="polite">
