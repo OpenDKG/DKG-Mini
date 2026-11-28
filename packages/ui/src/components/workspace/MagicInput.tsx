@@ -859,6 +859,7 @@ export function MagicInput({
               mode={activeMode}
               daemonOnline={daemonOnline}
               compact={false}
+              defaultOpen={aiPanelOpen}
               triggerLabel="Magic AI Assist"
               placeholder="Ask AI to draft, polish, shorten, expand, or translate…"
               currentBody={text}
@@ -988,8 +989,8 @@ export function MagicInput({
       )}
 
       {/* Bottom toolbar: + DropShelf + Recipient + DKG Layer + Voice + Crisp White Send */}
-      <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/[0.08] pt-2">
-        <div className="relative flex min-w-0 items-center gap-1">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 gap-y-1.5 border-t border-white/[0.08] pt-2">
+        <div className="relative flex min-w-0 flex-1 flex-wrap items-center gap-1">
           {/* Clean + DropShelf trigger */}
           <button
             type="button"

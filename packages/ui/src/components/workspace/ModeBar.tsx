@@ -65,7 +65,6 @@ export function ModeBar({
                 ? 'text-white'
                 : 'text-slate-400 hover:text-slate-100',
             )}
-            style={shapeStyle}
             title={`${theme.label} — ${theme.description}`}
           >
             {active && (

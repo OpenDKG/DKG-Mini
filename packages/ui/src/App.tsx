@@ -715,6 +715,7 @@ export function App() {
         setPaletteOpen(false);
         setSettingsOpen(false);
         setIdentityOpen(false);
+        setDropShelfOpen(false);
         setContextMenu((m) => (m.open ? { ...m, open: false } : m));
       }
     };
@@ -1140,6 +1141,11 @@ export function App() {
       ) {
         return;
       }
+      // Leaving the screenshot pill restores the regular pill; an active recording pill stays.
+      if (targetMode === 'pill' && capturePillMode === 'screenshot') {
+        setCapturePillMode('idle');
+        if (isTauriRuntime()) void setTauriPillSize(76, 128);
+      }
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = false;
       closeTransientMenus();
@@ -1169,6 +1175,7 @@ export function App() {
       }, 175);
     },
     [
+      capturePillMode,
       clearLeaveCollapseTimer,
       closeTransientMenus,
       expanded,
@@ -1447,6 +1454,7 @@ export function App() {
           setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         }
         showBanner(`Screenshot saved to Captures: ${res.fileName}`);
+        if (isTauriRuntime()) void openTauriCapturesFolder(res.fileName);
         return;
       }
       downloadBlob(blob, name);
@@ -1485,6 +1493,7 @@ export function App() {
           flashMood('happy', 1500);
           playChimeIfAllowed(playSuccessChime);
           showBanner(`Screenshot saved to Captures: ${native.fileName}`);
+          void openTauriCapturesFolder(native.fileName);
           return;
         }
       }
@@ -1599,6 +1608,7 @@ export function App() {
             flashMood('happy', 1500);
             playChimeIfAllowed(playSuccessChime);
             showBanner(`Area screenshot saved to Captures: ${native.fileName}`);
+            void openTauriCapturesFolder(native.fileName);
             return;
           }
         }
@@ -2862,6 +2872,7 @@ export function App() {
         )}
       >
         <div
+          className={isFullScreenMobile ? 'h-full w-full min-w-0' : undefined}
           style={
             !inTauri && !isFullScreenMobile
               ? { transform: `translate(${previewOffset.x}px, ${previewOffset.y}px)` }
@@ -2940,6 +2951,7 @@ export function App() {
                       handleStopScreenRecording();
                     }
                     setCapturePillMode('idle');
+                    if (isTauriRuntime()) void setTauriPillSize(76, 128);
                   }}
                   onExpand={expandPanel}
                   onDragExpand={(files) => {
@@ -3051,14 +3063,18 @@ export function App() {
                   onStartScreenRecording={() => void handleStartScreenRecording()}
                   onStopScreenRecording={handleStopScreenRecording}
                   onToggleScreenshotPill={() => {
-                    const nextMode = capturePillMode === 'screenshot' ? 'idle' : 'screenshot';
-                    void setTauriPillSize(
-                      nextMode === 'screenshot' ? 148 : 76,
-                      nextMode === 'screenshot' ? 168 : 128,
-                    ).then(() => {
+                    const nextMode: CapturePillMode = capturePillMode === 'screenshot' ? 'idle' : 'screenshot';
+                    const w = nextMode === 'screenshot' ? 148 : 76;
+                    const h = nextMode === 'screenshot' ? 168 : 128;
+                    if (isTauriRuntime()) {
+                      void setTauriPillSize(w, h).then(() => {
+                        setCapturePillMode(nextMode);
+                        setWindowMode('pill');
+                      });
+                    } else {
                       setCapturePillMode(nextMode);
                       setWindowMode('pill');
-                    });
+                    }
                   }}
                   onOpenCapturesFolder={() => void handleOpenCaptures()}
                   onOpenSettings={() => setSettingsOpen(true)}
@@ -3178,7 +3194,7 @@ export function App() {
                         onClick={collapseToPill}
                         aria-label="Restore normal edge pill"
                         title="Restore Normal Edge Pill"
-                        className="font-mono-axiom inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-bold text-slate-950 shadow-sm transition hover:opacity-95"
+                        className="font-mono-axiom inline-flex h-6 cursor-pointer items-center gap-0.5 rounded-full px-1.5 text-[9px] font-bold text-slate-950 shadow-sm transition hover:opacity-95"
                         style={{
                           background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
                           boxShadow: `0 0 14px -2px ${modeTheme.glowRgba}`,

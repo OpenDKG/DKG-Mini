@@ -114,9 +114,6 @@ export function CommandPalette({
   );
   const matchingItems = allMatchingItems.slice(0, MAX_ITEM_RESULTS);
   const hiddenItemCount = allMatchingItems.length - matchingItems.length;
-  const noMatches =
-    q !== '' && matchingModes.length + matchingActors.length + matchingItems.length === 0;
-
   const selectActor = (actor: ActorIdentity) => {
     onSelectRecipient(
       {
@@ -189,6 +186,14 @@ export function CommandPalette({
     },
   ];
 
+  const matchingQuickActions = quickActions.filter(
+    (a) => !q || a.label.toLowerCase().includes(q) || a.id.toLowerCase().includes(q),
+  );
+  const visibleQuickActions = matchingQuickActions.length > 0 ? matchingQuickActions : quickActions;
+  const noMatches =
+    q !== '' &&
+    matchingModes.length + matchingActors.length + matchingItems.length + matchingQuickActions.length === 0;
+
   // One flat list, in on-screen order, drives the keyboard highlight.
   const actions: Array<() => void> = [
     ...matchingModes.map((m) => () => {
@@ -200,7 +205,7 @@ export function CommandPalette({
       onSelectItem(item);
       onClose();
     }),
-    ...quickActions.map((a) => a.run),
+    ...visibleQuickActions.map((a) => a.run),
   ];
   const actorStart = matchingModes.length;
   const itemStart = actorStart + matchingActors.length;
@@ -426,7 +431,7 @@ export function CommandPalette({
               Quick Actions
             </div>
             <div className="grid grid-cols-2 gap-1.5">
-              {quickActions.map((action, index) => (
+              {visibleQuickActions.map((action, index) => (
                 <button
                   key={action.id}
                   type="button"

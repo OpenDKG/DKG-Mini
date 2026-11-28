@@ -73,6 +73,8 @@ export function EdgePill({
     lastY: 0,
     didDrag: false,
   });
+  const prevCaptureModeRef = useRef<CapturePillMode>(capturePillMode);
+  const suppressHoverUntilRef = useRef<number>(0);
 
   const modeTheme = resolveModeTheme(mode, customization);
   const effectiveMood: BotMood = hovered && mood === 'idle' ? 'peeking' : mood;
@@ -94,6 +96,14 @@ export function EdgePill({
     }
   }, [capturePillMode, isMicro]);
 
+  useEffect(() => {
+    const prev = prevCaptureModeRef.current;
+    if ((prev === 'screenshot' || prev === 'recording') && capturePillMode === 'idle') {
+      suppressHoverUntilRef.current = Date.now() + 450;
+    }
+    prevCaptureModeRef.current = capturePillMode;
+  }, [capturePillMode]);
+
   const clearHoverTimer = () => {
     if (hoverTimerRef.current) {
       clearTimeout(hoverTimerRef.current);
@@ -103,6 +113,9 @@ export function EdgePill({
 
   const handleMouseEnter = () => {
     setHovered(true);
+    if (Date.now() < suppressHoverUntilRef.current) {
+      return;
+    }
     if (customization.hoverExpandEnabled && !draggingPointer && capturePillMode === 'idle') {
       clearHoverTimer();
       const delay = customization.hoverExpandDelayMs ?? 150;
@@ -299,6 +312,7 @@ export function EdgePill({
   if (capturePillMode === 'recording') {
     return (
       <motion.div
+        key="capture-pill-recording"
         onContextMenu={onContextMenu}
         onPointerDown={(e) => {
           if (e.button === 0 && !(e.target as HTMLElement).closest('button') && isTauriRuntime()) {
@@ -377,6 +391,7 @@ export function EdgePill({
   if (capturePillMode === 'screenshot') {
     return (
       <motion.div
+        key="capture-pill-screenshot"
         onContextMenu={onContextMenu}
         initial={{ opacity: 0, x: isRight ? 18 : -18, scale: 0.92 }}
         animate={{ opacity: 1, x: 0, scale: 1 }}
@@ -403,6 +418,7 @@ export function EdgePill({
           <button
             type="button"
             title="Exit Screenshot Pill"
+            aria-label="Exit Screenshot Pill"
             onClick={(e) => {
               e.stopPropagation();
               onExitCapturePill?.();
