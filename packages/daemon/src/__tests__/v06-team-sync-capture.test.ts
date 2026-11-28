@@ -231,13 +231,13 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     });
     expect(pngRes.status).toBe(201);
     const pngJson = (await pngRes.json()) as {
-      path: string;
       fileName: string;
       sizeBytes: number;
       attachment?: { id: string; name: string };
     };
     expect(pngJson.fileName).toBe('area-shot-test.png');
-    expect(fs.existsSync(pngJson.path)).toBe(true);
+    expect(pngJson).not.toHaveProperty('path');
+    expect(fs.existsSync(path.join(dir, 'Captures', pngJson.fileName))).toBe(true);
     expect(pngJson.attachment?.name).toBe('area-shot-test.png');
 
     const stagingRes = await fetch(`${baseUrl}/api/staging`);
@@ -258,9 +258,9 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
       }),
     });
     expect(recRes.status).toBe(201);
-    const recJson = (await recRes.json()) as { path: string; fileName: string; sizeBytes: number };
+    const recJson = (await recRes.json()) as { fileName: string; sizeBytes: number };
     expect(recJson.fileName).toBe('screen-rec-test.webm');
     expect(recJson.sizeBytes).toBe(8);
-    expect(fs.existsSync(recJson.path)).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'Captures', recJson.fileName))).toBe(true);
   });
 });
