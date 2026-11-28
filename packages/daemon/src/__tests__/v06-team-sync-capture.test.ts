@@ -66,7 +66,7 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     // 1. Alice creates a shared Team SWM Plan with 2 steps
     const createRes = await fetch(`http://${addrA.host}:${addrA.port}/api/items`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${appA.authToken}` },
       body: JSON.stringify({
         mode: 'plan',
         title: 'Release Checklist v0.6',
@@ -110,7 +110,7 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     // 5. Alice marks step 2 done via HTTP PATCH -> automatically triggers SWM publish
     const patchRes = await fetch(`http://${addrA.host}:${addrA.port}/api/items/${createdPlan.id}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${appA.authToken}` },
       body: JSON.stringify({
         checklist: [
           ...aliceSyncedPlan.checklist!.slice(0, 1),
@@ -191,7 +191,7 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
 
     const pngRes = await fetch(`${baseUrl}/api/tools/save-capture`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
       body: JSON.stringify({
         name: 'area-shot-test',
         kind: 'screenshot',
@@ -211,7 +211,9 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     expect(fs.existsSync(path.join(dir, 'Captures', pngJson.fileName))).toBe(true);
     expect(pngJson.attachment?.name).toBe('area-shot-test.png');
 
-    const stagingRes = await fetch(`${baseUrl}/api/staging`);
+    const stagingRes = await fetch(`${baseUrl}/api/staging`, {
+      headers: { Authorization: `Bearer ${app.authToken}` },
+    });
     const stagingJson = (await stagingRes.json()) as { attachments: Array<{ id: string }> };
     expect(stagingJson.attachments).toHaveLength(1);
 
@@ -219,7 +221,7 @@ describe('v0.6 Team SWM Plan Sync, Multi-Recipient Routing & Capture Save', () =
     const tinyWebmBase64 = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]).toString('base64');
     const recRes = await fetch(`${baseUrl}/api/tools/save-capture`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${app.authToken}` },
       body: JSON.stringify({
         name: 'screen-rec-test',
         kind: 'recording',
