@@ -85,39 +85,42 @@ describe('parse route never fails the save on a provider time (B1)', () => {
     const app = createDaemonApp({ config, dataDir: dir, startSchedulers: false, fetchFn });
     activeApps.push(app);
     const addr = await app.listen();
-    return `http://${addr.host}:${addr.port}`;
+    return { base: `http://${addr.host}:${addr.port}`, authToken: app.authToken };
   }
 
-  async function parseAndList(base: string) {
+  async function parseAndList(base: string, authToken: string) {
+    const authHeaders = { Authorization: `Bearer ${authToken}` };
     const res = await fetch(`${base}/api/parse`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ text: 'remind me to pay rent', autoSave: true, utcOffsetMinutes: 60 }),
     });
     const body = (await res.json()) as Record<string, unknown>;
-    const items = (await (await fetch(`${base}/api/items`)).json()) as {
+    const items = (await (
+      await fetch(`${base}/api/items`, { headers: authHeaders })
+    ).json()) as {
       items: Array<{ title: string; dueAt?: string }>;
     };
     return { status: res.status, body, items: items.items };
   }
 
   it('saves a zone-less provider time, read in the request zone', async () => {
-    const base = await startWithFakeOllama('2026-11-29T15:00:00');
-    const { status, items } = await parseAndList(base);
+    const { base, authToken } = await startWithFakeOllama('2026-11-29T15:00:00');
+    const { status, items } = await parseAndList(base, authToken);
     expect(status).toBe(200);
     expect(items.find((i) => i.title === 'Pay rent')?.dueAt).toBe('2026-11-29T14:00:00.000Z');
   });
 
   it('saves an offset provider time as UTC', async () => {
-    const base = await startWithFakeOllama('2026-11-29T15:00:00+02:00');
-    const { status, items } = await parseAndList(base);
+    const { base, authToken } = await startWithFakeOllama('2026-11-29T15:00:00+02:00');
+    const { status, items } = await parseAndList(base, authToken);
     expect(status).toBe(200);
     expect(items.find((i) => i.title === 'Pay rent')?.dueAt).toBe('2026-11-29T13:00:00.000Z');
   });
 
   it('saves an unreadable provider time without a due time and says so', async () => {
-    const base = await startWithFakeOllama('tomorrow at 5pm');
-    const { status, body, items } = await parseAndList(base);
+    const { base, authToken } = await startWithFakeOllama('tomorrow at 5pm');
+    const { status, body, items } = await parseAndList(base, authToken);
     expect(status).toBe(200);
     const saved = items.find((i) => i.title === 'Pay rent');
     expect(saved).toBeDefined();
