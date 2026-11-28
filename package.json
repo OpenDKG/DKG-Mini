@@ -12,7 +12,7 @@
     "dev:tauri": "tauri dev",
     "pair": "pnpm --filter @dkg-mini/daemon exec node dist/pair-cli.js",
     "build": "pnpm --filter @dkg-mini/shared build && pnpm --filter @dkg-mini/daemon build && pnpm --filter @dkg-mini/ui build",
-    "test": "pnpm --filter @dkg-mini/shared test && pnpm --filter @dkg-mini/daemon test",
+    "test": "pnpm --filter @dkg-mini/shared test && pnpm --filter @dkg-mini/daemon test && pnpm --filter @dkg-mini/auth-worker test",
     "typecheck": "pnpm -r typecheck",
     "tauri:check": "cargo check --manifest-path src-tauri/Cargo.toml",
     "tauri:build": "tauri build"
