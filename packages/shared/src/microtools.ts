@@ -293,7 +293,7 @@ export function evaluateMicroTool(input: string): MicroToolResult | null {
         kind: 'command',
         title: 'Open Captures Folder',
         value: 'Open Captures',
-        detail: 'Opens dedicated Captures directory on H: / data dir',
+        detail: 'Opens your Captures folder',
         command: 'open_captures',
       };
     }
