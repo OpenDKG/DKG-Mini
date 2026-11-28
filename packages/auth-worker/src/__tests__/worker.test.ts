@@ -132,13 +132,11 @@ describe('@dkg-mini/auth-worker', () => {
       challengeId: string;
       email: string;
       desiredHandle: string;
-      mode: string;
-      existingHandle?: string;
       delivery: string;
       devCode: string;
     };
-    expect(reqJson.mode).toBe('register');
-    expect(reqJson.existingHandle).toBeUndefined();
+    expect(reqJson).not.toHaveProperty('mode');
+    expect(reqJson).not.toHaveProperty('existingHandle');
     expect(reqJson.desiredHandle).toBe('@alice_node');
     expect(reqJson.delivery).toBe('local_dev');
     expect(reqJson.devCode).toMatch(/^\d{6}$/);
@@ -185,14 +183,12 @@ describe('@dkg-mini/auth-worker', () => {
     expect(loginReq.status).toBe(200);
     const loginReqJson = (await loginReq.json()) as {
       challengeId: string;
-      mode: string;
-      existingHandle: string;
       desiredHandle: string;
       devCode: string;
     };
-    expect(loginReqJson.mode).toBe('login');
-    expect(loginReqJson.existingHandle).toBe('@alice_node');
-    expect(loginReqJson.desiredHandle).toBe('@alice_node');
+    expect(loginReqJson).not.toHaveProperty('mode');
+    expect(loginReqJson).not.toHaveProperty('existingHandle');
+    expect(loginReqJson.desiredHandle).toBe('@something_else');
 
     const loginVerify = await handleRequest(
       makeRequest('/v1/otp/verify', {
@@ -230,11 +226,20 @@ describe('@dkg-mini/auth-worker', () => {
     const vj1 = (await v1.json()) as { account: { handle: string } };
     expect(vj1.account.handle).toBe('@alex');
 
-    // Second user tries to request explicit '@alex' -> 409 HANDLE_TAKEN
+    // Second user asks for explicit '@alex' -> 409 HANDLE_TAKEN once the email is proven
+    const conflictCode = (await (
+      await handleRequest(
+        makeRequest('/v1/otp/request', {
+          method: 'POST',
+          body: { email: 'alex@two.org', desiredHandle: '@alex' },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; devCode: string };
     const conflictReq = await handleRequest(
-      makeRequest('/v1/otp/request', {
+      makeRequest('/v1/otp/verify', {
         method: 'POST',
-        body: { email: 'alex@two.org', desiredHandle: '@alex' },
+        body: { challengeId: conflictCode.challengeId, code: conflictCode.devCode },
       }),
       env
     );
@@ -630,10 +635,19 @@ describe('@dkg-mini/auth-worker', () => {
     expect(dupOtpRes.status).toBe(409);
     expect(await dupOtpRes.json()).toMatchObject({ code: 'HANDLE_TAKEN' });
 
+    const otpCollisionCode = (await (
+      await handleRequest(
+        makeRequest('/v1/otp/request', {
+          method: 'POST',
+          body: { email: 'newuser@opendkg.org', desiredHandle: '@alice_key' },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; devCode: string };
     const otpCollisionRes = await handleRequest(
-      makeRequest('/v1/otp/request', {
+      makeRequest('/v1/otp/verify', {
         method: 'POST',
-        body: { email: 'newuser@opendkg.org', desiredHandle: '@alice_key' },
+        body: { challengeId: otpCollisionCode.challengeId, code: otpCollisionCode.devCode },
       }),
       env
     );

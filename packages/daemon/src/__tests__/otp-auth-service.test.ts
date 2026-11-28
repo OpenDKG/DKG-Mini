@@ -89,3 +89,22 @@ describe('#109 email-code sign-up for a new address', () => {
     await expect(service.requestOtp({ email: 'new@example.test' })).rejects.toThrow();
   });
 });
+
+describe('#36 returning users against a worker that does not reveal accounts', () => {
+  it('restores the same account on a fresh device without the request reply naming it', async () => {
+    const { fetchFn } = realWorker();
+    const first = new OtpService({ store: newStore(), authServiceUrl: AUTH_URL, fetchFn });
+    const signUp = await first.requestOtp({ email: 'back@example.test', desiredHandle: '@returning' });
+    const created = await first.verifyOtp({ challengeId: signUp.challengeId, code: signUp.devCode! });
+
+    const second = new OtpService({ store: newStore(), authServiceUrl: AUTH_URL, fetchFn });
+    const again = await second.requestOtp({ email: 'back@example.test' });
+    expect(again.existingHandle).toBeUndefined();
+    expect(again.desiredHandle).toBeUndefined();
+    const restored = await second.verifyOtp({ challengeId: again.challengeId, code: again.devCode! });
+
+    expect(restored.isNewAccount).toBe(false);
+    expect(restored.self.actorId).toBe(created.self.actorId);
+    expect(restored.self.handle).toBe('@returning');
+  });
+});

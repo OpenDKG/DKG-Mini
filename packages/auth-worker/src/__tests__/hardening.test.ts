@@ -686,3 +686,46 @@ describe('#109 the OTP request reply has no null fields', () => {
     expect(Object.entries(body).filter(([, value]) => value === null)).toEqual([]);
   });
 });
+
+describe('#36 the OTP request does not reveal whether an email is registered', () => {
+  async function setup() {
+    const h = mailEnv(new SqliteD1());
+    for (const [email, handle] of [['member@example.com', '@member'], ['third@example.com', '@third']] as const) {
+      const issued = await requestOtp(h, email);
+      const verified = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: handle });
+      expect(verified.status).toBe(200);
+    }
+    h.env.DB.prepare('DELETE FROM rate_limits').run();
+    return h;
+  }
+
+  async function observe(h: ReturnType<typeof mailEnv>, email: string, extra: Record<string, unknown>) {
+    const response = await h.call(post('/v1/otp/request', { email, ...extra }));
+    const body = (await response.json()) as Record<string, unknown>;
+    // challengeId and expiresAt differ between any two requests; email echoes the input.
+    const { challengeId, expiresAt, email: _email, ...rest } = body;
+    return { status: response.status, keys: Object.keys(body).sort(), rest };
+  }
+
+  it.each([
+    ['no handle', {}],
+    ['a free handle', { desiredHandle: '@unused' }],
+    ["the member's own handle", { desiredHandle: '@member' }],
+    ["a third person's handle", { desiredHandle: '@third' }],
+    ['an invalid handle', { desiredHandle: '!!' }],
+  ])('answers a registered and an unregistered email alike when sending %s', async (_name, extra) => {
+    const h = await setup();
+    const registered = await observe(h, 'member@example.com', extra);
+    const unregistered = await observe(h, 'stranger@example.com', extra);
+    expect(registered).toEqual(unregistered);
+    expect(registered.keys).not.toContain('mode');
+    expect(registered.keys).not.toContain('existingHandle');
+  });
+
+  it('tells only the mailbox owner their handle, in the email', async () => {
+    const h = await setup();
+    await h.call(post('/v1/otp/request', { email: 'member@example.com' }));
+    expect(h.sent.at(-1)!.text).toContain('@member');
+    expect(h.sent.at(-1)!.text).toContain('sign in');
+  });
+});

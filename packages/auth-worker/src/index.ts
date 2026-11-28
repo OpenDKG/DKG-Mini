@@ -777,26 +777,22 @@ async function handleOtpRequest(
     nowMs
   );
 
-  const existingAccount = await env.DB.prepare(
-    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
-  )
-    .bind(emailNormalized)
-    .first<AccountRow>();
-
-  const mode: 'login' | 'register' = existingAccount ? 'login' : 'register';
-  const existingHandle = existingAccount ? existingAccount.handle : null;
-
-  let normalizedDesiredHandle: string | null = null;
-  if (mode === 'register' && typeof body.desiredHandle === 'string' && body.desiredHandle.trim() !== '') {
+  // Checked for every request alike. Whether the handle is free is only decided at verify,
+  // after the caller has proved control of the mailbox: an earlier answer that depended on
+  // the account would reveal whether this email is registered, and under which handle.
+  let desiredHandle: string | null = null;
+  if (typeof body.desiredHandle === 'string' && body.desiredHandle.trim() !== '') {
     const check = normalizeHandle(body.desiredHandle);
     if (!check.valid) {
       throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
     }
-    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle, emailNormalized)) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
-    normalizedDesiredHandle = check.normalizedHandle;
+    desiredHandle = check.normalizedHandle;
   }
+
+  // Used only for the wording of the email, which reaches nobody but the mailbox owner.
+  const existingAccount = await env.DB.prepare('SELECT handle FROM accounts WHERE email_normalized = ?')
+    .bind(emailNormalized)
+    .first<{ handle: string }>();
 
   const displayName =
     typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null;
@@ -817,7 +813,6 @@ async function handleOtpRequest(
   const codeHash = await otpCodeHash(pepper, challengeId, code);
   const createdAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
-  const effectiveDesiredHandle = existingHandle ?? normalizedDesiredHandle;
 
   // One live code per address: a new code replaces the previous one in a single statement.
   await env.DB.prepare(
@@ -832,7 +827,7 @@ async function handleOtpRequest(
       challengeId,
       emailNormalized,
       email,
-      effectiveDesiredHandle,
+      desiredHandle,
       displayName,
       codeHash,
       expiresAt,
@@ -842,8 +837,8 @@ async function handleOtpRequest(
 
   const emailContent = buildOtpEmailContent({
     code,
-    mode,
-    handleHint: effectiveDesiredHandle,
+    mode: existingAccount ? 'login' : 'register',
+    handleHint: existingAccount?.handle ?? desiredHandle,
   });
 
   try {
@@ -863,10 +858,8 @@ async function handleOtpRequest(
     {
       challengeId,
       email,
-      // Absent values are omitted: clients accept a missing field, not null.
-      ...(effectiveDesiredHandle ? { desiredHandle: effectiveDesiredHandle } : {}),
-      mode,
-      ...(existingHandle ? { existingHandle } : {}),
+      // Only echoes the request. Absent values are omitted: clients accept a missing field, not null.
+      ...(desiredHandle ? { desiredHandle } : {}),
       expiresAt,
       delivery,
       message,
