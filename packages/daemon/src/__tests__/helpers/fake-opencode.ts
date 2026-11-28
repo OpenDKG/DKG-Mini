@@ -29,6 +29,8 @@ export interface FakeScenario {
   thinkMs?: number;
   /** Serve the OpenCode 2.x layout: `/session` returns 404. */
   v2?: boolean;
+  /** Behave like the bug in #189: ignore the requested directory. */
+  ignoreDirectory?: boolean;
 }
 
 interface Rule {
@@ -147,7 +149,7 @@ export class FakeOpenCode {
       const id = this.nextId('ses');
       this.sessions.set(id, {
         id,
-        directory: query.directory ?? process.cwd(),
+        directory: (!this.scenario.ignoreDirectory && query.directory) || process.cwd(),
         title: b.title,
         rules: Array.isArray(b.permission) ? b.permission : [],
         status: 'idle',
@@ -155,7 +157,7 @@ export class FakeOpenCode {
         prompts: [],
         aborted: false,
       });
-      return json(200, { id, directory: query.directory, title: b.title });
+      return json(200, { id, directory: this.sessions.get(id)!.directory, title: b.title });
     }
     if (method === 'GET' && p === '/session/status') {
       const out: Record<string, { type: string }> = {};

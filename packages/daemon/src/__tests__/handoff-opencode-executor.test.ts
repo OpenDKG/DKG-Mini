@@ -212,6 +212,15 @@ describe('#7 containment: workspace, executor permissions, approvals', { timeout
     expect(rules).not.toContainEqual({ permission: 'edit', pattern: '*', action: 'allow' });
   });
 
+  it('#189: if OpenCode opens the session in another folder, the run fails before the task is sent', async () => {
+    const { fake, store, runner } = await setup({ steps: [{ tool: 'bash', command: 'ls' }], finalText: 'x', ignoreDirectory: true });
+    const finished = await runner.waitForRun(runner.startRun(handoff(store)).runId);
+    expect(finished?.status).toBe('failed');
+    expect(finished?.lastError).toContain('instead of');
+    expect(fake.count('POST', /\/prompt_async$/)).toBe(0);
+    expect(fake.aborts).toHaveLength(1);
+  });
+
   it('a shell step waits for a DKG Mini approval; approve runs it once, reject stops the agent', async () => {
     const { fake, store, runner } = await setup({ steps: [{ tool: 'bash', command: 'pnpm test', output: '12 passed' }], finalText: 'tests pass' });
     const a = runner.startRun(handoff(store));

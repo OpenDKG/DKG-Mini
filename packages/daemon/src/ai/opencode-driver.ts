@@ -25,6 +25,8 @@
  * OpenCode 2.x serves a different API under `/api/…`; it is detected and
  * reported as unsupported instead of silently falling back.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FetchLike } from './parser.js';
 import type { AgentExecution, AgentStepInput, AgentStepResult } from './runner.js';
 
@@ -122,6 +124,17 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function sameDirectory(a: string, b: string): boolean {
+  const real = (p: string) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  return real(a) === real(b);
+}
+
 function describePermission(req: OpenCodePermissionRequest): { command?: string; target?: string } {
   const meta = req.metadata ?? {};
   const command = typeof meta.command === 'string' ? meta.command : undefined;
@@ -217,12 +230,22 @@ export class OpenCodeExecution implements AgentExecution {
         error: `OpenCode refused to create a session (HTTP ${res.status}). Nothing was run.`,
       };
     }
-    const session = (await res.json()) as { id?: string };
+    const session = (await res.json()) as { id?: string; directory?: string };
     if (!session.id) {
       return { done: false, fatal: true, endReason: 'executor_error', error: 'OpenCode returned a session without an id. Nothing was run.' };
     }
     this.sessionId = session.id;
     this.opts.onSessionCreated?.(session.id);
+    // #189: OpenCode must have opened the session in the folder we asked for.
+    if (session.directory && !sameDirectory(session.directory, this.opts.directory)) {
+      await this.abort('wrong working directory');
+      return {
+        done: false,
+        fatal: true,
+        endReason: 'executor_error',
+        error: `OpenCode opened the session in ${session.directory} instead of ${this.opts.directory}. Nothing was run.`,
+      };
+    }
 
     // Exactly one submission. A network error after sending is ambiguous, so we
     // look at the session instead of sending again.
