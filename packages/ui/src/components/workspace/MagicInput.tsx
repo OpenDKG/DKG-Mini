@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   evaluateMicroTool,
+  isComposerSendBlocked,
   type ActorIdentity,
   type MicroToolResult,
   type RecipientRef,
@@ -393,8 +394,8 @@ export function MagicInput({
   const handleSend = async () => {
     const trimmed = text.trim();
     if (!trimmed || submitting) return;
-    // A plain message needs a recipient (#142). Slash commands are not blocked.
-    if (sendBlockedHint && !microToolResult) return;
+    // A plain message needs a recipient (#142). Only slash commands are not blocked.
+    if (isComposerSendBlocked(sendBlockedHint, microToolResult)) return;
 
     if (microToolResult?.kind === 'command') {
       setText('');
@@ -656,7 +657,7 @@ export function MagicInput({
 
   const recipientOptions: Array<{ ref: RecipientRef; badge: string }> = [];
 
-  const sendBlocked = Boolean(sendBlockedHint) && !microToolResult;
+  const sendBlocked = isComposerSendBlocked(sendBlockedHint, microToolResult);
   const canSend = text.trim().length > 0 && !submitting && !sendBlocked;
 
   return (
