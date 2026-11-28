@@ -931,3 +931,65 @@ describe('#39 reserved handles and a registration limit', () => {
     expect((await (await signedRegistration(h, '@second'))()).status).toBe(201);
   });
 });
+
+describe('#45 the version 2 register signature covers every registered field', () => {
+  type Fields = Record<string, unknown>;
+
+  async function registerV2(tamper: (body: Fields) => Fields, signed: Fields = { displayName: 'Real Name', email: 'a@example.com' }) {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const key = await newKey();
+    const challenge = (await (
+      await h.call(post('/v1/key/challenge', { purpose: 'register', publicKey: key.publicKey }))
+    ).json()) as { challengeId: string; nonce: string };
+    // The exact bytes a client must sign: this key order, null for an unsent field.
+    const signature = await key.sign(
+      'opendkg-auth:v2:register:' +
+        JSON.stringify({
+          challengeId: challenge.challengeId,
+          nonce: challenge.nonce,
+          publicKey: key.publicKey,
+          handle: '@signed',
+          displayName: signed.displayName ?? null,
+          email: signed.email ?? null,
+        })
+    );
+    const body = tamper({
+      challengeId: challenge.challengeId,
+      publicKey: key.publicKey,
+      handle: '@signed',
+      ...signed,
+      signature,
+      signatureVersion: 2,
+    });
+    const response = await h.call(post('/v1/key/register', body));
+    return { status: response.status, body: (await response.json()) as any, db };
+  }
+
+  it.each([
+    ['with a display name and email', { displayName: '  Real Name ', email: 'a@example.com' }],
+    ['with neither', {}],
+  ])('accepts a correctly signed registration %s', async (_name, signed) => {
+    const result = await registerV2((body) => body, signed);
+    expect(result.status).toBe(201);
+    expect(result.body.account.displayName).toBe('displayName' in signed ? 'Real Name' : 'signed');
+  });
+
+  it.each<[string, (body: Fields) => Fields]>([
+    ['the display name is changed', (b) => ({ ...b, displayName: 'Mallory' })],
+    ['the display name is removed', ({ displayName: _drop, ...b }) => b],
+    ['the email is changed', (b) => ({ ...b, email: 'mallory@example.com' })],
+    ['the email is removed', ({ email: _drop, ...b }) => b],
+    ['the handle is changed', (b) => ({ ...b, handle: '@other' })],
+    ['the version marker is stripped to downgrade it', ({ signatureVersion: _drop, ...b }) => b],
+  ])('rejects a version 2 registration when %s', async (_name, tamper) => {
+    const result = await registerV2(tamper);
+    expect(result).toMatchObject({ status: 401, body: { code: 'INVALID_SIGNATURE' } });
+    expect(result.db.count('key_accounts')).toBe(0);
+  });
+
+  it('rejects an unknown signature version', async () => {
+    const result = await registerV2((b) => ({ ...b, signatureVersion: 3 }));
+    expect(result).toMatchObject({ status: 400, body: { code: 'INVALID_SIGNATURE' } });
+  });
+});

@@ -1123,6 +1123,39 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
   );
 }
 
+/**
+ * The text a key holder signs to register.
+ *
+ * Version 2 covers every field sent with the request:
+ *   `opendkg-auth:v2:register:` + JSON.stringify({ challengeId, nonce, publicKey, handle, displayName, email })
+ * with exactly that key order; `publicKey` in lowercase hex; `handle` normalized (`@name`);
+ * `displayName` and `email` exactly as sent in the body, or `null` when not sent. The body
+ * carries `signatureVersion: 2`.
+ *
+ * Version 1 does not cover `displayName` or `email`. It remains only for daemons that do not
+ * sign version 2 yet. A version 2 request cannot be downgraded: its signature does not
+ * verify as version 1.
+ */
+function registerSignatureMessage(
+  version: 1 | 2,
+  fields: { challengeId: string; nonce: string; publicKey: string; handle: string },
+  body: Record<string, unknown>
+): string {
+  const { challengeId, nonce, publicKey, handle } = fields;
+  if (version === 1) {
+    return `opendkg-auth:v1:register:${challengeId}:${nonce}:${handle}:${publicKey}`;
+  }
+  const asSent = (value: unknown) => (typeof value === 'string' ? value : null);
+  return `opendkg-auth:v2:register:${JSON.stringify({
+    challengeId,
+    nonce,
+    publicKey,
+    handle,
+    displayName: asSent(body.displayName),
+    email: asSent(body.email),
+  })}`;
+}
+
 async function consumeKeyChallenge(
   db: D1Database,
   challengeId: string,
@@ -1223,6 +1256,11 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     throw new HttpError(400, 'Valid 64-byte hex signature is required', 'INVALID_SIGNATURE');
   }
 
+  const signatureVersion = body.signatureVersion ?? 1;
+  if (signatureVersion !== 1 && signatureVersion !== 2) {
+    throw new HttpError(400, 'Unsupported signatureVersion', 'INVALID_SIGNATURE');
+  }
+
   const rawHandle = typeof body.handle === 'string' ? body.handle : '';
   const check = normalizeHandle(rawHandle);
   if (!check.valid) {
@@ -1236,7 +1274,11 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
   const nowMs = Date.now();
   const challenge = await consumeKeyChallenge(env.DB, challengeId, 'register', publicKey, nowMs);
 
-  const message = `opendkg-auth:v1:register:${challengeId}:${challenge.nonce}:${check.normalizedHandle}:${publicKey}`;
+  const message = registerSignatureMessage(
+    signatureVersion,
+    { challengeId, nonce: challenge.nonce, publicKey, handle: check.normalizedHandle },
+    body
+  );
   const validSig = await verifyEd25519Signature(publicKey, signature, message);
   if (!validSig) {
     throw new HttpError(401, 'Invalid Ed25519 signature', 'INVALID_SIGNATURE');
