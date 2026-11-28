@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker, { handleRequest, type AuthWorkerEnv } from '../index.js';
-import { SqliteD1, readWorkerSql } from './helpers/sqlite-d1.js';
+import { SqliteD1, migrationFiles, readWorkerSql } from './helpers/sqlite-d1.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -623,10 +623,11 @@ describe('#43 a code is consumed exactly once and conflicts are reported correct
     const h = mailEnv(db);
     const a = await requestOtp(h, 'a@example.com');
     const b = await requestOtp(h, 'b@example.com');
-    db.latencyMs = 3;
+    db.holdUntil(/^\s*INSERT INTO accounts /, 2);
     const results = await Promise.all(
       [a, b].map((c) => verifyOtp(h, { challengeId: c.challengeId, code: c.code, desiredHandle: '@race' }))
     );
+    expect(db.barrierArrivals).toBe(2);
     expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
     const index = results.findIndex((r) => r.status === 409);
     expect(results[index]!.body.code).toBe('HANDLE_TAKEN');
@@ -670,8 +671,9 @@ describe('#43 a code is consumed exactly once and conflicts are reported correct
     const key = await newKey();
     const one = await signedRegistration(h, '@samekey', { key });
     const two = await signedRegistration(h, '@samekey', { key });
-    db.latencyMs = 3;
+    db.holdUntil(/^\s*INSERT INTO key_accounts /, 2);
     const results = await Promise.all([one(), two()]);
+    expect(db.barrierArrivals).toBe(2);
     expect(results.map((r) => r.status).sort()).toEqual([200, 201]);
     expect(results[0]!.body.account.actorId).toBe(results[1]!.body.account.actorId);
     expect(db.count('key_accounts')).toBe(1);
@@ -763,5 +765,81 @@ describe('#37 key registration never vouches for an email', () => {
     );
     expect(login.status).toBe(200);
     expect(((await login.json()) as any).account).not.toHaveProperty('email');
+  });
+});
+
+describe('#38 one handle namespace for email and key accounts', () => {
+  it.each(['email first', 'key first'])(
+    'lets only one of a concurrent email sign-up and key registration take a handle (%s)',
+    async (order) => {
+      const db = new SqliteD1();
+      const h = mailEnv(db);
+      const issued = await requestOtp(h, 'dup@example.com');
+      const register = await signedRegistration(h, '@dup');
+      // Both requests have passed every availability check before either one inserts.
+      db.holdUntil(/^\s*INSERT INTO (accounts|key_accounts) /, 2);
+      const email = () => verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: '@dup' });
+      const tasks = order === 'email first' ? [email(), register()] : [register(), email()];
+      const results = await Promise.all(tasks);
+
+      expect(db.barrierArrivals).toBe(2);
+      expect(results.filter((r) => r.status < 300)).toHaveLength(1);
+      expect(results.find((r) => r.status >= 300)).toMatchObject({ status: 409, body: { code: 'HANDLE_TAKEN' } });
+      expect(db.count('accounts') + db.count('key_accounts')).toBe(1);
+    }
+  );
+
+  const insertEmail = (db: SqliteD1, handle: string, id: string, at = 't') =>
+    db.sqlite.prepare('INSERT INTO accounts VALUES (?, ?, ?, ?, ?, 1, ?, ?)').run(`${id}@x.test`, `${id}@x.test`, id, handle, 'n', at, at);
+  const insertKey = (db: SqliteD1, handle: string, id: string, at = 't') =>
+    db.sqlite.prepare('INSERT INTO key_accounts VALUES (?, ?, ?, ?, NULL, ?, ?)').run(`pk-${id}`, id, handle, 'n', at, at);
+
+  it('is enforced by the database itself, case-insensitively, in both directions', () => {
+    const db = new SqliteD1();
+    insertEmail(db, '@one', 'id1');
+    expect(() => insertKey(db, '@ONE', 'id2')).toThrow(/UNIQUE constraint failed: handles\.handle/);
+    insertKey(db, '@two', 'id3');
+    expect(() => insertEmail(db, '@Two', 'id4')).toThrow(/UNIQUE constraint failed: handles\.handle/);
+    expect(db.count('accounts') + db.count('key_accounts')).toBe(2);
+  });
+
+  it('releases or moves the claim when an operator deletes or renames an account', () => {
+    const db = new SqliteD1();
+    insertEmail(db, '@gone', 'id1');
+    db.sqlite.exec("DELETE FROM accounts WHERE actor_id = 'id1'");
+    insertKey(db, '@gone', 'id2');
+    db.sqlite.exec("UPDATE key_accounts SET handle = '@renamed' WHERE actor_id = 'id2'");
+    insertEmail(db, '@gone', 'id3');
+    expect(() => insertEmail(db, '@renamed', 'id4')).toThrow(/UNIQUE/);
+  });
+
+  it('migrates an existing database that already holds a duplicate, keeping both accounts', () => {
+    const db = new SqliteD1(['migrations/0001_baseline.sql']);
+    insertKey(db, '@twin', 'later', '2026-11-02T00:00:00.000Z');
+    insertEmail(db, '@twin', 'earlier', '2026-11-01T00:00:00.000Z');
+    insertKey(db, '@solo', 'solo', '2026-11-03T00:00:00.000Z');
+    for (const file of migrationFiles().slice(1)) db.sqlite.exec(readWorkerSql(file));
+
+    expect(db.count('accounts') + db.count('key_accounts')).toBe(3);
+    expect(db.rows('SELECT handle, owner_kind, owner_id FROM handles ORDER BY handle')).toEqual([
+      { handle: '@solo', owner_kind: 'key', owner_id: 'solo' },
+      { handle: '@twin', owner_kind: 'email', owner_id: 'earlier' },
+    ]);
+    expect(() => insertEmail(db, '@solo', 'new')).toThrow(/UNIQUE/);
+  });
+
+  it('gives the same schema from schema.sql as from the migrations, and schema.sql can run again', () => {
+    const shape = (db: SqliteD1) =>
+      db
+        .rows<{ type: string; name: string; sql: string | null }>('SELECT type, name, sql FROM sqlite_master ORDER BY type, name')
+        .map((o) => ({ ...o, sql: o.sql?.replace(/\s+/g, ' ') ?? null }));
+    const fresh = new SqliteD1(['schema.sql']);
+    const migrated = new SqliteD1(migrationFiles());
+    expect(shape(fresh)).toEqual(shape(migrated));
+
+    insertEmail(fresh, '@keep', 'id1');
+    expect(() => fresh.sqlite.exec(readWorkerSql('schema.sql'))).not.toThrow();
+    expect(fresh.count('accounts')).toBe(1);
+    expect(fresh.count('handles')).toBe(1);
   });
 });

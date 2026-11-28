@@ -633,6 +633,10 @@ function rowToKeyAccount(row: KeyAccountRow, lastLoginAtOverride?: string): KeyA
   };
 }
 
+/**
+ * A friendly early answer only. Uniqueness is enforced by the `handles` table, which both
+ * account tables claim through triggers (migration 0004).
+ */
 async function isHandleRegisteredElsewhere(
   db: D1Database,
   normalizedHandle: string,
