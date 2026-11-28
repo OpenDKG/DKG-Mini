@@ -48,9 +48,9 @@
 |  +-- 3. Ban-Safe AI Parser & Hard-Sandboxed Runner (OpenCode/API/Ollama)    |
 |  +-- 4. Reminder Scheduler (15s tick -> alert mood + peek + notification)   |
 |  +-- 5. OriginTrail DKG V10 Bridge (http://127.0.0.1:9200)                  |
-|         +-- WM  (Working Memory): local JSON-LD / RDF knowledge assets      |
+|         +-- WM  (Working Memory): local RDF quad knowledge assets (loopback) |
 |         +-- SWM (Shared Working Memory): AES-256-GCM P2P team sync (0 gas)  |
-|         +-- VM  (Verifiable Memory): explicit on-chain UAL anchoring        |
+|         +-- VM  (Verifiable Memory): explicit async on-chain UAL anchoring  |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -106,9 +106,9 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation reg
 | Layer | Role | Cost / Persistence | How DKG Mini Uses It |
 | :--- | :--- | :--- | :--- |
 | **SQLite (WAL)** | Instant local store | `0 gas`, permanent on disk | Primary <10ms store for items, attachments, 20-item clipboard history, reminders, handoff logs, and `sync_queue` |
-| **DKG `WM`** | Working Memory | `0 TRAC`, local Oxigraph RDF/JSON-LD | Stores personal/team knowledge assets via `POST /api/knowledge-assets` |
-| **DKG `SWM`** | Shared Working Memory | `0 TRAC`, TTL-bounded P2P GossipSub | Syncs team messages/plans/handoffs across subgraphs (`chat`, `tasks`, `decisions`, `code`, `meta`) |
-| **DKG `VM`** | Verifiable Memory | On-chain UAL publish (explicit) | Optional promotion via `POST /api/items/:id/anchor-vm` storing `dkgUal` |
+| **DKG `WM`** | Working Memory | `0 TRAC`, local Oxigraph RDF quads | Stores non-private knowledge assets on a loopback node via `POST /api/knowledge-assets` |
+| **DKG `SWM`** | Shared Working Memory | `0 TRAC`, TTL-bounded P2P GossipSub | Syncs encrypted team messages/plans/handoffs in a curated Context Graph (`alsoShareSwm: true`) |
+| **DKG `VM`** | Verifiable Memory | On-chain UAL publish (explicit) | Optional async promotion via `POST /api/items/:id/anchor-vm`; `dkgUal` is saved only after the node job finalizes |
 
 ### SWM Confidentiality (`AES-256-GCM`)
 
@@ -228,7 +228,7 @@ When `DEVICE_BEARER_TOKEN` is configured, include `Authorization: Bearer <token>
 | | `POST /api/items` | Create a note, sticky, reminder, plan, message, or handoff (with optional `attachments`) |
 | | `PATCH /api/items/:id` | Update title, body, dueAt, status, checklist, sticky meta, or visibility |
 | | `DELETE /api/items/:id` | Delete item from local SQLite |
-| | `POST /api/items/:id/anchor-vm` | Promote an item to on-chain DKG `VM` and persist `dkgUal` |
+| | `POST /api/items/:id/anchor-vm` | Request async on-chain DKG `VM` publish (`202` pending job; `dkgUal` set only on finalization) |
 | **AI Parser** | `POST /api/parse` | Parse natural language (`ParseIntentRequestSchema`) -> `{ parsed, item? }` |
 | **Staging** | `POST /api/staging/upload` | Stage base64 file (max 25 MB, SHA-256 content-addressed) & extract UTF-8 text |
 | | `GET /api/staging` | List staged attachments |
@@ -253,8 +253,10 @@ When `DEVICE_BEARER_TOKEN` is configured, include `Authorization: Bearer <token>
 | | `POST /api/handoffs/:itemId/run` | Trigger local Agent Runner for a handoff item |
 | | `POST /api/handoffs/:runId/approve` | Approve an `awaiting_approval` run |
 | | `POST /api/handoffs/:runId/reject` | Reject an `awaiting_approval` run |
-| **DKG V10** | `GET /api/dkg/status` | Connection state, `peerId`, `contextGraphId`, and `queuedSyncCount` |
-| | `POST /api/dkg/sync` | Flush offline `sync_queue` and poll SWM subgraphs |
+| **DKG V10** | `GET /api/dkg/status` | Cached connection state, `healthState`, `peerId`, `contextGraphId`, `queuedSyncCount`, `deadLetterCount` |
+| | `POST /api/dkg/sync` | Flush pending `sync_queue`, poll SWM via SPARQL, and check pending VM anchor jobs |
+| | `GET /api/dkg/queue` | List pending count and dead-lettered queue entries (`POST .../retry`, `DELETE ...`) |
+| | `GET /api/dkg/team` | Read team graph id/role, plus `/invite`, `/join`, `/requests`, `/approve` |
 | **Settings** | `GET /api/settings` / `PUT /api/settings` | Read or update daemon runtime preferences |
 | **Live Feed** | `WS /ws` | Real-time `DaemonWsEvent` JSON stream (`bot_mood`, `item_*`, `handoff_*`, `dkg_status`, `inbox_delivery`, `reminder_alert`, `identity_updated`, `history_cleared`, `staging_updated`, `clipboard_updated`, `peek_notification`) |
 
