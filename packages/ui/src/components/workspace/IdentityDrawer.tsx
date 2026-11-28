@@ -257,6 +257,8 @@ export function IdentityDrawer({
   const [manualKind, setManualKind] = useState<ActorKind>('human');
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Raw text behind a plain message; shown only while that same message is on screen (#176).
+  const [errorDetail, setErrorDetail] = useState<{ shown: string; raw: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -403,10 +405,11 @@ export function IdentityDrawer({
       if (err instanceof ApiError && err.status === 409) {
         setErrorMsg(err.message || 'That @handle is already taken. Choose a different @handle.');
       } else {
-        // The raw message goes to the console for support; the screen gets the plain text.
-        const raw = err instanceof Error ? err.message : '';
-        console.warn('[identity] permanent account failed:', raw);
-        setErrorMsg(friendlyAccountError(raw));
+        // The screen gets the plain text; the raw message stays under Details.
+        const raw = err instanceof Error ? err.message : String(err);
+        const shown = friendlyAccountError(raw, err instanceof ApiError ? err.code : undefined);
+        setErrorDetail({ shown, raw });
+        setErrorMsg(shown);
       }
     } finally {
       setKeyBusy(false);
@@ -829,7 +832,13 @@ export function IdentityDrawer({
       <div className="cozy-scroll flex-1 space-y-3 overflow-y-auto p-3.5">
         {errorMsg && (
           <div className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-300">
-            {errorMsg}
+            <p>{errorMsg}</p>
+            {errorDetail && errorDetail.shown === errorMsg && errorDetail.raw !== errorMsg && (
+              <details className="mt-1 text-[10px] text-[var(--text-muted)]">
+                <summary className="cursor-pointer">Details</summary>
+                <span className="break-all font-mono-axiom">{errorDetail.raw}</span>
+              </details>
+            )}
           </div>
         )}
 
