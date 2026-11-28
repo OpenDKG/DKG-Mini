@@ -407,10 +407,10 @@ fn locate(app: &tauri::AppHandle, data_dir: PathBuf) -> Result<Launch, String> {
         }
     }
     Ok(Launch {
-        node,
-        script,
-        preload,
-        data_dir,
+        node: process::plain_path(node),
+        script: process::plain_path(script),
+        preload: process::plain_path(preload),
+        data_dir: process::plain_path(data_dir),
     })
 }
 

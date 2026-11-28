@@ -1511,7 +1511,7 @@ pub fn run() {
                     .wait_connection(std::time::Duration::from_secs(15));
                 if let Some(main_win) = handle.get_webview_window("main") {
                     let state = handle.state::<AppState>();
-                    let _ = apply_window_geometry(
+                    if let Err(err) = apply_window_geometry(
                         &main_win,
                         "pill",
                         DockPlacement {
@@ -1522,7 +1522,11 @@ pub fn run() {
                         },
                         (PILL_WIDTH, PILL_HEIGHT),
                         Some(&state),
-                    );
+                    ) {
+                        eprintln!("[dkg-mini] initial pill placement failed: {err}");
+                    }
+                    // The window starts hidden; never leave it that way because placement failed.
+                    let _ = main_win.show();
                 }
             });
 

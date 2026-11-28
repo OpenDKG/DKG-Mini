@@ -159,6 +159,21 @@ pub fn terminate_pid(pid: u32) {
     }
 }
 
+/// Drops Windows' verbatim prefix (`\\?\C:\..` -> `C:\..`, `\\?\UNC\h\s` -> `\\h\s`):
+/// Node's module loader cannot resolve an entry script given as a verbatim path.
+pub fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}").into();
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => path,
+    }
+}
+
 /// Path of the executable running as `pid`, if visible to us.
 pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
@@ -205,6 +220,16 @@ pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_path_strips_only_the_verbatim_prefix() {
+        use std::path::PathBuf;
+        let p = |s: &str| plain_path(PathBuf::from(s));
+        assert_eq!(p(r"\\?\C:\Apps\DKG Mini\daemon"), PathBuf::from(r"C:\Apps\DKG Mini\daemon"));
+        assert_eq!(p(r"\\?\UNC\srv\share\x"), PathBuf::from(r"\\srv\share\x"));
+        assert_eq!(p(r"\\?\Volume{abc}\x"), PathBuf::from(r"\\?\Volume{abc}\x"));
+        assert_eq!(p("/usr/lib/DKG Mini"), PathBuf::from("/usr/lib/DKG Mini"));
+    }
 
     #[test]
     fn exe_of_self_is_the_test_binary() {
