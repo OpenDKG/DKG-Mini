@@ -1919,7 +1919,15 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const message = err instanceof Error ? err.message : String(err);
       const status =
         message.includes('not found') ? 404 : message.includes('Invalid') ? 400 : 500;
-      sendJson(res, status, { error: message });
+      if (status !== 500) {
+        sendJson(res, status, { error: message });
+        return;
+      }
+      // #26: unexpected errors can carry file paths, SQL or upstream URLs. Log them here and
+      // give the caller only an id to quote.
+      const errorId = crypto.randomUUID().slice(0, 8);
+      console.error(`[dkg-mini/daemon] ${method} ${pathname} failed [${errorId}]:`, err);
+      sendJson(res, 500, { error: 'Internal server error', errorId });
     }
   });
 

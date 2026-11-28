@@ -189,12 +189,17 @@ export class DkgWikiBridge {
         lastError: `DKG-Wiki healthz returned HTTP ${res.status}`,
       };
     } catch (err) {
+      // #26: the configured URL is user-chosen, so never hand back the network error text
+      // (addresses, ports, TLS details) of whatever it points at.
       return {
         url,
         reachable: false,
         repoUrl: DKG_WIKI_REPO_URL,
         hasToken,
-        lastError: err instanceof Error ? err.message : String(err),
+        lastError:
+          err instanceof Error && err.name === 'AbortError'
+            ? 'DKG-Wiki did not answer in time'
+            : 'DKG-Wiki is not reachable',
       };
     } finally {
       clearTimeout(timer);
@@ -350,11 +355,11 @@ export class DkgWikiBridge {
       }
 
       if (!createRes.ok) {
-        const detail = await createRes.text().catch(() => '');
+        // #26: status only; the upstream body is never echoed (SSRF read primitive).
         return {
           ok: false,
           wikiUrl,
-          error: `DKG-Wiki node creation failed (${createRes.status})${detail ? `: ${detail}` : ''}`,
+          error: `DKG-Wiki node creation failed (${createRes.status})`,
         };
       }
 
@@ -372,10 +377,12 @@ export class DkgWikiBridge {
         node,
       };
     } catch (err) {
+      // e.g. a JSON parse error, whose message quotes the start of the upstream body (#26).
+      console.error('[dkg-mini/daemon] DKG-Wiki promote failed:', err);
       return {
         ok: false,
         wikiUrl,
-        error: err instanceof Error ? err.message : String(err),
+        error: 'DKG-Wiki request failed or returned an unexpected response',
       };
     }
   }
