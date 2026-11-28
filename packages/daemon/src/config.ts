@@ -30,6 +30,17 @@ export interface DaemonConfig {
   reminderPollMs: number;
   dkgPollMs: number;
   authServiceUrl: string;
+  /** DAEMON_ALLOWED_HOSTS: extra Host names accepted besides loopback and the bound address. */
+  allowedHosts: string[];
+  /** DAEMON_ALLOWED_ORIGINS: extra browser origins accepted besides the app's own front ends. */
+  allowedOrigins: string[];
+}
+
+function splitList(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 const VALID_PROVIDERS = new Set<AiProviderKind>([
@@ -137,5 +148,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
     reminderPollMs: 3_000,
     dkgPollMs: 10_000,
     authServiceUrl: (env.DKG_AUTH_SERVICE_URL?.trim() || 'https://auth.opendkg.org').replace(/\/+$/, ''),
+    allowedHosts: splitList(env.DAEMON_ALLOWED_HOSTS),
+    allowedOrigins: splitList(env.DAEMON_ALLOWED_ORIGINS),
   };
 }

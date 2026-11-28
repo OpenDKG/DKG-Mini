@@ -37,6 +37,7 @@ import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
+import { AccessDeniedError, OriginPolicy, isJsonContentType } from './access-control.js';
 import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
@@ -269,12 +270,12 @@ function constantTimeTokenMatch(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+/** CORS headers for an Origin that already passed OriginPolicy. Never reflects an unchecked Origin. */
+function setCorsHeaders(res: ServerResponse, allowedOrigin: string): void {
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Max-Age', '86400');
+  res.setHeader('Access-Control-Max-Age', '600');
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -288,6 +289,13 @@ async function readJsonBody(
   req: IncomingMessage,
   maxBytes = 2 * 1024 * 1024,
 ): Promise<unknown> {
+  // Only JSON bodies are accepted, so a cross-site "simple" request (text/plain, form
+  // encodings) can never be parsed as an API call without a CORS preflight (#4).
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !isJsonContentType(contentType)) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+
   const chunks: Buffer[] = [];
   let totalSize = 0;
 
@@ -302,6 +310,9 @@ async function readJsonBody(
 
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
+  if (contentType === undefined) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
   try {
     return JSON.parse(raw);
   } catch {
@@ -492,6 +503,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     fetchFn: options.fetchFn as typeof fetch | undefined,
   });
 
+  const originPolicy = new OriginPolicy({
+    boundHost: config.host,
+    allowedHosts: config.allowedHosts ?? [],
+    allowedOrigins: config.allowedOrigins ?? [],
+  });
+
+  /** Host (anti DNS rebinding) and Origin (anti drive-by) checks shared by HTTP and WebSocket. */
+  const checkRequestContext = (req: IncomingMessage): string | null => {
+    originPolicy.assertHost(req);
+    return originPolicy.assertBrowserContext(req);
+  };
+
   const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
     const expected = config.deviceBearerToken;
     if (!expected) return true;
@@ -511,7 +534,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   };
 
   const server = http.createServer(async (req, res) => {
-    setCorsHeaders(req, res);
+    res.setHeader('Vary', 'Origin');
+    let corsOrigin: string | null;
+    try {
+      corsOrigin = checkRequestContext(req);
+    } catch (err) {
+      if (err instanceof AccessDeniedError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
+    if (corsOrigin) setCorsHeaders(res, corsOrigin);
 
     if (req.method === 'OPTIONS') {
       res.statusCode = 204;
@@ -519,7 +553,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    // The Host header has been validated; never derive anything else from it.
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = url.pathname;
     const method = (req.method ?? 'GET').toUpperCase();
 
