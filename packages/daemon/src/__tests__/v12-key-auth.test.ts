@@ -11,6 +11,7 @@ import {
   KeyAuthError,
   WORDLIST_256,
   deriveEd25519KeypairFromPhrase,
+  deriveSwmKeysFromPhrase,
   generateRecoveryPhrase,
   normalizeRecoveryPhrase,
   signEd25519Hex,
@@ -65,6 +66,83 @@ function verifyEd25519Hex(publicKeyHex: string, message: string, signatureHex: s
     key,
     Buffer.from(signatureHex, 'hex'),
   );
+}
+
+// --- Wave 2: deterministic SWM v2 identity keys + X25519 team-key grants -----------------
+// SubjectPublicKeyInfo header for a raw 32-byte X25519 public key (RFC 8410).
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const TEAM_KEY_GRANT_INFO = Buffer.from('dkg-mini-swm-team-key-grant-v1', 'utf8');
+
+interface SealedTeamKeyGrant {
+  /** Ephemeral X25519 public key of the sender (raw 32 bytes). */
+  ephemeralPublicKey: Buffer;
+  iv: Buffer;
+  /** AES-256-GCM ciphertext with the 16-byte auth tag appended. */
+  ciphertext: Buffer;
+}
+
+function x25519PublicKeyFromBase64Url(publicKeyB64: string): crypto.KeyObject {
+  const raw = Buffer.from(publicKeyB64, 'base64url');
+  if (raw.length !== 32) {
+    throw new Error(`Expected a 32-byte X25519 public key, got ${raw.length} bytes`);
+  }
+  return crypto.createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, raw]),
+    format: 'der',
+    type: 'spki',
+  });
+}
+
+function teamKeyGrantWrapKey(sharedSecret: Buffer): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync('sha256', sharedSecret, Buffer.alloc(0), TEAM_KEY_GRANT_INFO, 32),
+  );
+}
+
+/** Seal a 32-byte team key to a recipient's SWM X25519 encryption public key (base64url). */
+function sealTeamKeyToIdentity(
+  teamKey: Uint8Array,
+  recipientEncPublicKeyB64: string,
+): SealedTeamKeyGrant {
+  const recipientPublicKey = x25519PublicKeyFromBase64Url(recipientEncPublicKeyB64);
+  const ephemeral = crypto.generateKeyPairSync('x25519');
+  const spki = ephemeral.publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+  const sharedSecret = crypto.diffieHellman({
+    privateKey: ephemeral.privateKey,
+    publicKey: recipientPublicKey,
+  });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', teamKeyGrantWrapKey(sharedSecret), iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.from(teamKey)),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  return { ephemeralPublicKey: spki.subarray(spki.length - 32), iv, ciphertext };
+}
+
+/** Unseal a team-key grant with the recipient's PKCS#8 X25519 private key (base64). */
+function unsealTeamKeyFromIdentity(
+  grant: SealedTeamKeyGrant,
+  recipientPrivateKeyPkcs8B64: string,
+): Buffer {
+  const privateKey = crypto.createPrivateKey({
+    key: Buffer.from(recipientPrivateKeyPkcs8B64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const ephemeralPublicKey = crypto.createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, grant.ephemeralPublicKey]),
+    format: 'der',
+    type: 'spki',
+  });
+  const sharedSecret = crypto.diffieHellman({ privateKey, publicKey: ephemeralPublicKey });
+  const decipher = crypto.createDecipheriv('aes-256-gcm', teamKeyGrantWrapKey(sharedSecret), grant.iv);
+  decipher.setAuthTag(grant.ciphertext.subarray(grant.ciphertext.length - 16));
+  return Buffer.concat([
+    decipher.update(grant.ciphertext.subarray(0, grant.ciphertext.length - 16)),
+    decipher.final(),
+  ]);
 }
 
 function createMockKeyAuthServer() {
@@ -360,6 +438,11 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     expect(regJson.inviteCard).toMatch(/^dkgmini:\/\/actor\//);
 
     const permanentActorId = regJson.self.actorId;
+    const selfDb1 = app1.store.getSelfIdentity();
+    // Wave 2: the SWM v2 signing/encryption identity keys are derived from the 12 words
+    // (not a random CSPRNG), so they exist as soon as the account is created on DB #1.
+    expect(selfDb1.swmPublicKey).toBeTruthy();
+    expect(selfDb1.swmEncPublicKey).toBeTruthy();
     const savedEncrypted = app1.store.getSetting(`keypair_enc:${permanentActorId}`);
     expect(savedEncrypted).toMatch(/^v1:/);
     expect(savedEncrypted).not.toContain(regJson.recoveryPhrase);
@@ -468,5 +551,40 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     });
     const phraseRes2 = await fetch(`${base2}/api/auth/key/recovery-phrase`);
     expect(phraseRes2.status).toBe(410);
+
+    // 6. Wave 2: the same 12 words restore identical SWM v2 identity keys on a fresh
+    //    DaemonStore + KeyAuthService (app2) — required for peer key pinning and grants.
+    const selfDb2 = app2.store.getSelfIdentity();
+    expect(selfDb2.actorId).toBe(permanentActorId);
+    expect(selfDb1.swmPublicKey).toMatch(/^[A-Za-z0-9_-]{43}=?$/);
+    expect(selfDb1.swmEncPublicKey).toMatch(/^[A-Za-z0-9_-]{43}=?$/);
+    expect(selfDb2.swmPublicKey).toBe(selfDb1.swmPublicKey);
+    expect(selfDb2.swmEncPublicKey).toBe(selfDb1.swmEncPublicKey);
+    expect(Buffer.from(selfDb1.swmPublicKey!, 'base64url')).toHaveLength(32);
+    expect(Buffer.from(selfDb1.swmEncPublicKey!, 'base64url')).toHaveLength(32);
+
+    // The persisted keys are exactly the ones the recovery phrase derives (no random keys).
+    const keysFromPhrase = deriveSwmKeysFromPhrase(regJson.recoveryPhrase);
+    expect(keysFromPhrase.signing.publicKeyB64).toBe(selfDb1.swmPublicKey);
+    expect(keysFromPhrase.encryption.publicKeyB64).toBe(selfDb1.swmEncPublicKey);
+    // Normalization is irrelevant: the messy/uppercase variant restores the same keys.
+    const messyKeysFromPhrase = deriveSwmKeysFromPhrase(messyPhrase);
+    expect(messyKeysFromPhrase.signing.publicKeyB64).toBe(selfDb1.swmPublicKey);
+    expect(messyKeysFromPhrase.encryption.publicKeyB64).toBe(selfDb1.swmEncPublicKey);
+
+    // 7. Cross-device X25519 team-key grant: seal a team key to DB #1's SWM encryption
+    //    public key, then unseal it on DB #2 with the material the 12 words restored.
+    const teamKey = crypto.randomBytes(32);
+    const sealedGrant = sealTeamKeyToIdentity(teamKey, selfDb1.swmEncPublicKey!);
+    const db2Encryption = messyKeysFromPhrase.encryption;
+    expect(
+      unsealTeamKeyFromIdentity(sealedGrant, db2Encryption.privateKeyPkcs8B64).equals(teamKey),
+    ).toBe(true);
+    // DB #1 unseals the very same grant with its own phrase-derived private key.
+    expect(
+      unsealTeamKeyFromIdentity(sealedGrant, keysFromPhrase.encryption.privateKeyPkcs8B64).equals(
+        teamKey,
+      ),
+    ).toBe(true);
   });
 });

@@ -7,7 +7,16 @@ import {
   validateHandle,
   type ActorIdentity,
 } from '../identity.js';
-import { decryptSwmPayload, encryptSwmPayload } from '../crypto.js';
+import {
+  decryptSwmPacketV2,
+  decryptSwmPayload,
+  deriveSwmIdentityKeypairsFromSeed,
+  encryptSwmPacketV2,
+  encryptSwmPayload,
+  sealTeamKeyForPeer,
+  unsealTeamKeyFromPeer,
+  verifySwmPacketV2Signature,
+} from '../crypto.js';
 import {
   BlackboxStatusSchema,
   DaemonWsEventSchema,
@@ -246,5 +255,89 @@ describe('@dkg-mini/shared DaemonWsEventSchema services_health', () => {
       timestamp: new Date().toISOString(),
     };
     expect(DaemonWsEventSchema.safeParse(invalid).success).toBe(false);
+  });
+});
+
+describe('@dkg-mini/shared deterministic SWM identity key derivation', () => {
+  const seed = new Uint8Array(32).fill(0x42);
+
+  it('derives identical signing and encryption keypairs for the same seed', () => {
+    const first = deriveSwmIdentityKeypairsFromSeed(seed);
+    const second = deriveSwmIdentityKeypairsFromSeed(seed);
+
+    expect(second.signing.publicKeyB64).toBe(first.signing.publicKeyB64);
+    expect(second.signing.privateKeyPkcs8B64).toBe(first.signing.privateKeyPkcs8B64);
+    expect(second.encryption.publicKeyB64).toBe(first.encryption.publicKeyB64);
+    expect(second.encryption.privateKeyPkcs8B64).toBe(first.encryption.privateKeyPkcs8B64);
+
+    // Raw Ed25519/X25519 public keys are exactly 32 bytes once decoded.
+    expect(Buffer.from(first.signing.publicKeyB64, 'base64url').length).toBe(32);
+    expect(Buffer.from(first.encryption.publicKeyB64, 'base64url').length).toBe(32);
+    expect(first.signing.publicKeyB64).not.toBe(first.encryption.publicKeyB64);
+  });
+
+  it('derives distinct keys for distinct seeds', () => {
+    const otherSeed = new Uint8Array(32).fill(0x24);
+    const baseline = deriveSwmIdentityKeypairsFromSeed(seed);
+    const other = deriveSwmIdentityKeypairsFromSeed(otherSeed);
+
+    expect(other.signing.publicKeyB64).not.toBe(baseline.signing.publicKeyB64);
+    expect(other.signing.privateKeyPkcs8B64).not.toBe(baseline.signing.privateKeyPkcs8B64);
+    expect(other.encryption.publicKeyB64).not.toBe(baseline.encryption.publicKeyB64);
+    expect(other.encryption.privateKeyPkcs8B64).not.toBe(baseline.encryption.privateKeyPkcs8B64);
+  });
+
+  it('rejects seeds shorter than 16 bytes and accepts boundary-length seeds', () => {
+    expect(() => deriveSwmIdentityKeypairsFromSeed(new Uint8Array(0))).toThrow();
+    expect(() => deriveSwmIdentityKeypairsFromSeed(new Uint8Array(8))).toThrow();
+    expect(() => deriveSwmIdentityKeypairsFromSeed(new Uint8Array(15))).toThrow();
+    expect(() => deriveSwmIdentityKeypairsFromSeed(new Uint8Array(16))).not.toThrow();
+  });
+
+  it('produces a signing keypair that signs verifiable SWM v2 packets', () => {
+    const { signing } = deriveSwmIdentityKeypairsFromSeed(seed);
+    const teamKey = Buffer.alloc(32, 0x11);
+
+    const packet = encryptSwmPacketV2({
+      payload: {
+        kind: 'key_rotation',
+        senderHandle: '@alice',
+        grants: [],
+      },
+      key: teamKey,
+      kid: 'kid_test_12345678',
+      senderId: 'actor_sender_123456',
+      senderSigningKey: signing,
+      seq: 1,
+    });
+
+    expect(packet.senderPublicKey).toBe(signing.publicKeyB64);
+    expect(verifySwmPacketV2Signature(packet)).toBe(true);
+
+    // Any header mutation must invalidate the Ed25519 signature.
+    expect(verifySwmPacketV2Signature({ ...packet, seq: 2 })).toBe(false);
+
+    const decoded = decryptSwmPacketV2(packet, teamKey);
+    expect(decoded.kind).toBe('key_rotation');
+  });
+
+  it('round-trips an X25519 team key grant sealed to a derived encryption key', () => {
+    const peerA = deriveSwmIdentityKeypairsFromSeed(new Uint8Array(32).fill(0x01));
+    const peerB = deriveSwmIdentityKeypairsFromSeed(new Uint8Array(32).fill(0x02));
+    expect(peerA.encryption.publicKeyB64).not.toBe(peerB.encryption.publicKeyB64);
+
+    const teamKey = Buffer.alloc(32, 0x5a);
+    const grant = sealTeamKeyForPeer({
+      recipientActorId: 'actor_peer_b_123456',
+      recipientEncPublicKeyB64: peerB.encryption.publicKeyB64,
+      kid: 'kid_teamb_12345678',
+      teamKey,
+    });
+
+    const unsealed = unsealTeamKeyFromPeer(grant, peerB.encryption.privateKeyPkcs8B64);
+    expect(unsealed.toString('base64url')).toBe(teamKey.toString('base64url'));
+
+    // A different identity must not be able to unseal the grant.
+    expect(() => unsealTeamKeyFromPeer(grant, peerA.encryption.privateKeyPkcs8B64)).toThrow();
   });
 });

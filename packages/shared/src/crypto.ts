@@ -136,12 +136,28 @@ export interface SwmKeypair {
   privateKeyPkcs8B64: string;
 }
 
+/** Alias for clarity at call sites that distinguish SWM signing keys from encryption keys. */
+export type SwmSigningKeypair = SwmKeypair;
+export type SwmEncryptionKeypair = SwmKeypair;
+
 const SCRYPT_N = 16_384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
 const KEY_GRANT_INFO = Buffer.from('dkg-mini-swm-key-grant-v2', 'utf8');
+
+/**
+ * Decodes PKCS#8 material stored as either standard base64 (deterministic identity keys)
+ * or URL-safe base64 (locally generated keys).
+ */
+function decodePrivateKeyPkcs8B64(value: string): Buffer {
+  return value.includes('+') || value.includes('/')
+    ? Buffer.from(value, 'base64')
+    : Buffer.from(value, 'base64url');
+}
 
 /** Stable short key identifier (`kid_<16 hex>`). */
 export function computeKeyId(keyBytes: Buffer): string {
@@ -202,6 +218,61 @@ export function generateSwmEncryptionKeypair(): SwmKeypair {
   return {
     publicKeyB64: rawPub.toString('base64url'),
     privateKeyPkcs8B64: pkcs8.toString('base64url'),
+  };
+}
+
+/**
+ * Derives deterministic SWM identity signing (Ed25519) and encryption (X25519) keypairs
+ * from an account seed. This keeps SWM peer key pinning stable across devices when the
+ * same 12-word recovery phrase is restored.
+ */
+export function deriveSwmIdentityKeypairsFromSeed(seed: Uint8Array): {
+  signing: SwmSigningKeypair;
+  encryption: SwmEncryptionKeypair;
+} {
+  if (!seed || seed.length < 16) {
+    throw new Error('SWM identity seed must be at least 16 bytes');
+  }
+
+  const seedBytes = Buffer.from(seed);
+  const hkdfSalt = Buffer.from('dkg-mini-swm-identity-v1', 'utf8');
+
+  const signSeed = Buffer.from(
+    hkdfSync('sha256', seedBytes, hkdfSalt, Buffer.from('ed25519-sign', 'utf8'), 32),
+  );
+  const signingPkcs8Der = Buffer.concat([ED25519_PKCS8_PREFIX, signSeed]);
+  const signingPrivate = createPrivateKey({
+    key: signingPkcs8Der,
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const signingSpki = createPublicKey(signingPrivate).export({ format: 'der', type: 'spki' });
+  const signingRawPublic = signingSpki.subarray(signingSpki.length - 32);
+
+  const encSeed = Buffer.from(
+    hkdfSync('sha256', seedBytes, hkdfSalt, Buffer.from('x25519-enc', 'utf8'), 32),
+  );
+  const encryptionPkcs8Der = Buffer.concat([X25519_PKCS8_PREFIX, encSeed]);
+  const encryptionPrivate = createPrivateKey({
+    key: encryptionPkcs8Der,
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const encryptionSpki = createPublicKey(encryptionPrivate).export({
+    format: 'der',
+    type: 'spki',
+  });
+  const encryptionRawPublic = encryptionSpki.subarray(encryptionSpki.length - 32);
+
+  return {
+    signing: {
+      publicKeyB64: signingRawPublic.toString('base64url'),
+      privateKeyPkcs8B64: signingPkcs8Der.toString('base64'),
+    },
+    encryption: {
+      publicKeyB64: encryptionRawPublic.toString('base64url'),
+      privateKeyPkcs8B64: encryptionPkcs8Der.toString('base64'),
+    },
   };
 }
 
@@ -322,7 +393,7 @@ export function encryptSwmPacketV2(input: {
     ct: ct.toString('base64url'),
   };
   const privateKey = createPrivateKey({
-    key: Buffer.from(input.senderSigningKey.privateKeyPkcs8B64, 'base64url'),
+    key: decodePrivateKeyPkcs8B64(input.senderSigningKey.privateKeyPkcs8B64),
     format: 'der',
     type: 'pkcs8',
   });
@@ -394,7 +465,7 @@ export function unsealTeamKeyFromPeer(
 ): Buffer {
   const parsed = SwmKeyGrantSchema.parse(grant);
   const priv = createPrivateKey({
-    key: Buffer.from(recipientEncPrivateKeyPkcs8B64, 'base64url'),
+    key: decodePrivateKeyPkcs8B64(recipientEncPrivateKeyPkcs8B64),
     format: 'der',
     type: 'pkcs8',
   });

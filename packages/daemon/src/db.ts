@@ -72,7 +72,9 @@ import {
 import {
   generateSwmEncryptionKeypair,
   generateSwmSigningKeypair,
+  type SwmEncryptionKeypair,
   type SwmKeypair,
+  type SwmSigningKeypair,
 } from '@dkg-mini/shared/crypto';
 import type { DaemonConfig } from './config.js';
 import { LocalSecretVault } from './vault.js';
@@ -2751,6 +2753,78 @@ export class DaemonStore {
       .prepare(`UPDATE actors SET swm_public_key = ?, swm_enc_public_key = ? WHERE actor_id = ?`)
       .run(signPub, encPub, actorId);
     return { signPublicKey: signPub, encPublicKey: encPub };
+  }
+
+  /**
+   * Seeds SWM v2 identity keys derived from the 12-word recovery phrase. Existing keys are left
+   * untouched unless `overwrite` is true, in which case the actor's key material is replaced while
+   * preserving the sender sequence counter.
+   */
+  public seedActorSwmKeys(
+    actorId: string,
+    keys: { signing: SwmSigningKeypair; encryption: SwmEncryptionKeypair },
+    options?: { overwrite?: boolean },
+  ): { publicKeyB64: string; encPublicKeyB64: string } {
+    const signPublicKey = keys.signing.publicKeyB64;
+    const encPublicKey = keys.encryption.publicKeyB64;
+    const signPrivateKeyEnc = this.vault.encrypt(keys.signing.privateKeyPkcs8B64);
+    const encPrivateKeyEnc = this.vault.encrypt(keys.encryption.privateKeyPkcs8B64);
+    const overwrite = options?.overwrite === true;
+    const now = nowIso();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare(`SELECT actor_id FROM actor_keys WHERE actor_id = ? LIMIT 1`)
+        .get(actorId) as RawRow | undefined;
+
+      if (existing) {
+        if (overwrite) {
+          this.db
+            .prepare(
+              `UPDATE actor_keys
+               SET sign_public_key = ?, sign_private_key_pkcs8 = ?, enc_public_key = ?, enc_private_key_pkcs8 = ?
+               WHERE actor_id = ?`,
+            )
+            .run(signPublicKey, signPrivateKeyEnc, encPublicKey, encPrivateKeyEnc, actorId);
+        }
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO actor_keys (
+              actor_id, sign_public_key, sign_private_key_pkcs8, enc_public_key, enc_private_key_pkcs8, next_seq, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .run(actorId, signPublicKey, signPrivateKeyEnc, encPublicKey, encPrivateKeyEnc, now);
+      }
+
+      if (overwrite) {
+        this.db
+          .prepare(
+            `UPDATE actors
+             SET swm_public_key = ?, swm_enc_public_key = ?, updated_at = ?
+             WHERE actor_id = ?`,
+          )
+          .run(signPublicKey, encPublicKey, now, actorId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE actors
+             SET swm_public_key = COALESCE(swm_public_key, ?),
+                 swm_enc_public_key = COALESCE(swm_enc_public_key, ?),
+                 updated_at = ?
+             WHERE actor_id = ?`,
+          )
+          .run(signPublicKey, encPublicKey, now, actorId);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { publicKeyB64: signPublicKey, encPublicKeyB64: encPublicKey };
   }
 
   public getActorSwmSigningKey(actorId: string): SwmKeypair {

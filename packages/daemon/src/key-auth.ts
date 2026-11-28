@@ -7,6 +7,7 @@ import {
   type AuthSessionState,
   type DaemonWsEvent,
 } from '@dkg-mini/shared';
+import { deriveSwmIdentityKeypairsFromSeed } from '@dkg-mini/shared/crypto';
 import { z } from 'zod';
 import { RECOVERY_BACKUP_PENDING_PREFIX, type DaemonStore } from './db.js';
 import type { LocalSecretVault } from './vault.js';
@@ -232,6 +233,17 @@ export function deriveEd25519KeypairFromPhrase(phrase: string): {
   return { normalizedPhrase, privateKey, publicKeyHex };
 }
 
+/**
+ * Deterministically derive the SWM v2 signing and encryption keypairs from a normalized
+ * 12-word recovery phrase. Restoring the same phrase on a new device must reproduce the
+ * exact same SWM identity so peer key pinning and sealed team-key grants keep working.
+ */
+export function deriveSwmKeysFromPhrase(phrase: string) {
+  const normalizedPhrase = normalizeRecoveryPhrase(phrase);
+  const seed = crypto.pbkdf2Sync(normalizedPhrase, PBKDF2_SALT, PBKDF2_ITERATIONS, 32, 'sha256');
+  return deriveSwmIdentityKeypairsFromSeed(seed);
+}
+
 /** Sign a UTF-8 message with an Ed25519 private key and return a 128-char hex signature. */
 export function signEd25519Hex(privateKey: crypto.KeyObject, message: string): string {
   return crypto.sign(null, Buffer.from(message, 'utf8'), privateKey).toString('hex');
@@ -343,6 +355,7 @@ export class KeyAuthService {
   private persistKeySession(
     account: z.infer<typeof RemoteKeyAccountSchema>,
     publicKeyHex: string,
+    swmKeys?: ReturnType<typeof deriveSwmKeysFromPhrase>,
   ): { session: AuthSessionState; self: ActorIdentity; inviteCard: string } {
     const resolvedPublicKey = (account.publicKey ?? publicKeyHex).toLowerCase();
     const resolvedEmail =
@@ -358,6 +371,9 @@ export class KeyAuthService {
       createdAt: account.createdAt,
       lastLoginAt: account.lastLoginAt,
     });
+    if (swmKeys) {
+      this.store.seedActorSwmKeys(account.actorId, swmKeys, { overwrite: true });
+    }
     // Keep a legacy copy until the user verifies their backup, even on a fresh login.
     if (!this.legacyPhrase(account.actorId)) {
       this.store.setSetting(
@@ -560,7 +576,11 @@ export class KeyAuthService {
       regResult = await registerWith(1);
     }
 
-    const { session, self, inviteCard } = this.persistKeySession(regResult.account, publicKeyHex);
+    const { session, self, inviteCard } = this.persistKeySession(
+      regResult.account,
+      publicKeyHex,
+      deriveSwmKeysFromPhrase(recoveryPhrase),
+    );
 
     // Mandatory one-time backup (#219): pending until the user re-enters the challenge words.
     this.store.setSetting(`${RECOVERY_BACKUP_PENDING_PREFIX}${regResult.account.actorId}`, '1');
@@ -601,7 +621,11 @@ export class KeyAuthService {
       RemoteKeyLoginResponseSchema,
     );
 
-    const { session, self, inviteCard } = this.persistKeySession(loginResult.account, publicKeyHex);
+    const { session, self, inviteCard } = this.persistKeySession(
+      loginResult.account,
+      publicKeyHex,
+      deriveSwmKeysFromPhrase(input.recoveryPhrase),
+    );
 
     return {
       verified: true,
