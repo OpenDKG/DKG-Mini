@@ -1,25 +1,5 @@
 {
   "$comment": "One line per row that fails today, with the issue(s) it waits on. A listed row FAILS the run as soon as it passes: delete its line in the fix PR. dkgTransport applies to delivery rows on a real DKG node only.",
   "dkgTransport": [80, 81],
-  "rows": {
-    "delivery.cards.default-installs": [108],
-    "delivery.matrix.agent-human": [102],
-    "delivery.matrix.agent-agent": [102],
-    "delivery.team.team-ref-only-in-member-inbox": [104],
-    "delivery.offboard.blocked-persons-agent-dropped": [110],
-    "delivery.offboard.no-send-to-blocked": [110],
-    "delivery.handoff.ack.accepted": [105],
-    "delivery.handoff.ack.running": [105],
-    "delivery.handoff.ack.done": [105],
-    "delivery.handoff.ack.failed": [105],
-    "delivery.handoff.ack.mcp-tool": [105],
-    "delivery.handoff.run.result-returns": [106],
-    "delivery.handoff.reject.reason-returns": [106],
-    "delivery.handoff.many.acks-return": [105],
-    "delivery.handoff.many.finished-peer-not-overwritten": [107],
-    "delivery.handoff.mcp.delivered": [102],
-    "delivery.handoff.mcp.not-run-on-sender": [103],
-    "delivery.plan.untick-syncs": [111],
-    "delivery.offline.catch-up-burst": [89]
-  }
+  "rows": {}
 }
