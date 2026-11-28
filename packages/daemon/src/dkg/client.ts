@@ -871,8 +871,10 @@ export class DkgBridge {
   }
 
   private getApiUrl(): string {
+    const stored = this.store.getSetting('dkgApiUrl')?.trim();
+    if (stored) return stored.replace(/\/+$/, '');
     if (this.discoveredApiUrl) return this.discoveredApiUrl;
-    return (this.store.getSetting('dkgApiUrl') ?? this.config.dkgApiUrl).replace(/\/+$/, '');
+    return this.config.dkgApiUrl.replace(/\/+$/, '');
   }
 
   private getContextGraphId(): string {
