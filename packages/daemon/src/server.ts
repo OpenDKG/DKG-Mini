@@ -686,11 +686,21 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'POST' && isPairingComplete) {
         const input = PairingCompleteSchema.parse(await readJsonBody(req, 4096));
+        // Guesses from a context that fails the normal Host/Origin checks (any web page, an
+        // untrusted tunnel host) are limited per source and cannot burn the owner's code.
+        let trusted = true;
+        try {
+          checkRequestContext(req);
+        } catch {
+          trusted = false;
+        }
         const result = deviceAuth.completePairing({
           code: input.code,
           deviceName: input.deviceName,
           origin: corsOrigin ?? undefined,
           hostHeader: req.headers.host,
+          trusted,
+          sourceKey: `${corsOrigin ?? 'no-origin'}|${req.headers.host ?? ''}`,
         });
         sendJson(res, 201, result);
         return;

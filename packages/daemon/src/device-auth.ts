@@ -24,6 +24,10 @@ export const CONNECTION_FILE = 'connection.json';
 const PAIRED_DEVICES_SETTING = 'paired_devices_v1';
 const PAIRING_CODE_TTL_MS = 5 * 60_000;
 const PAIRING_CODE_MAX_FAILURES = 5;
+/** Wrong guesses one untrusted source (Origin + Host) may make before it is refused. */
+const PAIRING_UNTRUSTED_MAX_PER_SOURCE = 5;
+/** All untrusted sources together; past this the code is burned (bounds a spoofing guesser). */
+const PAIRING_UNTRUSTED_MAX_TOTAL = 50;
 const PAIRING_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I/L
 const WS_TICKET_TTL_MS = 30_000;
 const WS_TICKET_MAX_OUTSTANDING = 256;
@@ -178,11 +182,13 @@ export interface PairedDevice {
 export type PublicPairedDevice = Omit<PairedDevice, 'tokenHash'>;
 
 export class PairingError extends Error {
-  public readonly status = 401;
-  public readonly code = 'PAIRING_CODE_INVALID';
-  constructor() {
-    super('Pairing code is invalid or expired');
+  public readonly status: number;
+  public readonly code: string;
+  constructor(rateLimited = false) {
+    super(rateLimited ? 'Too many wrong pairing codes from here; ask for a new code' : 'Pairing code is invalid or expired');
     this.name = 'PairingError';
+    this.status = rateLimited ? 429 : 401;
+    this.code = rateLimited ? 'PAIRING_RATE_LIMITED' : 'PAIRING_CODE_INVALID';
   }
 }
 
@@ -196,7 +202,15 @@ export class DeviceAuth {
   private readonly store: DaemonStore;
   private readonly installToken: string;
   private readonly now: () => number;
-  private pairing: { code: string; expiresAt: number; failures: number } | null = null;
+  private pairing: {
+    code: string;
+    expiresAt: number;
+    /** Wrong guesses from trusted contexts (the app, loopback): five burn the code. */
+    failures: number;
+    /** Wrong guesses per untrusted source; they never burn the code on their own. */
+    untrusted: Map<string, number>;
+    untrustedTotal: number;
+  } | null = null;
   private readonly wsTickets = new Map<string, { expiresAt: number; principal: AuthPrincipal }>();
 
   constructor(options: DeviceAuthOptions) {
@@ -272,7 +286,7 @@ export class DeviceAuth {
     for (let i = 0; i < 10; i++) raw += PAIRING_ALPHABET[bytes[i]! % PAIRING_ALPHABET.length];
     const code = `${raw.slice(0, 5)}-${raw.slice(5)}`;
     const expiresAt = this.now() + PAIRING_CODE_TTL_MS;
-    this.pairing = { code, expiresAt, failures: 0 };
+    this.pairing = { code, expiresAt, failures: 0, untrusted: new Map(), untrustedTotal: 0 };
     return { code, expiresAt: new Date(expiresAt).toISOString() };
   }
 
@@ -281,24 +295,42 @@ export class DeviceAuth {
   }
 
   /**
-   * Exchange a pairing code for a device token. The code is single use, expires after five
-   * minutes and is burned after five wrong guesses.
+   * Exchange a pairing code for a device token. The code is single use and expires after five
+   * minutes. Five wrong guesses from a trusted context (one that passes the Host and Origin
+   * checks) burn it. Guesses from an untrusted context (any web page, a tunnel) are counted per
+   * source: five wrong ones refuse that source (429) but leave the owner's code usable, so a
+   * drive-by page cannot deny pairing; fifty from all such sources together burn the code.
    */
   public completePairing(input: {
     code: string;
     deviceName?: string;
     origin?: string;
     hostHeader?: string;
+    /** Whether the request passed the Host and Origin checks; default true (direct callers). */
+    trusted?: boolean;
+    /** Key of an untrusted source, e.g. `${origin}|${host}`. */
+    sourceKey?: string;
   }): { token: string; device: PublicPairedDevice } {
     const active = this.pairing;
     if (!active || active.expiresAt < this.now()) {
       this.pairing = null;
       throw new PairingError();
     }
+    const trusted = input.trusted ?? true;
+    const sourceKey = input.sourceKey ?? 'unknown';
+    if (!trusted && (active.untrusted.get(sourceKey) ?? 0) >= PAIRING_UNTRUSTED_MAX_PER_SOURCE) {
+      throw new PairingError(true);
+    }
     const provided = input.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!timingSafeEqualStr(provided, active.code.replace('-', ''))) {
-      active.failures += 1;
-      if (active.failures >= PAIRING_CODE_MAX_FAILURES) this.pairing = null;
+      if (trusted) {
+        active.failures += 1;
+        if (active.failures >= PAIRING_CODE_MAX_FAILURES) this.pairing = null;
+      } else {
+        active.untrusted.set(sourceKey, (active.untrusted.get(sourceKey) ?? 0) + 1);
+        active.untrustedTotal += 1;
+        if (active.untrustedTotal >= PAIRING_UNTRUSTED_MAX_TOTAL) this.pairing = null;
+      }
       throw new PairingError();
     }
     this.pairing = null;
