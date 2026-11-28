@@ -109,6 +109,7 @@ import {
   saveUiCustomization,
   SPRING_COZY,
 } from './lib/theme';
+import { mergeRun, mergeRunList } from './lib/runState';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -578,6 +579,7 @@ export function App() {
 
   // Load initial daemon state
   const refreshAll = useCallback(async () => {
+    const requestedAt = Date.now();
     try {
       const [
         health,
@@ -623,7 +625,7 @@ export function App() {
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
       setTeams(fetchedTeams);
-      setRuns(fetchedHandoffs.runs);
+      setRuns((prev) => mergeRunList(prev, fetchedHandoffs.runs, requestedAt));
       setStagedAttachments(fetchedStaging);
       setClipboardHistory(fetchedClipboard.slice(0, 20));
       const normalizedLogs: Record<string, HandoffLogLine[]> = {};
@@ -718,7 +720,7 @@ export function App() {
             setItems((prev) => prev.filter((i) => i.id !== event.itemId));
             break;
           case 'handoff_status':
-            setRuns((prev) => [event.run, ...prev.filter((r) => r.runId !== event.run.runId)]);
+            setRuns((prev) => mergeRun(prev, event.run));
             if (event.run.status === 'awaiting_approval') {
               flashMood('alert', 0);
               playChimeIfAllowed(playAlertChime);
@@ -2355,7 +2357,7 @@ export function App() {
 
     if (payload.hasLocalTarget && daemonOnline && !item.id.startsWith('local_')) {
       const { run } = await daemonApi.runHandoff(item.id);
-      setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+      setRuns((prev) => mergeRun(prev, run));
     } else if (!payload.hasLocalTarget) {
       showBanner(`Handoff dispatched via Team SWM to ${payload.targetHandle}`);
     }
@@ -3415,20 +3417,20 @@ export function App() {
                           onRunHandoff={async (itemId) => {
                             if (daemonOnline) {
                               const { run } = await daemonApi.runHandoff(itemId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                              setRuns((prev) => mergeRun(prev, run));
                             }
                           }}
                           onApproveRun={async (runId) => {
                             if (daemonOnline) {
                               const { run } = await daemonApi.approveHandoff(runId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                              setRuns((prev) => mergeRun(prev, run));
                             }
                             flashMood('happy', 1600);
                           }}
                           onRejectRun={async (runId) => {
                             if (daemonOnline) {
                               const { run } = await daemonApi.rejectHandoff(runId);
-                              setRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)]);
+                              setRuns((prev) => mergeRun(prev, run));
                             }
                             flashMood('idle', 0);
                           }}
