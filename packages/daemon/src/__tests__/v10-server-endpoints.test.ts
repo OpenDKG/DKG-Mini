@@ -490,13 +490,13 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
       startSchedulers: false,
       fetchFn: async (input) => {
         const url = String(input);
-        if (url.includes('api.github.com/repos/OpenDKG/DKG-Mini/releases/latest')) {
+        if (url.includes('api.github.com/repos/a-51-50/DKG-Mini/releases/latest')) {
           return new Response(
             JSON.stringify({
               tag_name: 'v9.9.0',
               prerelease: false,
               draft: false,
-              html_url: 'https://github.com/OpenDKG/DKG-Mini/releases/tag/v9.9.0',
+              html_url: 'https://github.com/a-51-50/DKG-Mini/releases/tag/v9.9.0',
               published_at: '2026-11-27T18:00:00Z',
               body: '- Added MCP JSON-RPC endpoint\n- Added DKG-Wiki promotion',
             }),
