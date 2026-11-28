@@ -254,9 +254,18 @@ describe('HTTP + WebSocket Server Integration', () => {
       const unauthRes = await fetch(`${baseUrl}/api/items`);
       expect(unauthRes.status).toBe(401);
 
-      // Connect WebSocket with ?token= query param
+      // A long-lived token in the URL is refused (#24); browsers use a one-time ticket instead
+      const queryTokenWs = await new Promise<string>((resolve) => {
+        const probe = new WebSocket(`ws://${addr.host}:${addr.port}/ws?token=dev-secret-token-42`);
+        probe.addEventListener('open', () => { probe.close(); resolve('open'); }, { once: true });
+        probe.addEventListener('error', () => resolve('error'), { once: true });
+      });
+      expect(queryTokenWs).toBe('error');
+      const ticketRes = await fetch(`${baseUrl}/api/ws/ticket`, { method: 'POST', headers: authHeaders });
+      expect(ticketRes.status).toBe(201);
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
       const wsEvents: DaemonWsEvent[] = [];
-      const ws = new WebSocket(`ws://${addr.host}:${addr.port}/ws?token=dev-secret-token-42`);
+      const ws = new WebSocket(`ws://${addr.host}:${addr.port}/ws?ticket=${encodeURIComponent(ticket)}`);
       await new Promise<void>((resolve, reject) => {
         ws.addEventListener('open', () => resolve(), { once: true });
         ws.addEventListener('error', (err) => reject(err), { once: true });

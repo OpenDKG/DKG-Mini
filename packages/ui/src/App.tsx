@@ -116,6 +116,7 @@ import { ModeBar } from './components/workspace/ModeBar';
 import { MagicInput } from './components/workspace/MagicInput';
 import { ClipboardChip } from './components/workspace/ClipboardChip';
 import { ContextMenu, type ContextMenuState } from './components/workspace/ContextMenu';
+import { RecoveryBackupGate } from './components/workspace/RecoveryBackupGate';
 import { NoteWorkspace } from './components/workspace/NoteWorkspace';
 import type { HandoffLogLine } from './components/workspace/HandoffWorkspace';
 import type { TeamRecipientPickerValue } from './components/workspace/TeamRecipientPicker';
@@ -3764,6 +3765,9 @@ export function App() {
           />
         )}
       </AnimatePresence>
+
+      {/* #219: mandatory one-time recovery phrase backup (new accounts and upgraded installs) */}
+      <RecoveryBackupGate daemonOnline={daemonOnline} actorId={selfIdentity.actorId} />
     </div>
   );
 }

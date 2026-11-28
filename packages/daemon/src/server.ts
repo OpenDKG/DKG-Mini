@@ -37,7 +37,23 @@ import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
-import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
+import {
+  AccessDeniedError,
+  OriginPolicy,
+  isHttpsOrLoopbackUrl,
+  isJsonContentType,
+  isLoopbackHostname,
+  bindTokenWeakness,
+} from './access-control.js';
+import { DeviceAuth, PairingError, resolveInstallToken, type AuthPrincipal } from './device-auth.js';
+import { isStaticUiPath, resolveUiDir, serveStaticUi } from './static-ui.js';
+import {
+  DEFAULT_TEAM_SWM_PASSPHRASE,
+  EXAMPLE_TEAM_SWM_PASSPHRASE,
+  loadConfig,
+  type AiProviderKind,
+  type DaemonConfig,
+} from './config.js';
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { detectHarnesses } from './harnesses.js';
@@ -74,7 +90,7 @@ import {
 } from './security/blackbox.js';
 import { UpdateChecker, type UpdateStatus as CheckerUpdateStatus } from './updater.js';
 import { DkgWikiBridge } from './wiki.js';
-import { WsHub } from './ws.js';
+import { WsHub, type WsHubOptions } from './ws.js';
 
 const UpdateSelfSchema = z.object({
   handle: z.string().min(2).optional(),
@@ -92,16 +108,61 @@ const ImportCardSchema = z.object({
   displayName: z.string().min(1).max(64).optional(),
 }); 
 
+const PairingCompleteSchema = z.object({
+  code: z.string().trim().min(1).max(32),
+  deviceName: z.string().trim().max(64).optional(),
+});
+
+/**
+ * Service URLs set through the API (#21): https, or http on loopback only. A remote http
+ * endpoint can still be configured by the machine owner in .env (DKG_API_URL, OPENCODE_URL,
+ * OLLAMA_HOST), which an API caller cannot change.
+ */
+function serviceUrl(field: string) {
+  return z
+    .string()
+    .url()
+    .refine((v) => isHttpsOrLoopbackUrl(v), {
+      message: `${field} must use https, or http on this machine (127.0.0.1/localhost/::1)`,
+    });
+}
+
+/** Minimum accepted by the settings API (#14). The shared crypto layer itself needs >= 8. */
+export const MIN_TEAM_PASSPHRASE_LENGTH = 12;
+const KNOWN_TEAM_PASSPHRASES = new Set(
+  [DEFAULT_TEAM_SWM_PASSPHRASE, EXAMPLE_TEAM_SWM_PASSPHRASE].map((p) => p.toLowerCase()),
+);
+
+/** Empty means "reset to the configured default"; anything else must be usable and not a known default. */
+export function teamPassphraseProblem(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length < MIN_TEAM_PASSPHRASE_LENGTH) {
+    return `Team passphrase must be at least ${MIN_TEAM_PASSPHRASE_LENGTH} characters`;
+  }
+  if (KNOWN_TEAM_PASSPHRASES.has(trimmed.toLowerCase())) {
+    return 'Team passphrase must not be a built-in default or the example value';
+  }
+  return null;
+}
+
 const UpdateSettingsSchema = z.object({
   aiProvider: z
     .enum(['auto', 'opencode', 'openrouter', 'anthropic', 'gemini', 'ollama', 'heuristic'])
     .optional(),
-  opencodeUrl: z.string().url().optional(),
-  ollamaHost: z.string().url().optional(),
+  opencodeUrl: serviceUrl('opencodeUrl').optional(),
+  ollamaHost: serviceUrl('ollamaHost').optional(),
   ollamaModel: z.string().min(1).optional(),
   aiProviderApiKey: z.string().max(512).optional(),
-  teamSwmPassphrase: z.string().max(256).optional(),
-  dkgApiUrl: z.string().url().optional(),
+  teamSwmPassphrase: z
+    .string()
+    .max(256)
+    .superRefine((value, ctx) => {
+      const problem = teamPassphraseProblem(value);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    })
+    .optional(),
+  dkgApiUrl: serviceUrl('dkgApiUrl').optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
   guardMode: GuardModeSchema.optional(),
@@ -193,12 +254,16 @@ const WikiPromoteSchema = z
 
 export interface CreateDaemonAppOptions {
   config?: DaemonConfig;
+  /** WebSocket hub tuning (tests shorten the #130 heartbeat). */
+  wsHub?: WsHubOptions;
   dataDir?: string;
   guard?: BlackboxGuard;
   antiSpam?: SwmAntiSpamGuard;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
   startSchedulers?: boolean;
+  /** Directory of the built UI to serve; defaults to resolveUiDir() (DKG_MINI_UI_DIR or packages/ui/dist). */
+  uiDir?: string | null;
 }
 
 export interface DaemonApp {
@@ -216,6 +281,9 @@ export interface DaemonApp {
   mcpServer: DkgMiniMcpServer;
   updateChecker: UpdateChecker;
   wikiBridge: DkgWikiBridge;
+  /** The per-install bearer token (DEVICE_BEARER_TOKEN or <dataDir>/device-token). */
+  authToken: string;
+  deviceAuth: DeviceAuth;
   server: http.Server;
   listen: () => Promise<{ host: string; port: number }>;
   close: () => Promise<void>;
@@ -262,19 +330,12 @@ class HttpError extends Error {
   }
 }
 
-function constantTimeTokenMatch(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+/** CORS headers for an Origin that already passed OriginPolicy. Never reflects an unchecked Origin. */
+function setCorsHeaders(res: ServerResponse, allowedOrigin: string): void {
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Max-Age', '86400');
+  res.setHeader('Access-Control-Max-Age', '600');
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -284,10 +345,50 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
+const RecoveryBackupConfirmSchema = z
+  .object({
+    words: z.record(z.string().regex(/^\d{1,2}$/), z.string().max(32)).optional(),
+    recoveryPhrase: z.string().max(400).optional(),
+  })
+  .refine((v) => Boolean(v.words) !== Boolean(v.recoveryPhrase), { message: 'Send either words or recoveryPhrase' });
+
+/** Error contract for other lanes: `status` 400-499 or 503 plus a stable string `code`. */
+export function isTypedClientError(err: unknown): err is Error & { status: number; code: string } {
+  if (!(err instanceof Error)) return false;
+  const { status, code } = err as { status?: unknown; code?: unknown };
+  return (
+    typeof status === 'number' &&
+    ((status >= 400 && status < 500) || status === 503) &&
+    typeof code === 'string' &&
+    /^[A-Z][A-Z0-9_]{2,63}$/.test(code)
+  );
+}
+
+/** Routes that change where secrets go or how content is guarded: install token only (#6). */
+const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  // The recovery phrase backup (#219) happens in the desktop app only.
+  ['POST', '/api/auth/key/legacy-backup/reveal'],
+  ['POST', '/api/auth/key/backup/confirm'],
+  ['PUT', '/api/settings'],
+  ['PATCH', '/api/wiki/settings'],
+  ['PATCH', '/api/updates/settings'],
+];
+
+function isInstallOnlyRoute(method: string, pathname: string): boolean {
+  return INSTALL_ONLY_ROUTES.some(([m, p]) => m === method && p === pathname);
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes = 2 * 1024 * 1024,
 ): Promise<unknown> {
+  // Only JSON bodies are accepted, so a cross-site "simple" request (text/plain, form
+  // encodings) can never be parsed as an API call without a CORS preflight (#4).
+  const contentType = req.headers['content-type'];
+  if (contentType !== undefined && !isJsonContentType(contentType)) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+
   const chunks: Buffer[] = [];
   let totalSize = 0;
 
@@ -302,6 +403,9 @@ async function readJsonBody(
 
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
+  if (contentType === undefined) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
   try {
     return JSON.parse(raw);
   } catch {
@@ -333,7 +437,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const config = options.config ?? loadConfig();
   const dataDir = options.dataDir ?? config.dataDir;
   const store = new DaemonStore(dataDir);
-  const wsHub = new WsHub();
+  const wsHub = new WsHub(options.wsHub);
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
   const guard = options.guard ?? new BlackboxGuard();
   const antiSpam = options.antiSpam ?? new SwmAntiSpamGuard();
@@ -388,6 +492,21 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   };
 
   let runnerRef: AgentRunner;
+
+  /**
+   * Publishing to the DKG runs after the HTTP response. A failure there (unreachable node,
+   * bad stored passphrase, ...) must be logged, never left as an unhandled rejection that
+   * takes the whole daemon down (#14).
+   */
+  const publishInBackground = (item: WorkspaceItem): void => {
+    dkg.publishItem(item).catch((err: unknown) => {
+      console.error(
+        `[dkg-mini/daemon] background publish of item ${item.id} failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    });
+  };
 
   const dkg = new DkgBridge({
     store,
@@ -476,7 +595,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     antiSpam,
     broadcast,
-    onItemCreated: (item) => dkg.publishItem(item),
+    onItemCreated: async (item) => {
+      try {
+        await dkg.publishItem(item);
+      } catch (err) {
+        console.error(
+          `[dkg-mini/daemon] publish of MCP item ${item.id} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    },
     onHandoffCreated: (item) => runnerRef.startRun(item, { bypassApproval: false }),
   });
 
@@ -492,39 +621,79 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     fetchFn: options.fetchFn as typeof fetch | undefined,
   });
 
-  const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
-    const expected = config.deviceBearerToken;
-    if (!expected) return true;
+  // #6: a token is always required. With no DEVICE_BEARER_TOKEN a per-install secret is
+  // created in the data dir on first start and handed to the app's own clients.
+  const installToken = resolveInstallToken(dataDir, config.deviceBearerToken);
+  const deviceAuth = new DeviceAuth({ store, installToken });
+  const uiDir = options.uiDir === undefined ? resolveUiDir() : options.uiDir;
+  /** Origins of this daemon itself (the served UI), known once listen() has a port. */
+  const selfOrigins: string[] = [];
 
-    const authHeader = req.headers.authorization;
-    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice('Bearer '.length).trim();
-      if (constantTimeTokenMatch(token, expected)) return true;
-    }
+  const originPolicy = new OriginPolicy({
+    boundHost: config.host,
+    allowedHosts: config.allowedHosts ?? [],
+    allowedOrigins: config.allowedOrigins ?? [],
+    extraHosts: () => deviceAuth.pairedHosts(),
+    extraOrigins: () => [...selfOrigins, ...deviceAuth.pairedOrigins()],
+  });
 
-    if (allowQueryToken) {
-      const queryToken = url.searchParams.get('token')?.trim();
-      if (queryToken && constantTimeTokenMatch(queryToken, expected)) return true;
-    }
-
-    return false;
+  /** Host (anti DNS rebinding) and Origin (anti drive-by) checks shared by HTTP and WebSocket. */
+  const checkRequestContext = (req: IncomingMessage): string | null => {
+    originPolicy.assertHost(req);
+    return originPolicy.assertBrowserContext(req);
   };
 
   const server = http.createServer(async (req, res) => {
-    setCorsHeaders(req, res);
+    res.setHeader('Vary', 'Origin');
+    const method = (req.method ?? 'GET').toUpperCase();
+    // Parse with a fixed base: the Host header is checked, never trusted for anything else.
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
 
-    if (req.method === 'OPTIONS') {
+    // The built UI is public static content (no secrets), served before the Host check so a
+    // phone reaching the daemon through a tunnel can load it and then pair (#6).
+    if (uiDir && (method === 'GET' || method === 'HEAD') && isStaticUiPath(pathname)) {
+      if (serveStaticUi(uiDir, pathname, req, res)) return;
+    }
+
+    // Pairing completion is the one API call allowed from a not-yet-trusted Host/Origin: it is
+    // how a PWA on a tunnel hostname becomes trusted. It is guarded by a single-use, five-minute
+    // code that only the owner can create, burned after five wrong guesses.
+    const isPairingComplete = pathname === '/api/pairing/complete';
+
+    let corsOrigin: string | null = null;
+    try {
+      if (isPairingComplete) {
+        corsOrigin = typeof req.headers.origin === 'string' && req.headers.origin !== 'null'
+          ? req.headers.origin
+          : null;
+      } else {
+        corsOrigin = checkRequestContext(req);
+      }
+    } catch (err) {
+      if (err instanceof AccessDeniedError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
+    if (corsOrigin) setCorsHeaders(res, corsOrigin);
+
+    if (method === 'OPTIONS') {
       res.statusCode = 204;
       res.end();
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    const pathname = url.pathname;
-    const method = (req.method ?? 'GET').toUpperCase();
-
     try {
+      const principal: AuthPrincipal | null = deviceAuth.authenticateRequest(req);
+
       if (method === 'GET' && pathname === '/api/health') {
+        if (!principal) {
+          // Unauthenticated probe: liveness only, no version/host/port (#6).
+          sendJson(res, 200, { ok: true, service: '@dkg-mini/daemon', authRequired: true });
+          return;
+        }
         const dkgStatus = dkg.getCachedStatus();
         sendJson(res, 200, {
           ok: true,
@@ -532,15 +701,87 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           version: daemonVersion,
           uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
           dkgConnected: dkgStatus.connected,
-          authRequired: Boolean(config.deviceBearerToken),
+          authRequired: true,
+          principal: principal.kind,
           host: config.host,
           port: config.port,
         });
         return;
       }
 
-      if ((pathname.startsWith('/api/') || pathname === '/mcp') && !isAuthorized(req, url, false)) {
+      if (method === 'POST' && isPairingComplete) {
+        const input = PairingCompleteSchema.parse(await readJsonBody(req, 4096));
+        // Guesses from a context that fails the normal Host/Origin checks (any web page, an
+        // untrusted tunnel host) are limited per source and cannot burn the owner's code.
+        let trusted = true;
+        try {
+          checkRequestContext(req);
+        } catch {
+          trusted = false;
+        }
+        const result = deviceAuth.completePairing({
+          code: input.code,
+          deviceName: input.deviceName,
+          origin: corsOrigin ?? undefined,
+          hostHeader: req.headers.host,
+          trusted,
+          sourceKey: `${corsOrigin ?? 'no-origin'}|${req.headers.host ?? ''}`,
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (!principal) {
         sendJson(res, 401, { error: 'Unauthorized: missing or invalid bearer token' });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/ws/ticket') {
+        sendJson(res, 201, deviceAuth.issueWsTicket(principal));
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // Device pairing management (install token only)
+      // -----------------------------------------------------------------------
+      if (pathname === '/api/pairing/start' || pathname.startsWith('/api/pairing/devices')) {
+        if (principal.kind !== 'install') {
+          sendJson(res, 403, { error: 'Only the desktop app can manage paired devices' });
+          return;
+        }
+        if (method === 'POST' && pathname === '/api/pairing/start') {
+          sendJson(res, 201, deviceAuth.startPairing());
+          return;
+        }
+        if (method === 'DELETE' && pathname === '/api/pairing/start') {
+          deviceAuth.cancelPairing();
+          sendJson(res, 200, { cancelled: true });
+          return;
+        }
+        if (method === 'GET' && pathname === '/api/pairing/devices') {
+          sendJson(res, 200, { devices: deviceAuth.listDevices() });
+          return;
+        }
+        const deviceMatch = pathname.match(/^\/api\/pairing\/devices\/([^/]+)$/);
+        if (method === 'DELETE' && deviceMatch) {
+          const id = decodeURIComponent(deviceMatch[1]!);
+          if (!deviceAuth.revokeDevice(id)) throw new HttpError(404, `Device ${id} not found`);
+          wsHub.closeTagged(`device:${id}`);
+          sendJson(res, 200, { revoked: true, id });
+          return;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Security-relevant settings: the desktop app (install token) only. A paired device (a
+      // phone) must not repoint the DKG node, wiki, AI provider or OpenCode/Ollama URLs (where
+      // stored tokens are sent), change the team passphrase, the guard, sync or update checks.
+      // -----------------------------------------------------------------------
+      if (principal.kind !== 'install' && isInstallOnlyRoute(method, pathname)) {
+        sendJson(res, 403, {
+          error: 'Only the desktop app on this computer can change this setting',
+          code: 'INSTALL_TOKEN_REQUIRED',
+        });
         return;
       }
 
@@ -568,6 +809,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const report = await detectHarnesses({
           baseUrl: resolveLoopbackBaseUrl(req),
           fetchFn: options.fetchFn as typeof fetch | undefined,
+          // Paired devices never see the install token.
+          ...(principal.kind === 'install' ? { bearerToken: installToken } : {}),
         });
         sendJson(res, 200, report);
         return;
@@ -671,8 +914,30 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'GET' && pathname === '/api/auth/key/recovery-phrase') {
-        const result = keyAuthService.getActiveRecoveryPhrase();
-        sendJson(res, 200, result);
+        // #19: one read of this route used to be a permanent account takeover.
+        const status = keyAuthService.recoveryPhraseStatus();
+        sendJson(res, 410, {
+          error: status.message,
+          code: 'RECOVERY_PHRASE_NOT_SHOWN',
+          legacyCopyOnDevice: status.legacyCopyOnDevice,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/key/recovery-status') {
+        sendJson(res, 200, keyAuthService.recoveryPhraseStatus());
+        return;
+      }
+
+      // #219 scrub migration: the one read of a phrase an older build stored, for its backup.
+      if (method === 'POST' && pathname === '/api/auth/key/legacy-backup/reveal') {
+        sendJson(res, 200, keyAuthService.revealLegacyPhraseForBackup());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/key/backup/confirm') {
+        const input = RecoveryBackupConfirmSchema.parse(await readJsonBody(req, 8192));
+        sendJson(res, 200, keyAuthService.confirmRecoveryBackup(input));
         return;
       }
 
@@ -829,7 +1094,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             timestamp: new Date().toISOString(),
           });
         }
-        void dkg.publishItem(item);
+        publishInBackground(item);
         sendJson(res, 201, { item });
         return;
       }
@@ -883,7 +1148,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           if (!item) throw new HttpError(404, `Item ${id} not found`);
           broadcast({ type: 'item_updated', item });
           if (item.visibility !== 'private') {
-            void dkg.publishItem(item);
+            publishInBackground(item);
           }
           sendJson(res, 200, { item });
           return;
@@ -1020,7 +1285,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             timestamp: new Date().toISOString(),
           });
         }
-        void dkg.publishItem(item);
+        publishInBackground(item);
         broadcast({ type: 'bot_mood', mood: 'happy', reason: `Saved ${item.mode}` });
 
         sendJson(res, 200, { parsed, item });
@@ -1719,6 +1984,10 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, err.status, { error: err.message, code: err.code });
         return;
       }
+      if (err instanceof PairingError) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
+        return;
+      }
       if (err instanceof StagingValidationError) {
         sendJson(res, err.status, { error: err.message });
         return;
@@ -1727,29 +1996,76 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 400, { error: 'Validation error', issues: err.issues });
         return;
       }
+      // Typed errors from other modules (for example "no AI provider configured" from
+      // ai/assist.ts): an Error with a numeric `status` (4xx or 503) and a string `code` is
+      // answered with that status and code, never as a generic 500.
+      if (isTypedClientError(err)) {
+        sendJson(res, err.status, { error: err.message, code: err.code });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       const status =
         message.includes('not found') ? 404 : message.includes('Invalid') ? 400 : 500;
-      sendJson(res, status, { error: message });
+      if (status !== 500) {
+        sendJson(res, status, { error: message });
+        return;
+      }
+      // #26: unexpected errors can carry file paths, SQL or upstream URLs. Log them here and
+      // give the caller only an id to quote.
+      const errorId = crypto.randomUUID().slice(0, 8);
+      console.error(`[dkg-mini/daemon] ${method} ${pathname} failed [${errorId}]:`, err);
+      sendJson(res, 500, { error: 'Internal server error', errorId });
     }
   });
 
   server.on('upgrade', (req, socket) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    // Same Host/Origin policy as HTTP: browsers let any page open a WebSocket to
+    // 127.0.0.1, so the Origin check is the only thing that stops cross-site hijacking (#5).
+    try {
+      checkRequestContext(req);
+    } catch (err) {
+      const status = err instanceof AccessDeniedError ? err.status : 400;
+      socket.write(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Bad Request'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (url.pathname !== '/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       socket.destroy();
       return;
     }
-    if (!isAuthorized(req, url, true)) {
+    // Non-browser clients send Authorization; browsers, which cannot set headers on a
+    // WebSocket, use a one-time ticket from POST /api/ws/ticket. A long-lived token is never
+    // accepted in the URL, where proxies, tunnels and browser history would keep it (#24).
+    const wsPrincipal =
+      deviceAuth.authenticateRequest(req) ?? deviceAuth.redeemWsTicket(url.searchParams.get('ticket'));
+    if (!wsPrincipal) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
     }
-    wsHub.handleUpgrade(req, socket);
+    wsHub.handleUpgrade(
+      req,
+      socket,
+      wsPrincipal.kind === 'device' ? `device:${wsPrincipal.deviceId}` : 'install',
+    );
   });
 
   const listen = async (): Promise<{ host: string; port: number }> => {
+    // #6: never expose the API beyond loopback with only the auto-generated install token.
+    // Binding elsewhere is an explicit operator decision and needs an explicit token.
+    const bindHost = config.host.replace(/^\[|\]$/g, '');
+    if (!isLoopbackHostname(bindHost)) {
+      const weakness = bindTokenWeakness(config.deviceBearerToken);
+      if (weakness) {
+        throw new Error(
+          `Refusing to listen on non-loopback DAEMON_HOST=${config.host} without an explicit ` +
+            `DEVICE_BEARER_TOKEN with ${weakness} (for example \`openssl rand -base64 32\`). ` +
+            'Keep DAEMON_HOST=127.0.0.1 and use Tailscale Serve or a tunnel, or set a strong DEVICE_BEARER_TOKEN.',
+        );
+      }
+    }
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(config.port, config.host, () => {
@@ -1761,15 +2077,25 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     if (options.startSchedulers !== false) {
       scheduler.start();
       dkg.startPolling();
-      void dkg.checkStatus();
+      dkg.checkStatus().catch((err: unknown) => {
+        console.error(`[dkg-mini/daemon] initial DKG status check failed: ${String(err)}`);
+      });
       healthSupervisor.start();
     }
 
     const addr = server.address();
-    if (addr && typeof addr === 'object') {
-      return { host: addr.address, port: addr.port };
-    }
-    return { host: config.host, port: config.port };
+    const actual =
+      addr && typeof addr === 'object'
+        ? { host: addr.address, port: addr.port }
+        : { host: config.host, port: config.port };
+    selfOrigins.splice(
+      0,
+      selfOrigins.length,
+      `http://127.0.0.1:${actual.port}`,
+      `http://localhost:${actual.port}`,
+      `http://[::1]:${actual.port}`,
+    );
+    return actual;
   };
 
   const close = async (): Promise<void> => {
@@ -1801,6 +2127,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     mcpServer,
     updateChecker,
     wikiBridge,
+    authToken: installToken,
+    deviceAuth,
     server,
     listen,
     close,

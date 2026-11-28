@@ -44,7 +44,8 @@ import {
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { ApiError, daemonApi, type HandleCheckResult } from '../../lib/api';
+import { ApiError, daemonApi, type HandleCheckResult, type RecoveryPhraseStatus } from '../../lib/api';
+import { RECOVERY_BACKUP_EVENT, type RecoveryBackupEventDetail } from './RecoveryBackupGate';
 import { usePersistedDraft } from '../../lib/drafts';
 import { resolveModeTheme } from '../../lib/theme';
 import { cn } from '../../lib/cn';
@@ -201,7 +202,8 @@ export function IdentityDrawer({
     publicKey: string;
   } | null>(null);
   const [recoveryVisible, setRecoveryVisible] = useState(false);
-  const [recoveryLoading, setRecoveryLoading] = useState(false);
+  // #19: the phrase is only in the registration response; the daemon never shows it again.
+  const [recoveryStatus, setRecoveryStatus] = useState<RecoveryPhraseStatus | null>(null);
 
   // Optional Secondary Backup: 6-Digit Email Code (collapsed by default)
   const [otpPanelOpen, setOtpPanelOpen] = useState(false);
@@ -277,6 +279,22 @@ export function IdentityDrawer({
   }, [recoveryState, selfIdentity.actorId]);
 
   useEffect(() => {
+    if (!daemonOnline) return;
+    let cancelled = false;
+    daemonApi
+      .getRecoveryStatus()
+      .then((s) => {
+        if (!cancelled) setRecoveryStatus(s);
+      })
+      .catch(() => {
+        if (!cancelled) setRecoveryStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonOnline, selfIdentity.actorId]);
+
+  useEffect(() => {
     if (!isSignedIn || !isPermanentVerified) {
       setKeyPanelOpen(true);
     }
@@ -326,34 +344,11 @@ export function IdentityDrawer({
     copyRecoveryTimerRef.current = setTimeout(() => setCopiedRecovery(false), 1800);
   };
 
-  const handleToggleRecoveryKey = async () => {
-    if (recoveryVisible) {
-      setRecoveryVisible(false);
-      return;
-    }
-    if (recoveryState && recoveryState.actorId === selfIdentity.actorId) {
-      setRecoveryVisible(true);
-      return;
-    }
-    if (!daemonOnline) {
-      setErrorMsg('Local daemon is offline — start the daemon to reveal your 12-word recovery key.');
-      return;
-    }
-    setErrorMsg(null);
-    setRecoveryLoading(true);
-    try {
-      const res = await daemonApi.getRecoveryPhrase();
-      setRecoveryState({
-        actorId: res.actorId,
-        recoveryPhrase: res.recoveryPhrase,
-        publicKey: res.publicKey,
-      });
-      setRecoveryVisible(true);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load recovery key');
-    } finally {
-      setRecoveryLoading(false);
-    }
+  /** Only the phrase returned by this session's registration can be shown (#19). */
+  const canShowRecoveryKey = Boolean(recoveryState && recoveryState.actorId === selfIdentity.actorId);
+  const handleToggleRecoveryKey = () => {
+    if (!canShowRecoveryKey) return;
+    setRecoveryVisible((v) => !v);
   };
 
   const handleCreateKeyAccount = async () => {
@@ -389,7 +384,16 @@ export function IdentityDrawer({
         recoveryPhrase: res.recoveryPhrase,
         publicKey: res.publicKey,
       });
-      setRecoveryVisible(true);
+      // #219: the mandatory backup step (show once, re-enter words) runs in RecoveryBackupGate.
+      if (res.backupChallenge?.indices?.length) {
+        window.dispatchEvent(
+          new CustomEvent<RecoveryBackupEventDetail>(RECOVERY_BACKUP_EVENT, {
+            detail: { actorId: res.self.actorId, recoveryPhrase: res.recoveryPhrase, indices: res.backupChallenge.indices },
+          }),
+        );
+      } else {
+        setRecoveryVisible(true);
+      }
       setKeyHandle('');
       setKeyDisplayName('');
       setKeyPanelOpen(false);
@@ -943,11 +947,10 @@ export function IdentityDrawer({
                   <span>{copiedCard ? 'Copied Invite Card!' : 'Copy Card'}</span>
                 </button>
 
-                {(isEd25519 || Boolean(displayPublicKey)) && (
+                {canShowRecoveryKey && (
                   <button
                     type="button"
-                    disabled={recoveryLoading}
-                    onClick={() => void handleToggleRecoveryKey()}
+                    onClick={handleToggleRecoveryKey}
                     className={cn(
                       'inline-flex cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45',
                       recoveryVisible
@@ -955,9 +958,7 @@ export function IdentityDrawer({
                         : 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20',
                     )}
                   >
-                    {recoveryLoading ? (
-                      <Loader2 size={10} className="animate-spin" />
-                    ) : recoveryVisible ? (
+                    {recoveryVisible ? (
                       <EyeOff size={10} />
                     ) : (
                       <Eye size={10} />
@@ -1000,6 +1001,20 @@ export function IdentityDrawer({
                   <span>Offline / Local Handle</span>
                 </button>
               </div>
+
+              {/* #19: no reveal after account creation; say so, and whether an old copy exists. */}
+              {(isEd25519 || Boolean(displayPublicKey)) && !canShowRecoveryKey && (
+                <div
+                  className="flex items-start gap-1.5 rounded-lg bg-white/[0.04] px-2 py-1.5 text-[10px] leading-snug text-slate-300"
+                  data-testid="recovery-phrase-notice"
+                >
+                  <KeyRound size={12} className="mt-0.5 shrink-0 text-slate-400" />
+                  <span>
+                    {recoveryStatus?.message ??
+                      'DKG Mini shows the recovery phrase only once, when the account is created, and does not store it.'}
+                  </span>
+                </div>
+              )}
 
               {/* 12-Word Recovery Key Reveal Box */}
               {recoveryVisible && recoveryWords.length > 0 && (

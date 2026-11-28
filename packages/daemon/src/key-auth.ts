@@ -8,7 +8,7 @@ import {
   type DaemonWsEvent,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
-import type { DaemonStore } from './db.js';
+import { RECOVERY_BACKUP_PENDING_PREFIX, type DaemonStore } from './db.js';
 import type { LocalSecretVault } from './vault.js';
 
 export const WORDLIST_256: readonly string[] = [
@@ -54,6 +54,8 @@ export interface KeyRegisterResult {
   inviteCard: string;
   recoveryPhrase: string;
   publicKey: string;
+  /** Mandatory backup step (#219): re-enter these words to confirm the backup. */
+  backupChallenge: RecoveryBackupChallenge;
 }
 
 export interface KeyLoginResult {
@@ -64,11 +66,60 @@ export interface KeyLoginResult {
   publicKey: string;
 }
 
-export interface ActiveRecoveryPhraseResult {
-  actorId: string;
-  handle: string;
-  publicKey: string;
-  recoveryPhrase: string;
+/**
+ * #19 / #219: the 12-word phrase is the account's Ed25519 key. It is shown once, as a mandatory
+ * backup step: account creation returns it with a confirmation challenge (re-enter three of
+ * its words) and the account stays "backup pending" until the user passes it. The daemon
+ * never stores a new phrase. Builds before #19 stored it in `keypair_enc:<actorId>`; such an
+ * account gets the same one-time backup step (the desktop app may read the stored copy once
+ * for it) and the stored phrase is erased when the user confirms (scrub migration).
+ */
+export const RECOVERY_PHRASE_NOT_SHOWN_MESSAGE =
+  'DKG Mini shows the recovery phrase only once, when the account is created, and does not store it.';
+export const RECOVERY_PHRASE_LEGACY_COPY_MESSAGE =
+  "An older DKG Mini version saved this account's recovery phrase in its local database. Back it up now so DKG Mini can remove that copy.";
+export const RECOVERY_BACKUP_PENDING_MESSAGE =
+  'The backup of this recovery phrase was not confirmed. Confirm it by entering the 12 words you wrote down.';
+const RECOVERY_CLEANUP_PENDING_MESSAGE =
+  'The backup was verified, but local database cleanup is still pending. Retry confirmation or restart DKG Mini.';
+const BACKUP_CHALLENGE_WORDS = 3;
+
+export interface RecoveryBackupChallenge {
+  /** 1-based positions of the words the user must re-enter. */
+  indices: number[];
+}
+
+export interface RecoveryPhraseStatus {
+  actorId: string | null;
+  /** Always true: the phrase is returned only at creation (or once from a legacy copy). */
+  shownOnlyAtCreation: true;
+  /** An older build left this account's phrase in the local database (never returned here). */
+  legacyCopyOnDevice: boolean;
+  /** The one-time backup has not been confirmed yet (new account or legacy copy). */
+  backupPending: boolean;
+  /** Word positions to confirm, while this daemon still knows the words; else null. */
+  challenge: RecoveryBackupChallenge | null;
+  message: string;
+}
+
+/**
+ * Register signature text (auth worker #208 / #45). v2 covers every field sent:
+ * `opendkg-auth:v2:register:` + JSON.stringify({challengeId, nonce, publicKey, handle,
+ * displayName, email}) in that key order, with `null` for a field that is not sent.
+ */
+export function registerSignatureMessage(
+  version: 1 | 2,
+  f: { challengeId: string; nonce: string; publicKey: string; handle: string; displayName: string | null; email: string | null },
+): string {
+  if (version === 1) return `opendkg-auth:v1:register:${f.challengeId}:${f.nonce}:${f.handle}:${f.publicKey}`;
+  return `opendkg-auth:v2:register:${JSON.stringify({
+    challengeId: f.challengeId,
+    nonce: f.nonce,
+    publicKey: f.publicKey,
+    handle: f.handle,
+    displayName: f.displayName,
+    email: f.email,
+  })}`;
 }
 
 export class KeyAuthError extends Error {
@@ -111,6 +162,16 @@ const RemoteKeyLoginResponseSchema = z.object({
 });
 
 /** Generate a 12-word recovery phrase with 96 bits of uniform entropy. */
+function sha256(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  const ab = Buffer.from(a, 'hex');
+  const bb = Buffer.from(b, 'hex');
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
 export function generateRecoveryPhrase(): string {
   const bytes = crypto.randomBytes(12);
   const words: string[] = [];
@@ -281,7 +342,6 @@ export class KeyAuthService {
 
   private persistKeySession(
     account: z.infer<typeof RemoteKeyAccountSchema>,
-    recoveryPhrase: string,
     publicKeyHex: string,
   ): { session: AuthSessionState; self: ActorIdentity; inviteCard: string } {
     const resolvedPublicKey = (account.publicKey ?? publicKeyHex).toLowerCase();
@@ -298,10 +358,13 @@ export class KeyAuthService {
       createdAt: account.createdAt,
       lastLoginAt: account.lastLoginAt,
     });
-    this.store.setSetting(
-      `keypair_enc:${account.actorId}`,
-      this.vault.encrypt(JSON.stringify({ recoveryPhrase, publicKeyHex: resolvedPublicKey })),
-    );
+    // Keep a legacy copy until the user verifies their backup, even on a fresh login.
+    if (!this.legacyPhrase(account.actorId)) {
+      this.store.setSetting(
+        `keypair_enc:${account.actorId}`,
+        this.vault.encrypt(JSON.stringify({ publicKeyHex: resolvedPublicKey })),
+      );
+    }
     const self = this.store.getSelfIdentity();
     this.emitSessionEvents(session, self);
     return {
@@ -309,6 +372,120 @@ export class KeyAuthService {
       self,
       inviteCard: encodeInviteCard(self),
     };
+  }
+
+  /**
+   * In-memory backup challenges: actorId -> the positions and SHA-256 of the words to
+   * re-enter. Only three words, only in memory, only until confirmed or restart.
+   */
+  private readonly backupChallenges = new Map<string, { indices: number[]; wordHashes: string[]; salt: string }>();
+
+  private activeActorId(): string | null {
+    return this.store.getSessionState().activeUser?.actorId ?? this.store.getSelfIdentity().actorId ?? null;
+  }
+
+  private readKeypairRecord(actorId: string): { recoveryPhrase?: string; publicKeyHex?: string } | null {
+    const encrypted = this.store.getSetting(`keypair_enc:${actorId}`);
+    if (!encrypted) return null;
+    try {
+      return JSON.parse(this.vault.decrypt(encrypted)) as { recoveryPhrase?: string; publicKeyHex?: string };
+    } catch {
+      return null;
+    }
+  }
+
+  private legacyPhrase(actorId: string | null): string | null {
+    if (!actorId) return null;
+    const p = this.readKeypairRecord(actorId)?.recoveryPhrase;
+    return typeof p === 'string' && p.trim() ? p.trim() : null;
+  }
+
+  private newChallenge(actorId: string, phrase: string): RecoveryBackupChallenge {
+    const words = phrase.trim().toLowerCase().split(/\s+/);
+    const picks = new Set<number>();
+    while (picks.size < BACKUP_CHALLENGE_WORDS) picks.add(crypto.randomInt(0, words.length));
+    const indices = [...picks].sort((a, b) => a - b);
+    const salt = crypto.randomBytes(16).toString('hex');
+    const wordHashes = indices.map((i) => sha256(`${salt}:${words[i]}`));
+    this.backupChallenges.set(actorId, { indices: indices.map((i) => i + 1), wordHashes, salt });
+    return { indices: indices.map((i) => i + 1) };
+  }
+
+  /** Backup state of the active account; never returns a phrase. */
+  public recoveryPhraseStatus(): RecoveryPhraseStatus {
+    const actorId = this.activeActorId();
+    const legacyCopyOnDevice = this.legacyPhrase(actorId) !== null;
+    const pendingFlag = actorId ? this.store.getSetting(`${RECOVERY_BACKUP_PENDING_PREFIX}${actorId}`) === '1' : false;
+    const cleanupPending = actorId ? this.store.hasPendingRecoveryCleanup(actorId) : false;
+    const backupPending = legacyCopyOnDevice || pendingFlag || cleanupPending;
+    const challenge = actorId ? this.backupChallenges.get(actorId) : undefined;
+    return {
+      actorId,
+      shownOnlyAtCreation: true,
+      legacyCopyOnDevice,
+      backupPending,
+      challenge: challenge ? { indices: challenge.indices } : null,
+      message: legacyCopyOnDevice
+        ? RECOVERY_PHRASE_LEGACY_COPY_MESSAGE
+        : cleanupPending
+          ? RECOVERY_CLEANUP_PENDING_MESSAGE
+          : backupPending
+            ? RECOVERY_BACKUP_PENDING_MESSAGE
+            : RECOVERY_PHRASE_NOT_SHOWN_MESSAGE,
+    };
+  }
+
+  /**
+   * Scrub migration, step 1 (desktop app only): the one time a phrase stored by an older build
+   * is read, so the user can back it up. Erased by confirmRecoveryBackup().
+   */
+  public revealLegacyPhraseForBackup(): { actorId: string; recoveryPhrase: string; challenge: RecoveryBackupChallenge } {
+    const actorId = this.activeActorId();
+    const phrase = this.legacyPhrase(actorId);
+    if (!actorId || !phrase) {
+      throw new KeyAuthError(410, RECOVERY_PHRASE_NOT_SHOWN_MESSAGE, 'RECOVERY_PHRASE_NOT_SHOWN');
+    }
+    return { actorId, recoveryPhrase: phrase, challenge: this.newChallenge(actorId, phrase) };
+  }
+
+  /**
+   * Confirm the backup with the challenge words, or with the full phrase (checked against the
+   * account's public key). Clears the pending state and erases a legacy stored phrase.
+   */
+  public confirmRecoveryBackup(input: { words?: Record<string, string>; recoveryPhrase?: string }): {
+    confirmed: true;
+    legacyCopyErased: boolean;
+  } {
+    const actorId = this.activeActorId();
+    if (!actorId) throw new KeyAuthError(404, 'No account to confirm', 'NO_ACCOUNT');
+    const record = this.readKeypairRecord(actorId);
+    const legacy = this.legacyPhrase(actorId);
+    let ok = false;
+    if (input.recoveryPhrase) {
+      const { publicKeyHex } = deriveEd25519KeypairFromPhrase(input.recoveryPhrase);
+      const expected = (record?.publicKeyHex ?? this.store.getSessionState().activeUser?.publicKey ?? '').toLowerCase();
+      ok = Boolean(expected) && publicKeyHex.toLowerCase() === expected;
+    } else if (input.words) {
+      const challenge = this.backupChallenges.get(actorId);
+      if (challenge) {
+        ok = challenge.indices.every((pos, k) => {
+          const given = (input.words?.[String(pos)] ?? '').trim().toLowerCase();
+          return Boolean(given) && timingSafeEqualHex(sha256(`${challenge.salt}:${given}`), challenge.wordHashes[k]!);
+        });
+      }
+    }
+    if (!ok) {
+      throw new KeyAuthError(400, 'Those words do not match the recovery phrase', 'BACKUP_WORDS_MISMATCH');
+    }
+    const publicKeyHex = record?.publicKeyHex;
+    try {
+      const replacement = legacy ? (publicKeyHex ? this.vault.encrypt(JSON.stringify({ publicKeyHex })) : null) : undefined;
+      const legacyCopyErased = this.store.confirmRecoveryBackup(actorId, replacement);
+      this.backupChallenges.delete(actorId);
+      return { confirmed: true, legacyCopyErased };
+    } catch {
+      throw new KeyAuthError(503, 'Could not finish local recovery backup cleanup. Retry confirmation.', 'RECOVERY_CLEANUP_INCOMPLETE');
+    }
   }
 
   public async registerAccount(input: {
@@ -340,33 +517,54 @@ export class KeyAuthService {
     const recoveryPhrase = generateRecoveryPhrase();
     const { privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(recoveryPhrase);
 
-    const challenge = await this.postAuthJson(
-      '/v1/key/challenge',
-      { purpose: 'register', publicKey: publicKeyHex },
-      RemoteChallengeResponseSchema,
-    );
-
-    const message = `opendkg-auth:v1:register:${challenge.challengeId}:${challenge.nonce}:${normalizedHandle}:${publicKeyHex}`;
-    const signature = signEd25519Hex(privateKey, message);
-
-    const regResult = await this.postAuthJson(
-      '/v1/key/register',
-      {
+    const body = {
+      publicKey: publicKeyHex,
+      handle: normalizedHandle,
+      ...(displayName ? { displayName } : {}),
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
+    };
+    const registerWith = async (version: 1 | 2) => {
+      const challenge = await this.postAuthJson(
+        '/v1/key/challenge',
+        { purpose: 'register', publicKey: publicKeyHex },
+        RemoteChallengeResponseSchema,
+      );
+      const message = registerSignatureMessage(version, {
         challengeId: challenge.challengeId,
+        nonce: challenge.nonce,
         publicKey: publicKeyHex,
         handle: normalizedHandle,
-        ...(displayName ? { displayName } : {}),
-        ...(normalizedEmail ? { email: normalizedEmail } : {}),
-        signature,
-      },
-      RemoteKeyRegisterResponseSchema,
-    );
+        displayName: displayName ?? null,
+        email: normalizedEmail ?? null,
+      });
+      return this.postAuthJson(
+        '/v1/key/register',
+        {
+          challengeId: challenge.challengeId,
+          ...body,
+          signature: signEd25519Hex(privateKey, message),
+          ...(version === 2 ? { signatureVersion: 2 } : {}),
+        },
+        RemoteKeyRegisterResponseSchema,
+      );
+    };
 
-    const { session, self, inviteCard } = this.persistKeySession(
-      regResult.account,
-      recoveryPhrase,
-      publicKeyHex,
-    );
+    // #45: sign v2 (covers displayName and email). An auth service without #208 ignores the
+    // version marker and checks v1, so it answers INVALID_SIGNATURE; then sign v1 on a fresh
+    // challenge. Drop the fallback once every deployed service accepts v2.
+    let regResult: Awaited<ReturnType<typeof registerWith>>;
+    try {
+      regResult = await registerWith(2);
+    } catch (err) {
+      if (!(err instanceof KeyAuthError) || err.code !== 'INVALID_SIGNATURE') throw err;
+      regResult = await registerWith(1);
+    }
+
+    const { session, self, inviteCard } = this.persistKeySession(regResult.account, publicKeyHex);
+
+    // Mandatory one-time backup (#219): pending until the user re-enters the challenge words.
+    this.store.setSetting(`${RECOVERY_BACKUP_PENDING_PREFIX}${regResult.account.actorId}`, '1');
+    const backupChallenge = this.newChallenge(regResult.account.actorId, recoveryPhrase);
 
     return {
       registered: Boolean(regResult.registered),
@@ -375,15 +573,14 @@ export class KeyAuthService {
       inviteCard,
       recoveryPhrase,
       publicKey: publicKeyHex,
+      backupChallenge,
     };
   }
 
   public async loginWithRecoveryPhrase(input: {
     recoveryPhrase: string;
   }): Promise<KeyLoginResult> {
-    const { normalizedPhrase, privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(
-      input.recoveryPhrase,
-    );
+    const { privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(input.recoveryPhrase);
 
     const challenge = await this.postAuthJson(
       '/v1/key/challenge',
@@ -404,11 +601,7 @@ export class KeyAuthService {
       RemoteKeyLoginResponseSchema,
     );
 
-    const { session, self, inviteCard } = this.persistKeySession(
-      loginResult.account,
-      normalizedPhrase,
-      publicKeyHex,
-    );
+    const { session, self, inviteCard } = this.persistKeySession(loginResult.account, publicKeyHex);
 
     return {
       verified: true,
@@ -416,39 +609,6 @@ export class KeyAuthService {
       self,
       inviteCard,
       publicKey: publicKeyHex,
-    };
-  }
-
-  public getActiveRecoveryPhrase(): ActiveRecoveryPhraseResult {
-    const activeUser = this.store.getSessionState().activeUser;
-    if (!activeUser) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-    const encrypted = this.store.getSetting(`keypair_enc:${activeUser.actorId}`);
-    if (!encrypted) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-
-    let decrypted: string;
-    try {
-      decrypted = this.vault.decrypt(encrypted);
-    } catch {
-      throw new KeyAuthError(500, 'Failed to decrypt stored local recovery key');
-    }
-
-    const parsed = JSON.parse(decrypted) as {
-      recoveryPhrase?: string;
-      publicKeyHex?: string;
-    };
-    if (!parsed.recoveryPhrase || !parsed.publicKeyHex) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-
-    return {
-      actorId: activeUser.actorId,
-      handle: activeUser.handle,
-      publicKey: parsed.publicKeyHex,
-      recoveryPhrase: parsed.recoveryPhrase,
     };
   }
 }

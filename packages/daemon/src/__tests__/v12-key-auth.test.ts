@@ -15,7 +15,9 @@ import {
   normalizeRecoveryPhrase,
   signEd25519Hex,
 } from '../key-auth.js';
-import { createDaemonApp, type DaemonApp } from '../server.js';
+import type { DaemonApp } from '../server.js';
+import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
+import { LocalSecretVault } from '../vault.js';
 
 const tempDirs: string[] = [];
 const activeApps: DaemonApp[] = [];
@@ -296,7 +298,7 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     }
   });
 
-  it('registers with 12-word phrase, enforces 409 duplicate handle, logs out, restores permanent ID on a fresh DB, and retrieves encrypted phrase', async () => {
+  it('registers with 12-word phrase, enforces 409 duplicate handle, logs out, restores permanent ID on a fresh DB, and never stores or serves the phrase (#19)', async () => {
     const dir1 = createTempDir('dkg-mini-v12-db1-');
     const dir2 = createTempDir('dkg-mini-v12-db2-');
     const mockAuth = createMockKeyAuthServer();
@@ -379,15 +381,13 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
       ),
     ).toBe(true);
 
-    // 2. Retrieve active recovery phrase
-    const phraseRes = await fetch(`${base1}/api/auth/key/recovery-phrase`);
-    expect(phraseRes.status).toBe(200);
-    expect(await phraseRes.json()).toEqual({
-      actorId: permanentActorId,
-      handle: '@alice',
-      publicKey: regJson.publicKey,
-      recoveryPhrase: regJson.recoveryPhrase,
+    // 2. The phrase was returned once above; it is neither stored nor served again (#19)
+    expect(JSON.parse(new LocalSecretVault(dir1).decrypt(savedEncrypted!))).toEqual({
+      publicKeyHex: regJson.publicKey,
     });
+    const phraseRes = await fetch(`${base1}/api/auth/key/recovery-phrase`);
+    expect(phraseRes.status).toBe(410);
+    expect(await phraseRes.text()).not.toContain(regJson.recoveryPhrase);
 
     // 3. Duplicate handle fails with 409 HANDLE_TAKEN
     const dupRes = await fetch(`${base1}/api/auth/key/register`, {
@@ -402,7 +402,7 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     const dupJson = (await dupRes.json()) as { error: string; code?: string };
     expect(dupJson.code).toBe('HANDLE_TAKEN');
 
-    // 4. Logout clears active recovery phrase access (404)
+    // 4. Logout works; the phrase route stays gone (#19)
     const logoutRes = await fetch(`${base1}/api/auth/logout`, {
       method: 'POST',
       headers: jsonHeaders,
@@ -410,7 +410,7 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     });
     expect(logoutRes.status).toBe(200);
     const afterLogoutPhrase = await fetch(`${base1}/api/auth/key/recovery-phrase`);
-    expect(afterLogoutPhrase.status).toBe(404);
+    expect(afterLogoutPhrase.status).toBe(410);
 
     // 5. Fresh DaemonStore on new directory logs in with the exact same 12 words
     const app2 = createDaemonApp({
@@ -461,13 +461,12 @@ describe('v1.2 Ed25519 12-word recovery phrase auth', () => {
     expect(loginJson.session.activeUser?.authMethod).toBe('ed25519');
     expect(loginJson.session.activeUser?.publicKey).toBe(regJson.publicKey);
 
-    const phraseRes2 = await fetch(`${base2}/api/auth/key/recovery-phrase`);
-    expect(phraseRes2.status).toBe(200);
-    expect(await phraseRes2.json()).toEqual({
-      actorId: permanentActorId,
-      handle: '@alice',
-      publicKey: regJson.publicKey,
-      recoveryPhrase: regJson.recoveryPhrase,
+    // Logging in with the phrase does not store it either (#19)
+    const saved2 = app2.store.getSetting(`keypair_enc:${permanentActorId}`);
+    expect(JSON.parse(new LocalSecretVault(dir2).decrypt(saved2!))).toEqual({
+      publicKeyHex: regJson.publicKey,
     });
+    const phraseRes2 = await fetch(`${base2}/api/auth/key/recovery-phrase`);
+    expect(phraseRes2.status).toBe(410);
   });
 });

@@ -46,6 +46,11 @@ export interface ApiKeyProviderInfo {
 
 export interface DetectHarnessesOptions {
   baseUrl?: string;
+  /**
+   * Token to put in HTTP MCP snippets (#6: /mcp needs a bearer token). Only the desktop app's
+   * own session passes the real install token; otherwise a placeholder is shown.
+   */
+  bearerToken?: string;
   fetchFn?: typeof fetch;
   commandExistsFn?: (cmd: string) => boolean;
   dirExistsFn?: (dirPath: string) => boolean;
@@ -108,6 +113,9 @@ export async function detectHarnesses(
 ): Promise<DetectHarnessesResult> {
   const cleanBaseUrl = (options.baseUrl ?? 'http://127.0.0.1:43110').replace(/\/+$/, '');
   const mcpHttpUrl = `${cleanBaseUrl}/mcp`;
+  const mcpHttpHeaders = {
+    Authorization: `Bearer ${options.bearerToken ?? '<DKG Mini token: see <data dir>/device-token>'}`,
+  };
   const mcpStdioCommand = 'dkg-mini-mcp';
   const fetchFn = options.fetchFn ?? fetch;
   const commandExists = options.commandExistsFn ?? defaultCommandExists;
@@ -205,6 +213,7 @@ export async function detectHarnesses(
             'dkg-mini': {
               type: 'remote',
               url: mcpHttpUrl,
+              headers: mcpHttpHeaders,
               enabled: true,
             },
           },
@@ -227,6 +236,7 @@ export async function detectHarnesses(
           mcpServers: {
             'dkg-mini': {
               url: mcpHttpUrl,
+              headers: mcpHttpHeaders,
             },
           },
         },
@@ -248,6 +258,7 @@ export async function detectHarnesses(
           mcpServers: {
             'dkg-mini': {
               serverUrl: mcpHttpUrl,
+              headers: mcpHttpHeaders,
             },
           },
         },
@@ -311,6 +322,7 @@ export async function detectHarnesses(
           mcpServers: {
             'dkg-mini': {
               httpUrl: mcpHttpUrl,
+              headers: mcpHttpHeaders,
             },
           },
         },
@@ -333,6 +345,7 @@ export async function detectHarnesses(
             'dkg-mini': {
               type: 'http',
               url: mcpHttpUrl,
+              headers: mcpHttpHeaders,
             },
           },
         },

@@ -71,6 +71,9 @@ import {
 } from '@dkg-mini/shared';
 import type { DaemonConfig } from './config.js';
 
+export const RECOVERY_BACKUP_PENDING_PREFIX = 'recovery_backup_pending:';
+const RECOVERY_CLEANUP_PREFIX = 'recovery_sqlite_cleanup_pending:';
+
 export type AccountConflictCode = 'HANDLE_TAKEN' | 'EMAIL_TAKEN';
 
 export class AccountConflictError extends Error {
@@ -311,6 +314,13 @@ export class DaemonStore {
 
     this.migrate();
     this.seedDefaultIdentity();
+    try {
+      this.finishRecoveryCleanup();
+    } catch {
+      // A busy database or insufficient disk space must not prevent the app from starting.
+      // Keep the marker for the next confirmation or restart.
+      console.warn('[dkg-mini/daemon] Legacy recovery database cleanup is still pending');
+    }
   }
 
   public close(): void {
@@ -2460,6 +2470,54 @@ export class DaemonStore {
 
   public deleteSetting(key: string): void {
     this.db.prepare(`DELETE FROM settings WHERE key = ?`).run(key);
+  }
+
+  public hasPendingRecoveryCleanup(actorId: string): boolean {
+    return this.getSetting(`${RECOVERY_CLEANUP_PREFIX}${actorId}`) !== undefined;
+  }
+
+  public confirmRecoveryBackup(actorId: string, replacement?: string | null): boolean {
+    const pendingKey = `${RECOVERY_BACKUP_PENDING_PREFIX}${actorId}`;
+    if (replacement !== undefined) {
+      const keypairKey = `keypair_enc:${actorId}`;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (replacement === null) this.deleteSetting(keypairKey);
+        else this.setSetting(keypairKey, replacement);
+        this.deleteSetting(pendingKey);
+        // Commit the marker with the row change so an interrupted cleanup can resume.
+        this.setSetting(`${RECOVERY_CLEANUP_PREFIX}${actorId}`, crypto.randomUUID());
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } else {
+      this.deleteSetting(pendingKey);
+    }
+
+    if (!this.hasPendingRecoveryCleanup(actorId)) return false;
+    this.finishRecoveryCleanup();
+    if (this.hasPendingRecoveryCleanup(actorId)) throw new Error('Recovery database cleanup is still pending');
+    return true;
+  }
+
+  private finishRecoveryCleanup(): void {
+    const markers = this.db.prepare('SELECT key, value FROM settings WHERE key GLOB ?')
+      .all(`${RECOVERY_CLEANUP_PREFIX}*`) as { key: string; value: string }[];
+    if (!markers.length) return;
+
+    if (this.dbPath !== ':memory:') {
+      // Rebuild the database to remove obsolete record bytes, then discard older WAL frames.
+      this.db.exec('VACUUM main');
+      const checkpoint = this.db.prepare('PRAGMA main.wal_checkpoint(TRUNCATE)').get();
+      if (checkpoint?.busy !== 0 || checkpoint.log !== 0) {
+        throw new Error('Recovery database checkpoint did not finish');
+      }
+    }
+
+    const clear = this.db.prepare('DELETE FROM settings WHERE key = ? AND value = ?');
+    for (const { key, value } of markers) clear.run(key, value);
   }
 
   public getRuntimeSettings(config: DaemonConfig): RuntimeSettings {
