@@ -20,6 +20,8 @@ export function readWorkerSql(relativePath: string): string {
 export class SqliteD1 implements D1Database {
   readonly sqlite = new DatabaseSync(':memory:');
   latencyMs = 0;
+  /** Runs just before each statement, to inject a competing write or a failure. */
+  beforeStatement?: (query: string) => void;
 
   constructor(sqlFiles: string[] = ['schema.sql']) {
     for (const file of sqlFiles) {
@@ -31,7 +33,12 @@ export class SqliteD1 implements D1Database {
     return new SqliteD1Statement(this, query, []);
   }
 
-  async roundTrip(): Promise<void> {
+  async roundTrip(query: string): Promise<void> {
+    await this.delay();
+    this.beforeStatement?.(query);
+  }
+
+  private async delay(): Promise<void> {
     if (this.latencyMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
     } else {
@@ -71,12 +78,12 @@ class SqliteD1Statement implements D1PreparedStatement {
   }
 
   async all<T = Record<string, unknown>>(): Promise<D1AllResult<T>> {
-    await this.db.roundTrip();
+    await this.db.roundTrip(this.query);
     return { results: this.db.rows<T>(this.query, ...this.params), success: true };
   }
 
   async run(): Promise<D1RunResult> {
-    await this.db.roundTrip();
+    await this.db.roundTrip(this.query);
     const info = this.db.sqlite.prepare(this.query).run(...(this.params as never[]));
     return { success: true, meta: { changes: Number(info.changes) } };
   }

@@ -551,3 +551,129 @@ describe('#32 one live code per address and a failed-attempt budget', () => {
     expect(() => insert.run('again', 'b@x.test', 'now')).toThrow(/UNIQUE/);
   });
 });
+
+const toHex = (bytes: ArrayBuffer) =>
+  Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+
+async function newKey() {
+  const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+  return {
+    publicKey: toHex(await crypto.subtle.exportKey('raw', pair.publicKey)),
+    sign: async (message: string) =>
+      toHex(await crypto.subtle.sign('Ed25519', pair.privateKey, new TextEncoder().encode(message))),
+  };
+}
+
+/** Fetches a challenge and returns a signed v1 register body, as the current daemon sends it. */
+async function signedRegistration(
+  harness: ReturnType<typeof mailEnv>,
+  handle: string,
+  options: { key?: Awaited<ReturnType<typeof newKey>>; ip?: string; extra?: Record<string, unknown> } = {}
+) {
+  const key = options.key ?? (await newKey());
+  const challenge = (await (
+    await harness.call(post('/v1/key/challenge', { purpose: 'register', publicKey: key.publicKey }, options.ip))
+  ).json()) as { challengeId: string; nonce: string };
+  const signature = await key.sign(
+    `opendkg-auth:v1:register:${challenge.challengeId}:${challenge.nonce}:${handle}:${key.publicKey}`
+  );
+  const body = { challengeId: challenge.challengeId, publicKey: key.publicKey, handle, signature, ...options.extra };
+  return async () => {
+    const response = await harness.call(post('/v1/key/register', body, options.ip));
+    return { status: response.status, body: (await response.json()) as any };
+  };
+}
+
+describe('#43 a code is consumed exactly once and conflicts are reported correctly', () => {
+  it.each(['new account', 'returning account'])(
+    'lets only one of three concurrent verifications of a correct code succeed (%s)',
+    async (kind) => {
+      const db = new SqliteD1();
+      const h = mailEnv(db);
+      if (kind === 'returning account') {
+        const first = await requestOtp(h, 'r@example.com');
+        await verifyOtp(h, { challengeId: first.challengeId, code: first.code });
+      }
+      const issued = await requestOtp(h, 'r@example.com');
+      db.latencyMs = 3;
+      const results = await Promise.all(
+        Array.from({ length: 3 }, () => verifyOtp(h, { challengeId: issued.challengeId, code: issued.code }))
+      );
+      expect(tally(results.map((r) => r.status))).toEqual({ 200: 1, 400: 2 });
+      for (const loser of results.filter((r) => r.status === 400)) {
+        expect(loser.body.code).toBe('CHALLENGE_NOT_FOUND');
+      }
+      expect(db.count('accounts')).toBe(1);
+    }
+  );
+
+  it('keeps the code usable when the chosen handle is taken', async () => {
+    const h = mailEnv(new SqliteD1());
+    const owner = await requestOtp(h, 'owner@example.com');
+    await verifyOtp(h, { challengeId: owner.challengeId, code: owner.code, desiredHandle: '@wanted' });
+    const issued = await requestOtp(h, 'late@example.com');
+    const taken = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: '@wanted' });
+    expect(taken).toMatchObject({ status: 409, body: { code: 'HANDLE_TAKEN' } });
+    const retry = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: '@second' });
+    expect(retry).toMatchObject({ status: 200, body: { account: { handle: '@second' } } });
+  });
+
+  it('keeps the loser\'s code usable when two sign-ups race for one handle', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const a = await requestOtp(h, 'a@example.com');
+    const b = await requestOtp(h, 'b@example.com');
+    db.latencyMs = 3;
+    const results = await Promise.all(
+      [a, b].map((c) => verifyOtp(h, { challengeId: c.challengeId, code: c.code, desiredHandle: '@race' }))
+    );
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const index = results.findIndex((r) => r.status === 409);
+    expect(results[index]!.body.code).toBe('HANDLE_TAKEN');
+    const loser = [a, b][index]!;
+    const retry = await verifyOtp(h, { challengeId: loser.challengeId, code: loser.code, desiredHandle: '@race2' });
+    expect(retry.status).toBe(200);
+  });
+
+  it('signs in, instead of reporting HANDLE_TAKEN, when the account for the email appeared meanwhile', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const issued = await requestOtp(h, 'twice@example.com');
+    db.beforeStatement = (query) => {
+      if (!query.startsWith('INSERT INTO accounts')) return;
+      db.beforeStatement = undefined;
+      db.sqlite.exec(
+        "INSERT INTO accounts VALUES ('twice@example.com', 'twice@example.com', 'dkgm_u_aaaaaaaaaaaaaaaa', '@first', 'First', 1, 't', 't')"
+      );
+    };
+    const result = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code });
+    expect(result).toMatchObject({
+      status: 200,
+      body: { isNewAccount: false, account: { actorId: 'dkgm_u_aaaaaaaaaaaaaaaa', handle: '@first' } },
+    });
+  });
+
+  it('does not report an unrelated database failure that mentions a handle as HANDLE_TAKEN', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const issued = await requestOtp(h, 'err@example.com');
+    db.beforeStatement = (query) => {
+      if (query.startsWith('INSERT INTO accounts')) throw new Error('D1_ERROR: storage failure near handle');
+    };
+    const result = await verifyOtp(h, { challengeId: issued.challengeId, code: issued.code, desiredHandle: '@x1' });
+    expect(result).toMatchObject({ status: 500, body: { code: 'INTERNAL_ERROR' } });
+  });
+
+  it('answers two concurrent registrations of one key with the same account, not HANDLE_TAKEN', async () => {
+    const db = new SqliteD1();
+    const h = mailEnv(db);
+    const key = await newKey();
+    const one = await signedRegistration(h, '@samekey', { key });
+    const two = await signedRegistration(h, '@samekey', { key });
+    db.latencyMs = 3;
+    const results = await Promise.all([one(), two()]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(results[0]!.body.account.actorId).toBe(results[1]!.body.account.actorId);
+    expect(db.count('key_accounts')).toBe(1);
+  });
+});

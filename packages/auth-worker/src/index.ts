@@ -597,6 +597,19 @@ function resolveMailDailyCap(env: AuthWorkerEnv): number {
   return /^\d+$/.test(raw) ? Number(raw) : DEFAULT_MAIL_DAILY_CAP;
 }
 
+function handleTakenError(): HttpError {
+  return new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return err instanceof Error && /UNIQUE constraint failed/i.test(err.message);
+}
+
+/** SQLite and D1 name the violated column, for example `accounts.handle`. */
+function isHandleViolation(err: unknown): boolean {
+  return err instanceof Error && /UNIQUE constraint failed: \w+\.handle\b/i.test(err.message);
+}
+
 function rowToAccount(row: AccountRow): AccountRecord {
   return {
     actorId: row.actor_id,
@@ -949,13 +962,14 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     (typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null) ??
     challenge.display_name;
 
-  const existing = await env.DB.prepare(
-    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
-  )
-    .bind(challenge.email_normalized)
-    .first<AccountRow>();
+  const findAccount = () =>
+    env.DB.prepare(
+      'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
+    )
+      .bind(challenge.email_normalized)
+      .first<AccountRow>();
 
-  if (existing) {
+  const signIn = async (existing: AccountRow): Promise<Response> => {
     const nextDisplayName =
       explicitDisplayName && isDefaultDisplayName(existing.display_name, existing.handle, existing.email)
         ? explicitDisplayName
@@ -963,10 +977,6 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
 
     await env.DB.prepare('UPDATE accounts SET last_login_at = ?, display_name = ? WHERE email_normalized = ?')
       .bind(nowIso, nextDisplayName, existing.email_normalized)
-      .run();
-
-    await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
-      .bind(challenge.email_normalized)
       .run();
 
     return jsonResponse(
@@ -981,60 +991,97 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
       },
       200
     );
+  };
+
+  const existing = await findAccount();
+
+  // Reject a bad handle before the code is used up, so the same code works with another one.
+  let explicitHandle: string | null = null;
+  if (!existing) {
+    const explicitHandleRaw =
+      typeof body.desiredHandle === 'string' && body.desiredHandle.trim()
+        ? body.desiredHandle.trim()
+        : challenge.desired_handle;
+    if (explicitHandleRaw) {
+      const check = normalizeHandle(explicitHandleRaw);
+      if (!check.valid) {
+        throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
+      }
+      if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
+        throw handleTakenError();
+      }
+      explicitHandle = check.normalizedHandle;
+    }
   }
 
-  const explicitHandleRaw =
-    typeof body.desiredHandle === 'string' && body.desiredHandle.trim()
-      ? body.desiredHandle.trim()
-      : challenge.desired_handle;
-
-  let finalHandle: string;
-  if (explicitHandleRaw) {
-    const check = normalizeHandle(explicitHandleRaw);
-    if (!check.valid) {
-      throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
-    }
-    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
-    finalHandle = check.normalizedHandle;
-  } else {
-    finalHandle = await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized);
+  // The success gate: of any number of concurrent requests, exactly one deletes the row.
+  const consumed = await env.DB.prepare(
+    'DELETE FROM otp_challenges WHERE challenge_id = ? AND code_hash = ? RETURNING challenge_id, attempts'
+  )
+    .bind(challenge.challenge_id, challenge.code_hash)
+    .first<{ challenge_id: string; attempts: number }>();
+  if (!consumed) {
+    throw new HttpError(400, 'Verification challenge not found or expired', 'CHALLENGE_NOT_FOUND');
   }
 
-  const finalDisplayName = explicitDisplayName ?? finalHandle.slice(1);
+  if (existing) {
+    return signIn(existing);
+  }
+
+  let finalHandle = explicitHandle ?? (await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized));
   const actorId = `dkgm_u_${randomHex(16)}`;
 
-  try {
-    await env.DB.prepare(
-      'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
-    )
-      .bind(
-        challenge.email_normalized,
-        challenge.email,
-        actorId,
-        finalHandle,
-        finalDisplayName,
-        nowIso,
-        nowIso
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
       )
-      .run();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+        .bind(
+          challenge.email_normalized,
+          challenge.email,
+          actorId,
+          finalHandle,
+          explicitDisplayName ?? finalHandle.slice(1),
+          nowIso,
+          nowIso
+        )
+        .run();
+      break;
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      // The address has an account after all: its owner just proved control of it.
+      const created = await findAccount();
+      if (created) return signIn(created);
+      if (!isHandleViolation(err)) throw err;
+      if (!explicitHandle && attempt < 3) {
+        finalHandle = await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized);
+        continue;
+      }
+      // Lost the race for the handle: give the code back so it works with another handle.
+      await env.DB.prepare(
+        `INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
+      )
+        .bind(
+          challenge.challenge_id,
+          challenge.email_normalized,
+          challenge.email,
+          challenge.desired_handle,
+          challenge.display_name,
+          challenge.code_hash,
+          consumed.attempts,
+          challenge.expires_at,
+          challenge.created_at
+        )
+        .run();
+      throw handleTakenError();
     }
-    throw err;
   }
-
-  await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
-    .bind(challenge.email_normalized)
-    .run();
 
   const account: AccountRecord = {
     actorId,
     handle: finalHandle,
-    displayName: finalDisplayName,
+    displayName: explicitDisplayName ?? finalHandle.slice(1),
     email: challenge.email,
     emailVerified: true,
     createdAt: nowIso,
@@ -1176,13 +1223,14 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
   }
 
   const nowIso = new Date(nowMs).toISOString();
-  const existing = await env.DB.prepare(
-    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
-  )
-    .bind(publicKey)
-    .first<KeyAccountRow>();
+  const findKeyAccount = () =>
+    env.DB.prepare(
+      'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+    )
+      .bind(publicKey)
+      .first<KeyAccountRow>();
 
-  if (existing) {
+  const alreadyRegistered = async (existing: KeyAccountRow): Promise<Response> => {
     await env.DB.prepare('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')
       .bind(nowIso, publicKey)
       .run();
@@ -1193,10 +1241,18 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
       },
       200
     );
+  };
+
+  const existing = await findKeyAccount();
+  if (existing) {
+    return alreadyRegistered(existing);
   }
 
   if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
-    throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    // A concurrent request for this same key may have just taken the handle.
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    throw handleTakenError();
   }
 
   const displayName =
@@ -1212,10 +1268,10 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
       .bind(publicKey, actorId, check.normalizedHandle, displayName, optionalEmail ?? null, nowIso, nowIso)
       .run();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
+    if (!isUniqueViolation(err)) throw err;
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    if (isHandleViolation(err)) throw handleTakenError();
     throw err;
   }
 
