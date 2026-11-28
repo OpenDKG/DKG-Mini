@@ -3,6 +3,7 @@ mod paths;
 mod platform;
 mod session;
 mod shortcut;
+mod window_sync;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -530,13 +531,16 @@ fn set_panel_expanded(
 }
 
 /// Switches window display mode between "expanded", "pill", "micro", "hidden", "capture_overlay", and "capture_picker".
+/// Size and position are applied here, on the main thread, in call order. The returned
+/// ticket goes to `wait_window_geometry`, which resolves once the window really has the new
+/// size (#69).
 #[tauri::command]
 fn set_window_mode(
     window: WebviewWindow,
     state: tauri::State<'_, AppState>,
     mode: String,
     dock_side: Option<String>,
-) -> Result<(), String> {
+) -> Result<window_sync::ModeTicket, String> {
     let normalized_mode = normalize_window_mode(&mode)?;
     let normalized_side = match dock_side {
         Some(s) => Some(normalize_dock_side(&s)?),
@@ -599,18 +603,20 @@ fn set_window_mode(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
 
-    apply_window_geometry(
-        &window,
-        &normalized_mode,
-        DockPlacement {
-            side: &active_side,
-            snapped,
-            anchor_y_ratio,
-            custom_pos,
-        },
-        pill_size,
-        Some(&state),
-    )
+    window_sync::begin(&window, &normalized_mode, pill_size, || {
+        apply_window_geometry(
+            &window,
+            &normalized_mode,
+            DockPlacement {
+                side: &active_side,
+                snapped,
+                anchor_y_ratio,
+                custom_pos,
+            },
+            pill_size,
+            Some(&state),
+        )
+    })
 }
 
 /// Updates compact Pill dimensions (for capture / screen-recording controls) and applies immediately if in pill mode.
@@ -1409,23 +1415,27 @@ fn set_mode_from_shell(app: &tauri::AppHandle, mode: &str) {
             .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
 
         if let Some(win) = app.get_webview_window("main") {
-            let _ = apply_window_geometry(
-                &win,
-                &normalized,
-                DockPlacement {
-                    side: &side,
-                    snapped,
-                    anchor_y_ratio,
-                    custom_pos,
-                },
-                pill_size,
-                Some(&state),
-            );
+            // window-mode-changed goes out once the resize is applied, not before (#69).
+            window_sync::shell_change(&win, &normalized, pill_size, || {
+                apply_window_geometry(
+                    &win,
+                    &normalized,
+                    DockPlacement {
+                        side: &side,
+                        snapped,
+                        anchor_y_ratio,
+                        custom_pos,
+                    },
+                    pill_size,
+                    Some(&state),
+                )
+            });
             if normalized != "hidden" {
                 let _ = win.set_focus();
             }
+        } else {
+            let _ = app.emit("window-mode-changed", normalized);
         }
-        let _ = app.emit("window-mode-changed", normalized);
     }
 }
 
@@ -1563,6 +1573,7 @@ pub fn run() {
         .manage(AppState::default())
         .manage(daemon::Supervisor::default())
         .manage(shortcut::State::default())
+        .manage(window_sync::ModeSeq::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
@@ -1580,6 +1591,7 @@ pub fn run() {
             daemon_status,
             shortcut::global_shortcut_status,
             shortcut::set_global_shortcut,
+            window_sync::wait_window_geometry,
             open_external_url,
             set_panel_expanded,
             set_window_mode,
