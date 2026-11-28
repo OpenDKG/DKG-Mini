@@ -45,7 +45,13 @@ import {
 } from './access-control.js';
 import { DeviceAuth, PairingError, resolveInstallToken, type AuthPrincipal } from './device-auth.js';
 import { isStaticUiPath, resolveUiDir, serveStaticUi } from './static-ui.js';
-import { loadConfig, type AiProviderKind, type DaemonConfig } from './config.js';
+import {
+  DEFAULT_TEAM_SWM_PASSPHRASE,
+  EXAMPLE_TEAM_SWM_PASSPHRASE,
+  loadConfig,
+  type AiProviderKind,
+  type DaemonConfig,
+} from './config.js';
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { detectHarnesses } from './harnesses.js';
@@ -105,6 +111,25 @@ const PairingCompleteSchema = z.object({
   deviceName: z.string().trim().max(64).optional(),
 });
 
+/** Minimum accepted by the settings API (#14). The shared crypto layer itself needs >= 8. */
+export const MIN_TEAM_PASSPHRASE_LENGTH = 12;
+const KNOWN_TEAM_PASSPHRASES = new Set(
+  [DEFAULT_TEAM_SWM_PASSPHRASE, EXAMPLE_TEAM_SWM_PASSPHRASE].map((p) => p.toLowerCase()),
+);
+
+/** Empty means "reset to the configured default"; anything else must be usable and not a known default. */
+export function teamPassphraseProblem(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length < MIN_TEAM_PASSPHRASE_LENGTH) {
+    return `Team passphrase must be at least ${MIN_TEAM_PASSPHRASE_LENGTH} characters`;
+  }
+  if (KNOWN_TEAM_PASSPHRASES.has(trimmed.toLowerCase())) {
+    return 'Team passphrase must not be a built-in default or the example value';
+  }
+  return null;
+}
+
 const UpdateSettingsSchema = z.object({
   aiProvider: z
     .enum(['auto', 'opencode', 'openrouter', 'anthropic', 'gemini', 'ollama', 'heuristic'])
@@ -113,7 +138,14 @@ const UpdateSettingsSchema = z.object({
   ollamaHost: z.string().url().optional(),
   ollamaModel: z.string().min(1).optional(),
   aiProviderApiKey: z.string().max(512).optional(),
-  teamSwmPassphrase: z.string().max(256).optional(),
+  teamSwmPassphrase: z
+    .string()
+    .max(256)
+    .superRefine((value, ctx) => {
+      const problem = teamPassphraseProblem(value);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    })
+    .optional(),
   dkgApiUrl: z.string().url().optional(),
   dkgContextGraphId: z.string().min(1).optional(),
   autoSyncDkg: z.boolean().optional(),
@@ -410,6 +442,21 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   let runnerRef: AgentRunner;
 
+  /**
+   * Publishing to the DKG runs after the HTTP response. A failure there (unreachable node,
+   * bad stored passphrase, ...) must be logged, never left as an unhandled rejection that
+   * takes the whole daemon down (#14).
+   */
+  const publishInBackground = (item: WorkspaceItem): void => {
+    dkg.publishItem(item).catch((err: unknown) => {
+      console.error(
+        `[dkg-mini/daemon] background publish of item ${item.id} failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    });
+  };
+
   const dkg = new DkgBridge({
     store,
     config,
@@ -497,7 +544,17 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     antiSpam,
     broadcast,
-    onItemCreated: (item) => dkg.publishItem(item),
+    onItemCreated: async (item) => {
+      try {
+        await dkg.publishItem(item);
+      } catch (err) {
+        console.error(
+          `[dkg-mini/daemon] publish of MCP item ${item.id} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    },
     onHandoffCreated: (item) => runnerRef.startRun(item, { bypassApproval: false }),
   });
 
@@ -941,7 +998,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             timestamp: new Date().toISOString(),
           });
         }
-        void dkg.publishItem(item);
+        publishInBackground(item);
         sendJson(res, 201, { item });
         return;
       }
@@ -995,7 +1052,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           if (!item) throw new HttpError(404, `Item ${id} not found`);
           broadcast({ type: 'item_updated', item });
           if (item.visibility !== 'private') {
-            void dkg.publishItem(item);
+            publishInBackground(item);
           }
           sendJson(res, 200, { item });
           return;
@@ -1132,7 +1189,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             timestamp: new Date().toISOString(),
           });
         }
-        void dkg.publishItem(item);
+        publishInBackground(item);
         broadcast({ type: 'bot_mood', mood: 'happy', reason: `Saved ${item.mode}` });
 
         sendJson(res, 200, { parsed, item });
@@ -1909,7 +1966,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     if (options.startSchedulers !== false) {
       scheduler.start();
       dkg.startPolling();
-      void dkg.checkStatus();
+      dkg.checkStatus().catch((err: unknown) => {
+        console.error(`[dkg-mini/daemon] initial DKG status check failed: ${String(err)}`);
+      });
       healthSupervisor.start();
     }
 

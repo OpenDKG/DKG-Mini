@@ -27,6 +27,14 @@ export * from './updater.js';
 export * from './wiki.js';
 export * from './server.js';
 
+// Last line of defence (#14): one failed background task must not kill the daemon.
+process.on('unhandledRejection', (reason) => {
+  console.error(
+    '[dkg-mini/daemon] unhandled rejection:',
+    reason instanceof Error ? reason.stack ?? reason.message : reason,
+  );
+});
+
 async function main(): Promise<void> {
   const envFiles = loadDotEnvFiles();
   for (const file of envFiles.loaded) {

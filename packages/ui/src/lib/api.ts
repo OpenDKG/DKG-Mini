@@ -391,8 +391,16 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     let message = `HTTP ${res.status}`;
     let code: string | undefined;
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string; code?: string };
+      const parsed = JSON.parse(text) as {
+        error?: string;
+        message?: string;
+        code?: string;
+        issues?: Array<{ message?: string }>;
+      };
       message = parsed.error || parsed.message || message;
+      // Validation errors: show the first concrete reason (e.g. passphrase too short, #14).
+      const firstIssue = parsed.issues?.find((i) => typeof i?.message === 'string')?.message;
+      if (firstIssue) message = `${message}: ${firstIssue}`;
       code = parsed.code;
     } catch {
       if (text) message = text;
