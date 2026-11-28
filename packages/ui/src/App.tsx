@@ -296,6 +296,7 @@ export function App() {
   const recChunksRef = useRef<Blob[]>([]);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastTauriWindowModeRef = useRef<WindowDisplayMode | null>(null);
+  const lastTauriDockSideRef = useRef<DockSide>(dockSide);
   const recordingStartBusyRef = useRef(false);
   const recordingPrevModeRef = useRef<WindowDisplayMode>('expanded');
   const skipRecordingRestoreRef = useRef(false);
@@ -491,10 +492,14 @@ export function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (lastTauriWindowModeRef.current === windowMode) {
-      void setTauriDockSide(dockSide);
+      if (lastTauriDockSideRef.current !== dockSide) {
+        lastTauriDockSideRef.current = dockSide;
+        void setTauriDockSide(dockSide);
+      }
       return;
     }
     lastTauriWindowModeRef.current = windowMode;
+    lastTauriDockSideRef.current = dockSide;
     void setTauriWindowMode(windowMode, dockSide);
   }, [windowMode, dockSide]);
 
@@ -915,6 +920,13 @@ export function App() {
 
   const beginCollapse = useCallback(
     (targetMode: 'pill' | 'micro') => {
+      if (
+        recordingStartBusyRef.current ||
+        windowMode === 'capture_picker' ||
+        windowMode === 'capture_overlay'
+      ) {
+        return;
+      }
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = false;
       closeTransientMenus();
@@ -933,6 +945,11 @@ export function App() {
       setIsCollapsing(true);
       playChimeIfAllowed(playCloseChime);
       collapseAnimTimerRef.current = setTimeout(() => {
+        if (recordingStartBusyRef.current) {
+          setIsCollapsing(false);
+          collapseAnimTimerRef.current = null;
+          return;
+        }
         setWindowMode(targetMode);
         setIsCollapsing(false);
         collapseAnimTimerRef.current = null;
@@ -945,6 +962,7 @@ export function App() {
       isCollapsing,
       isFullScreenMobile,
       playChimeIfAllowed,
+      windowMode,
     ],
   );
 
@@ -1509,15 +1527,31 @@ export function App() {
     recordingPrevModeRef.current = prevMode;
     skipRecordingRestoreRef.current = false;
     recordingStartBusyRef.current = true;
+    clearLeaveCollapseTimer();
+    if (collapseAnimTimerRef.current) {
+      clearTimeout(collapseAnimTimerRef.current);
+      collapseAnimTimerRef.current = null;
+    }
+    setIsCollapsing(false);
+    expandedViaHoverRef.current = false;
+    closeTransientMenus();
     let stream: MediaStream | null = null;
 
     try {
       // WebView2 requires a tall/wide window (>= 600px) so its native getDisplayMedia picker isn't clipped.
       if (isTauriRuntime()) {
         lastTauriWindowModeRef.current = 'capture_picker';
+        lastTauriDockSideRef.current = dockSide;
         setWindowMode('capture_picker');
         await setTauriWindowMode('capture_picker', dockSide);
-        await new Promise((r) => setTimeout(r, 140));
+        const deadline = Date.now() + 650;
+        while (
+          Date.now() < deadline &&
+          (window.innerWidth < 700 || window.innerHeight < 520)
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 80));
       }
 
       try {
@@ -1677,6 +1711,8 @@ export function App() {
     }
   }, [
     captureIncludeAudio,
+    clearLeaveCollapseTimer,
+    closeTransientMenus,
     dockSide,
     flashMood,
     handleStopScreenRecording,
@@ -2551,7 +2587,7 @@ export function App() {
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.96 }}
                 transition={SPRING_COZY}
-                className="flex h-[580px] w-[820px] flex-col items-center justify-end rounded-3xl border border-white/10 bg-[#111216]/70 p-6 text-center backdrop-blur-md"
+                className="flex h-[calc(100vh-16px)] w-[calc(100vw-16px)] flex-col items-center justify-end rounded-3xl border border-white/10 bg-[#111216]/70 p-6 text-center backdrop-blur-md"
               >
                 <div className="inline-flex items-center gap-2 rounded-full border border-rose-400/40 bg-[#17181f]/95 px-4 py-2 text-xs font-semibold text-white shadow-xl">
                   <Video size={14} className="text-rose-400" />

@@ -319,10 +319,10 @@ fn apply_window_geometry(
             let wa_y = work_area.position.y;
             let wa_w = work_area.size.width as i32;
             let wa_h = work_area.size.height as i32;
-            let target_phys_w = ((860.0 * scale).round() as i32).min(wa_w.max(640));
-            let target_phys_h = ((640.0 * scale).round() as i32)
+            let target_phys_w = ((900.0 * scale).round() as i32).min((wa_w - 24).max(640));
+            let target_phys_h = ((680.0 * scale).round() as i32)
                 .max((600.0 * scale).round() as i32)
-                .min(wa_h.max(600));
+                .min((wa_h - 24).max(600));
             let center_x = wa_x + ((wa_w - target_phys_w).max(0) / 2);
             let center_y = wa_y + ((wa_h - target_phys_h).max(0) / 2);
             window
@@ -337,10 +337,10 @@ fn apply_window_geometry(
             stamp_programmatic_move(state);
             pos_res.map_err(|e| format!("Failed to position capture picker window: {e}"))?;
         }
+        let _ = window.set_always_on_top(true);
         window
             .show()
             .map_err(|e| format!("Failed to show capture picker window: {e}"))?;
-        let _ = window.set_always_on_top(false);
         let _ = window.set_focus();
         return Ok(());
     }
@@ -689,7 +689,7 @@ fn set_dock_side(
 
     save_persisted_window_state(&snapshot_persisted_state(&state));
 
-    if mode != "hidden" {
+    if mode != "hidden" && !is_overlay_mode(&mode) {
         apply_window_geometry(
             &window,
             &mode,
