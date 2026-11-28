@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Bot,
   CheckCheck,
@@ -63,6 +63,8 @@ export function MessageWorkspace({
 
   const theme = MODE_THEMES.message;
   const ownKeys = ownActorKeys(selfIdentity, localAgents);
+  // #226 motion polish: keep the feed calm for users who ask for reduced motion.
+  const prefersReducedMotion = useReducedMotion();
 
   const isSentItem = (item: WorkspaceItem) =>
     item.senderId === selfIdentity.actorId || item.senderHandle === selfIdentity.handle;
@@ -225,10 +227,11 @@ export function MessageWorkspace({
             return (
               <motion.div
                 key={item.id}
-                layout
-                initial={{ opacity: 0, y: 8 }}
+                data-item-id={item.id}
+                layout={!prefersReducedMotion}
+                initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={SPRING_COZY}
+                transition={prefersReducedMotion ? { duration: 0 } : SPRING_COZY}
                 className="group min-w-0 rounded-2xl px-3 py-2.5"
                 style={{
                   background: '#17181f',
@@ -340,9 +343,10 @@ export function MessageWorkspace({
                 <AnimatePresence initial={false}>
                   {isExpanded && (
                     <motion.div
-                      initial={{ opacity: 0, height: 0 }}
+                      initial={prefersReducedMotion ? false : { opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
+                      exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                      transition={prefersReducedMotion ? { duration: 0 } : SPRING_COZY}
                       className="overflow-hidden"
                     >
                       <div className="mt-2 border-t border-white/[0.08] pt-2">

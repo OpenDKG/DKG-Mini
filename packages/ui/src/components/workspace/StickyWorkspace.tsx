@@ -6,7 +6,7 @@ import {
   type DragEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertTriangle,
   Bot,
@@ -111,6 +111,7 @@ export function StickyWorkspace({
   const sendMenuRef = useRef<HTMLDivElement | null>(null);
   const sendAnchorRef = useRef<HTMLButtonElement | null>(null);
   const prevSendOpenRef = useRef(false);
+  const sentFeedbackTimerRef = useRef<number | null>(null);
   const [sendCoords, setSendCoords] = useState<{
     top?: number;
     bottom?: number;
@@ -124,6 +125,8 @@ export function StickyWorkspace({
   const [dragDisabled, setDragDisabled] = useState(false);
 
   const theme = MODE_THEMES.sticky;
+  // #226 motion polish: respect reduced-motion and avoid decorative hover work.
+  const prefersReducedMotion = useReducedMotion();
 
   const sorted = [...items].sort((a, b) => {
     if (a.sortOrder !== undefined || b.sortOrder !== undefined) {
@@ -183,6 +186,17 @@ export function StickyWorkspace({
     return () => window.removeEventListener('pointerup', resetDragLock);
   }, []);
 
+  // #226 idle-cost polish: never leave a feedback timer running after unmount.
+  useEffect(
+    () => () => {
+      if (sentFeedbackTimerRef.current !== null) {
+        window.clearTimeout(sentFeedbackTimerRef.current);
+        sentFeedbackTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
   const activeContacts = contacts.filter((c) => !c.blocked);
   const activeAgents = localAgents.filter((a) => !a.blocked);
   const actorDirectory = new Map<string, ActorIdentity>();
@@ -198,7 +212,11 @@ export function StickyWorkspace({
       await onSendSticky?.(itemId, target);
       setSendMenuItemId(null);
       setSentFeedbackId(itemId);
-      setTimeout(() => {
+      if (sentFeedbackTimerRef.current !== null) {
+        window.clearTimeout(sentFeedbackTimerRef.current);
+      }
+      sentFeedbackTimerRef.current = window.setTimeout(() => {
+        sentFeedbackTimerRef.current = null;
         setSentFeedbackId((cur) => (cur === itemId ? null : cur));
       }, 1800);
     } catch (err) {
@@ -385,6 +403,7 @@ export function StickyWorkspace({
             return (
               <div
                 key={item.id}
+                data-item-id={item.id}
                 draggable={!dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
@@ -407,11 +426,13 @@ export function StickyWorkspace({
                 )}
               >
                 <motion.div
-                  layout
-                  initial={{ opacity: 0, scale: 0.9, rotate: rot }}
+                  layout={!prefersReducedMotion}
+                  initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.9, rotate: rot }}
                   animate={{ opacity: 1, scale: 1, rotate: pinned || isDragging ? 0 : rot }}
-                  whileHover={{ scale: 1.02, rotate: 0, zIndex: 10 }}
-                  transition={SPRING_COZY}
+                  whileHover={
+                    prefersReducedMotion ? undefined : { scale: 1.02, rotate: 0, zIndex: 10 }
+                  }
+                  transition={prefersReducedMotion ? { duration: 0 } : SPRING_COZY}
                   className="group relative flex min-h-[132px] min-w-0 flex-col justify-between overflow-hidden rounded-2xl p-3 shadow-md"
                   style={{
                     background: palette.darkBg,
@@ -590,10 +611,10 @@ export function StickyWorkspace({
             {activeSendItem && (
               <motion.div
                 ref={sendMenuRef}
-                initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                initial={prefersReducedMotion ? false : { opacity: 0, y: 4, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 4, scale: 0.96 }}
-                transition={SPRING_COZY}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.96 }}
+                transition={prefersReducedMotion ? { duration: 0 } : SPRING_COZY}
                 onClick={(e) => e.stopPropagation()}
                 className="cozy-scroll fixed z-[9999] max-h-[260px] overflow-y-auto rounded-2xl p-1.5 shadow-2xl backdrop-blur-2xl"
                 style={{

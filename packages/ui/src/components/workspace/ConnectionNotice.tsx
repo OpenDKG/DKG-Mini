@@ -18,9 +18,12 @@ function RetryButton({ retrying, onRetry }: Pick<ConnectionNoticeProps, 'retryin
       type="button"
       onClick={onRetry}
       disabled={retrying}
-      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-white/[0.1] px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-white/[0.18] disabled:cursor-wait disabled:opacity-60"
+      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-white/[0.1] px-2.5 py-1 text-[11px] font-bold text-white transition-colors duration-200 hover:bg-white/[0.16] disabled:cursor-wait disabled:opacity-60 motion-reduce:transition-none"
     >
-      <RefreshCw size={11} className={retrying ? 'animate-spin' : undefined} />
+      <RefreshCw
+        size={11}
+        className={retrying ? 'animate-spin motion-reduce:animate-none' : undefined}
+      />
       <span>{retrying ? 'Trying…' : 'Retry'}</span>
     </button>
   );
@@ -29,9 +32,14 @@ function RetryButton({ retrying, onRetry }: Pick<ConnectionNoticeProps, 'retryin
 export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeProps) {
   if (state === 'loading') {
     return (
-      <div role="status" aria-live="polite" className="flex flex-col gap-2" data-testid="connection-loading">
-        <p className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-          <Loader2 size={12} className="animate-spin" />
+      <div
+        role="status"
+        aria-live="polite"
+        className="flex flex-col gap-2"
+        data-testid="connection-loading"
+      >
+        <p className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
+          <Loader2 size={12} className="animate-spin motion-reduce:animate-none" />
           <span>Loading your saved items…</span>
         </p>
         {[0, 1, 2].map((row) => (
@@ -50,13 +58,13 @@ export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeP
       <div
         role="alert"
         data-testid="connection-unreachable"
-        className="flex flex-col items-center gap-2 rounded-2xl border border-amber-400/45 bg-amber-400/10 px-4 py-7 text-center"
+        className="flex flex-col items-center gap-2 rounded-2xl border border-amber-400/30 bg-amber-400/[0.07] px-4 py-7 text-center"
       >
-        <AlertTriangle size={20} className="text-amber-300" />
+        <AlertTriangle size={20} className="text-amber-300/90" />
         <p className="text-xs font-bold text-white">
           Can&apos;t reach DKG Mini&apos;s background service
         </p>
-        <p className="text-[11px] leading-relaxed text-amber-100/90">
+        <p className="text-[11px] leading-relaxed text-amber-100/80">
           Your saved items can&apos;t be shown right now. Nothing new is saved until the service is back.
         </p>
         <RetryButton retrying={retrying} onRetry={onRetry} />
@@ -68,9 +76,9 @@ export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeP
     <div
       role="alert"
       data-testid="connection-stale"
-      className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-400/45 bg-amber-400/10 px-2.5 py-2"
+      className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-400/[0.07] px-2.5 py-2"
     >
-      <p className="min-w-0 text-[11px] leading-snug text-amber-100">
+      <p className="min-w-0 text-[11px] leading-snug text-amber-100/90">
         <span className="font-bold">Can&apos;t reach DKG Mini&apos;s background service.</span> This
         list may be out of date, and changes are not saved.
       </p>

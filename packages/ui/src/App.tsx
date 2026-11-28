@@ -12,7 +12,7 @@ import {
   type PointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   BellRing,
   Check,
@@ -118,6 +118,8 @@ import {
   resolveModeTheme,
   saveUiCustomization,
   SPRING_COZY,
+  TAB_ENTER,
+  TAB_EXIT,
 } from './lib/theme';
 import {
   COMPOSER_TEXT_DRAFT,
@@ -152,6 +154,11 @@ import {
 import { ClipboardAiReview } from './components/workspace/ClipboardAiReview';
 import { ConnectionNotice } from './components/workspace/ConnectionNotice';
 import type { QueuedLocalFile } from './components/workspace/DropShelf';
+import { MotionPausedContext, useDocumentVisible } from './lib/visibility';
+import { dueReminders, nextReminderDelayMs } from './lib/reminders';
+import { isOwnSendEcho, rememberCapped, routePeek } from './lib/notifications';
+import { useStageMotion, type CardRequest } from './lib/useStageMotion';
+import { ModeGlow } from './components/workspace/ModeGlow';
 import { PocketBot } from './components/mascot/PocketBot';
 import { EdgePill } from './components/edge-pill/EdgePill';
 import { PeekToast, type PeekNotificationData } from './components/edge-pill/PeekToast';
@@ -358,6 +365,45 @@ export function App() {
   });
 
   const expanded = windowMode === 'expanded';
+
+  // Nothing animates and no view clock ticks while the page or the app window is hidden.
+  const documentVisible = useDocumentVisible();
+  const motionPaused = !documentVisible || windowMode === 'hidden';
+  useEffect(() => {
+    document.documentElement.dataset.motion = motionPaused ? 'paused' : 'running';
+  }, [motionPaused]);
+
+  const modeStageRef = useRef<HTMLDivElement | null>(null);
+  const [revealCard, setRevealCard] = useState<CardRequest | null>(null);
+  const [savedCard, setSavedCard] = useState<CardRequest | null>(null);
+  useStageMotion(modeStageRef, {
+    activeMode,
+    stageMounted: expanded || isMobileViewport,
+    reveal: revealCard,
+    saved: savedCard,
+  });
+
+  // Fetch the lazy screens shortly after start so the first tab switch is not a blank wait.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void import('./components/workspace/StickyWorkspace');
+      void import('./components/workspace/ReminderWorkspace');
+      void import('./components/workspace/PlanWorkspace');
+      void import('./components/workspace/MessageWorkspace');
+      void import('./components/workspace/HandoffWorkspace');
+      void import('./components/workspace/CommandPalette');
+      void import('./components/workspace/DropShelf');
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Read by the WebSocket handler without re-subscribing when they change.
+  const selfActorIdRef = useRef(selfIdentity.actorId);
+  selfActorIdRef.current = selfIdentity.actorId;
+  const windowModeRef = useRef(windowMode);
+  windowModeRef.current = windowMode;
+  const ownSentTitlesRef = useRef(new Map<string, string>());
+  const nativeNotifiedRef = useRef(new Map<string, true>());
   const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
   const focusDnd = customization.focusDndMode;
 
@@ -409,20 +455,6 @@ export function App() {
         item.body && item.body !== item.title
           ? `${item.body} (${dueStr})`
           : `Scheduled for ${dueStr}`;
-
-      const toast: PeekNotificationData = {
-        id: `alarm_${item.id}`,
-        mode: 'reminder',
-        title: `Reminder: ${item.title}`,
-        body: detail,
-        itemId: item.id,
-        actionLabel: 'Open',
-        timestamp: new Date().toISOString(),
-      };
-
-      setPeekToasts((prev) =>
-        [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
-      );
 
       setActiveMode('reminder');
       setWindowMode('expanded');
@@ -820,9 +852,15 @@ export function App() {
             break;
           case 'inbox_delivery':
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
+            // The daemon also "delivers" what this user just sent: that is not news.
+            if (event.item.senderId === selfActorIdRef.current) {
+              rememberCapped(ownSentTitlesRef.current, event.item.id, event.item.title);
+              break;
+            }
             flashMood('happy', 2200);
             playChimeIfAllowed(playAlertChime);
             if (!focusDnd) {
+              rememberCapped(nativeNotifiedRef.current, event.item.id, true);
               void notifyUser(
                 `New ${event.item.mode} from ${event.item.senderHandle}`,
                 event.item.title,
@@ -851,16 +889,31 @@ export function App() {
             );
             break;
           case 'peek_notification': {
-            const toast: PeekNotificationData = {
-              id: event.id,
-              mode: event.mode,
-              title: event.title,
-              body: event.body,
-              itemId: event.itemId,
-              actionLabel: event.actionLabel,
-              timestamp: event.timestamp,
-            };
-            setPeekToasts((prev) => [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3));
+            const route = routePeek({
+              ownEcho: isOwnSendEcho(event, ownSentTitlesRef.current),
+              collapsedNativeWindow: isTauriRuntime() && windowModeRef.current !== 'expanded',
+              focusDnd,
+              alreadyNotified: Boolean(
+                event.itemId && nativeNotifiedRef.current.has(event.itemId),
+              ),
+            });
+            if (route === 'none') break;
+            if (route === 'native') {
+              void notifyUser(event.title, event.body);
+            } else {
+              const toast: PeekNotificationData = {
+                id: event.id,
+                mode: event.mode,
+                title: event.title,
+                body: event.body,
+                itemId: event.itemId,
+                actionLabel: event.actionLabel,
+                timestamp: event.timestamp,
+              };
+              setPeekToasts((prev) =>
+                [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
+              );
+            }
             if (!focusDnd) {
               playChimeIfAllowed(playAlertChime);
             }
@@ -900,22 +953,28 @@ export function App() {
     return disconnect;
   }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner, triggerReminderAlarm]);
 
-  // 2-second client backup alarm watcher (fires even offline or between WS polls)
+  // Client backup alarm (fires even offline or between WS polls): one timeout for the
+  // next due reminder, re-checked when the window comes back (after sleep, for example).
+  const [reminderCheck, setReminderCheck] = useState(0);
   useEffect(() => {
-    const checkLocalReminders = () => {
-      const nowMs = Date.now();
-      for (const item of items) {
-        if (item.mode !== 'reminder' || item.status !== 'active' || !item.dueAt) continue;
-        const dueMs = Date.parse(item.dueAt);
-        if (!Number.isNaN(dueMs) && dueMs <= nowMs && !triggeredReminderIdsRef.current.has(item.id)) {
-          triggerReminderAlarm(item);
-        }
-      }
+    const recheck = () => setReminderCheck((n) => n + 1);
+    document.addEventListener('visibilitychange', recheck);
+    window.addEventListener('focus', recheck);
+    return () => {
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('focus', recheck);
     };
-    checkLocalReminders();
-    const timer = setInterval(checkLocalReminders, 2000);
-    return () => clearInterval(timer);
-  }, [items, triggerReminderAlarm]);
+  }, []);
+  useEffect(() => {
+    const nowMs = Date.now();
+    for (const item of dueReminders(items, triggeredReminderIdsRef.current, nowMs)) {
+      triggerReminderAlarm(item);
+    }
+    const delay = nextReminderDelayMs(items, triggeredReminderIdsRef.current, nowMs);
+    if (delay === null) return;
+    const timer = setTimeout(() => setReminderCheck((n) => n + 1), delay + 20);
+    return () => clearTimeout(timer);
+  }, [items, triggerReminderAlarm, reminderCheck]);
 
   // Track the last real keystroke in any editable field so hover-collapse can
   // wait a short grace period after typing instead of being blocked forever.
@@ -1048,7 +1107,7 @@ export function App() {
   }, [canHoverCollapse, clearLeaveCollapseTimer, collapseFromHover, customization.hoverCollapseDelayMs]);
 
   useEffect(() => {
-    if (!canHoverCollapse) {
+    if (!canHoverCollapse || !documentVisible) {
       clearLeaveCollapseTimer();
       return;
     }
@@ -1135,6 +1194,7 @@ export function App() {
     clearLeaveCollapseTimer,
     collapseFromHover,
     customization.hoverCollapseDelayMs,
+    documentVisible,
     scheduleLeaveCollapse,
   ]);
 
@@ -1837,6 +1897,8 @@ export function App() {
       if (result.status !== 'saved') return;
       const { item, record } = result;
       upsertItem(item);
+      // #226: play the saved-card stage animation once the daemon really has the item.
+      setSavedCard({ id: item.id, nonce: Date.now() });
       clearTextDraftIfEquals(COMPOSER_TEXT_DRAFT, record.text ?? '');
       const sentIds = new Set((record.attachments ?? []).map((a) => a.id));
       setAttachedIds((prev) => prev.filter((a) => !sentIds.has(a)));
@@ -2630,10 +2692,12 @@ export function App() {
 
   const inTauri = isTauriRuntime();
 
-  // OpenBot-grade Matte Obsidian interior with mode-reactive outer accent glow
-  const panelSurfaceBackground = `radial-gradient(circle at 86% 0%, ${modeTheme.softTintRgba}, transparent 38%), #111216`;
+  // Matte obsidian interior; the mode-reactive tint is drawn by <ModeGlow>.
+  const panelSurfaceBackground = '#111216';
 
   return (
+    <MotionConfig reducedMotion="user">
+    <MotionPausedContext.Provider value={motionPaused}>
     <div
       className="theme-dark relative h-full w-full overflow-hidden"
       style={modeCssVars as React.CSSProperties}
@@ -2652,12 +2716,13 @@ export function App() {
 
       {/* Peek Notification Toasts */}
       <AnimatePresence>
-        {peekToasts.slice(0, 1).map((toast) => (
+        {(inTauri && !expanded ? [] : peekToasts.slice(0, 1)).map((toast) => (
           <PeekToast
             key={toast.id}
             notification={toast}
             dockSide={dockSide}
             expanded={expanded}
+            tabsAtTop={!isFullScreenMobile}
             customization={customization}
             onFocusItem={(n) => {
               setActiveMode(n.mode);
@@ -2723,7 +2788,7 @@ export function App() {
                 </div>
               </motion.div>
             ) : !expanded && !isFullScreenMobile ? (
-              windowMode === 'hidden' && !inTauri ? (
+              windowMode === 'hidden' && inTauri ? null : windowMode === 'hidden' ? (
                 <motion.button
                   key="hidden-restore-pill"
                   type="button"
@@ -2827,15 +2892,7 @@ export function App() {
                     : `0 24px 64px -15px rgba(0,0,0,0.78), 0 0 42px -10px ${modeTheme.glowRgba}, inset 0 0 0 1px rgba(255,255,255,0.04)`,
                 }}
               >
-                {/* Top specular accent shimmer bar */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-0 right-4 left-4 h-[2px] cozy-morph"
-                  style={{
-                    background: `linear-gradient(90deg, transparent, ${modeTheme.accentHex}, ${modeTheme.secondaryHex}, transparent)`,
-                    boxShadow: `0 0 12px ${modeTheme.accentHex}`,
-                  }}
-                />
+                <ModeGlow activeMode={activeMode} customization={customization} />
 
                 {/* Axiom geometric corner emblems */}
                 <svg
@@ -3356,14 +3413,14 @@ export function App() {
                             onClick={() => void handleSnoozeAlert(activeAlerts[0].id, 5)}
                             className="cursor-pointer rounded-lg bg-black/40 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-black/60"
                           >
-                            +5m
+                            Snooze 5m
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleDismissAlert(activeAlerts[0].id)}
                             className="cursor-pointer rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-amber-300"
                           >
-                            Stop
+                            Done
                           </button>
                         </div>
                       </div>
@@ -3415,7 +3472,10 @@ export function App() {
                 )}
 
                 {/* Spacious Scrollable Interactive Mode Workspace */}
-                <div className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+                <div
+                  ref={modeStageRef}
+                  className="cozy-scroll relative z-10 min-h-0 flex-1 overflow-y-auto px-3 py-1.5"
+                >
                   {loadState === 'ready' && !daemonOnline && (
                     <ConnectionNotice
                       state="stale"
@@ -3431,15 +3491,16 @@ export function App() {
                       onRetry={() => void handleRetryConnection()}
                     />
                   ) : (
-                  <Suspense fallback={null}>
-                    <AnimatePresence mode="wait">
+                    <AnimatePresence mode="popLayout">
                       <motion.div
                         key={activeMode}
-                        initial={{ opacity: 0, y: 8 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -6 }}
-                        transition={SPRING_COZY}
+                        data-stage-mode={activeMode}
+                        className="w-full"
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0, transition: TAB_ENTER }}
+                        exit={{ opacity: 0, transition: TAB_EXIT }}
                       >
+                      <Suspense fallback={null}>
                         {activeMode === 'note' && (
                         <NoteWorkspace
                           onRetrySync={handleRetrySync}
@@ -3482,7 +3543,6 @@ export function App() {
                         <ReminderWorkspace
                           onRetrySync={handleRetrySync}
                           items={modeItems}
-                          activeAlerts={activeAlerts}
                           selfIdentity={selfIdentity}
                           contacts={contacts}
                           localAgents={localAgents}
@@ -3491,8 +3551,6 @@ export function App() {
                           onCreateReminder={handleCreateReminder}
                           onSendReminder={handleSendReminder}
                           onReorderItems={handleReorderItems}
-                          onDismissAlert={handleDismissAlert}
-                          onSnoozeAlert={handleSnoozeAlert}
                           onToggleDone={handleToggleReminderDone}
                           onDelete={handleDeleteItem}
                           onPopoverOpenChange={setAnyPopoverOpen}
@@ -3558,14 +3616,17 @@ export function App() {
                           onDeleteItem={handleDeleteItem}
                         />
                       )}
+                      </Suspense>
                     </motion.div>
                     </AnimatePresence>
-                  </Suspense>
                   )}
                 </div>
 
                 {/* Bottom Docked Stack: ClipboardChip + DropShelf + MagicInput Composer */}
-                <div className="relative z-20 flex shrink-0 flex-col gap-1.5 border-t border-white/[0.06] bg-[#111216]/85 px-3 pt-2 pb-3 backdrop-blur-xl">
+                <div
+                  data-composer
+                  className="relative z-20 flex shrink-0 flex-col gap-1.5 border-t border-white/[0.06] bg-[#111216] px-3 pt-2 pb-3"
+                >
                   <ClipboardChip
                     expanded={expanded}
                     activeMode={activeMode}
@@ -3827,7 +3888,15 @@ export function App() {
                       contacts={contacts}
                       localAgents={localAgents}
                       onClose={() => setPaletteOpen(false)}
-                      onSelectMode={setActiveMode}
+                      onSelectMode={(m) => {
+                        setFocusedItemId(null);
+                        setActiveMode(m);
+                      }}
+                      onSelectItem={(item) => {
+                        setFocusedItemId(item.id);
+                        setActiveMode(item.mode);
+                        setRevealCard({ id: item.id, nonce: Date.now() });
+                      }}
                       onSelectRecipient={(recipient, mode) => {
                         setSelectedRecipient(recipient);
                         setActiveMode(mode);
@@ -3928,6 +3997,8 @@ export function App() {
       {/* #219: mandatory one-time recovery phrase backup (new accounts and upgraded installs) */}
       <RecoveryBackupGate daemonOnline={daemonOnline} actorId={selfIdentity.actorId} />
     </div>
+    </MotionPausedContext.Provider>
+    </MotionConfig>
   );
 }
 

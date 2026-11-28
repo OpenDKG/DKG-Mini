@@ -30,7 +30,7 @@ export function DeliveryBadge({ state, onRetry }: DeliveryBadgeProps) {
         title={state.detail}
         aria-label={`${state.label}. ${state.detail}`}
         className={cn(
-          'font-mono-axiom inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold',
+          'font-mono-axiom inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] font-semibold transition-colors duration-200 motion-reduce:transition-none',
           className,
         )}
       >
@@ -60,9 +60,12 @@ export function DeliveryBadge({ state, onRetry }: DeliveryBadgeProps) {
               (e.currentTarget as HTMLSpanElement).click();
             }
           }}
-          className="font-mono-axiom inline-flex cursor-pointer items-center gap-0.5 rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-bold text-white hover:bg-white/[0.16]"
+          className="font-mono-axiom inline-flex cursor-pointer items-center gap-0.5 rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-bold text-white transition-colors duration-200 hover:bg-white/[0.16] motion-reduce:transition-none"
         >
-          <RefreshCw size={9} className={retrying ? 'animate-spin' : undefined} />
+          <RefreshCw
+            size={9}
+            className={retrying ? 'animate-spin motion-reduce:animate-none' : undefined}
+          />
           <span>Retry</span>
         </span>
       )}

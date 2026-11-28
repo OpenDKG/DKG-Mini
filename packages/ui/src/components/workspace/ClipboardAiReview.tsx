@@ -17,7 +17,7 @@ export function ClipboardAiReview({ state, saving, onSave, onRetry, onDiscard }:
       data-testid="clipboard-ai-review"
       role={state.status === 'error' ? 'alert' : 'status'}
       aria-live="polite"
-      className="rounded-xl border border-white/[0.1] bg-[#17181f] px-2.5 py-2"
+      className="rounded-xl border border-white/[0.1] bg-[#17181f] px-2.5 py-2 transition-colors duration-150 motion-safe:animate-[fade-in_140ms_ease-out]"
     >
       <div className="flex items-center justify-between gap-2">
         <p className="font-mono-axiom flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-300">
@@ -34,7 +34,7 @@ export function ClipboardAiReview({ state, saving, onSave, onRetry, onDiscard }:
           type="button"
           onClick={onDiscard}
           aria-label="Close clipboard result"
-          className="cursor-pointer rounded p-0.5 text-slate-400 hover:text-white"
+          className="cursor-pointer rounded p-0.5 text-slate-400 transition-colors duration-150 hover:text-white"
         >
           <X size={12} />
         </button>
@@ -53,21 +53,21 @@ export function ClipboardAiReview({ state, saving, onSave, onRetry, onDiscard }:
               type="button"
               disabled={saving}
               onClick={onSave}
-              className="cursor-pointer rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-slate-950 disabled:cursor-wait disabled:opacity-60"
+              className="cursor-pointer rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-slate-950 transition-[opacity,transform] duration-150 hover:brightness-105 active:scale-[0.98] disabled:cursor-wait disabled:opacity-60"
             >
               {saving ? 'Saving…' : 'Save as note'}
             </button>
             <button
               type="button"
               onClick={() => void navigator.clipboard?.writeText(state.text ?? '').catch(() => {})}
-              className="cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-white"
+              className="cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-white transition-colors duration-150 hover:bg-white/[0.14]"
             >
               Copy
             </button>
             <button
               type="button"
               onClick={onDiscard}
-              className="cursor-pointer rounded-lg px-2 py-1 text-[10px] font-semibold text-slate-300 hover:text-white"
+              className="cursor-pointer rounded-lg px-2 py-1 text-[10px] font-semibold text-slate-300 transition-colors duration-150 hover:text-white"
             >
               Discard
             </button>
@@ -81,7 +81,7 @@ export function ClipboardAiReview({ state, saving, onSave, onRetry, onDiscard }:
           <button
             type="button"
             onClick={onRetry}
-            className="mt-1.5 cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-white"
+            className="mt-1.5 cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-white transition-colors duration-150 hover:bg-white/[0.14]"
           >
             Try again
           </button>

@@ -16,7 +16,7 @@ import {
 import { OPENDKG_LINKS, type UiCustomization, type WorkspaceMode } from '@dkg-mini/shared';
 import { daemonApi, type UpdateStatusResponse } from '../../lib/api';
 import { openExternalUrl } from '../../lib/tauri';
-import { resolveModeTheme, SPRING_COZY } from '../../lib/theme';
+import { resolveModeTheme, OVERLAY_ENTER, OVERLAY_EXIT } from '../../lib/theme';
 
 interface AboutModalProps {
   open: boolean;
@@ -182,8 +182,8 @@ export function AboutModal({
       {open && (
         <motion.div
           initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: OVERLAY_ENTER }}
+          exit={{ opacity: 0, transition: OVERLAY_EXIT }}
           onMouseDown={(e) => {
             backdropMouseDownRef.current = e.target === e.currentTarget;
           }}
@@ -193,16 +193,15 @@ export function AboutModal({
             }
             backdropMouseDownRef.current = false;
           }}
-          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm"
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 p-3"
         >
           <motion.div
             role="dialog"
             aria-modal="true"
             aria-label="About DKG-Mini"
-            initial={{ opacity: 0, scale: 0.94, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.94, y: 8 }}
-            transition={SPRING_COZY}
+            initial={{ opacity: 0, scale: 0.98, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: OVERLAY_ENTER }}
+            exit={{ opacity: 0, scale: 0.98, y: 6, transition: OVERLAY_EXIT }}
             onClick={(e) => e.stopPropagation()}
             className="cozy-scroll max-h-[88vh] w-full max-w-[440px] overflow-y-auto rounded-2xl p-4 shadow-2xl"
             style={{

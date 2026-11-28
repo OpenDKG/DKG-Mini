@@ -28,7 +28,7 @@ export function MailIcon({ active, hovered, running, color = 'currentColor', siz
         hovered
           ? { type: 'spring', stiffness: 450, damping: 14 }
           : active || running
-            ? { duration: 2.6, repeat: Infinity, ease: 'easeInOut' }
+            ? { duration: 0.9, repeat: running ? Infinity : 1, ease: 'easeInOut' }
             : { duration: 0.2 }
       }
       style={active || running ? { filter: `drop-shadow(0 0 6px ${color}88)` } : undefined}

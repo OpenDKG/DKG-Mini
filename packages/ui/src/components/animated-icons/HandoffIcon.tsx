@@ -28,7 +28,7 @@ export function HandoffIcon({ active, hovered, running, color = 'currentColor', 
         hovered
           ? { type: 'spring', stiffness: 460, damping: 14 }
           : running || active
-            ? { duration: 2.2, repeat: Infinity, ease: 'easeInOut' }
+            ? { duration: 0.9, repeat: running ? Infinity : 1, ease: 'easeInOut' }
             : { duration: 0.2 }
       }
       style={active || running ? { filter: `drop-shadow(0 0 7px ${color}99)` } : undefined}
@@ -72,7 +72,7 @@ export function HandoffIcon({ active, hovered, running, color = 'currentColor', 
               }
             : { cx: 12, cy: 12, opacity: 0 }
         }
-        transition={{ duration: running ? 0.65 : 0.9, repeat: animate ? Infinity : 0, ease: 'easeInOut' }}
+        transition={{ duration: running ? 0.65 : 0.9, repeat: running ? Infinity : animate ? 1 : 0, ease: 'easeInOut' }}
       />
       <path
         d="M13 5.5H17.5V10"

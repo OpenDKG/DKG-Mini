@@ -28,7 +28,7 @@ export function NoteIcon({ active, hovered, running, color = 'currentColor', siz
         hovered
           ? { type: 'spring', stiffness: 460, damping: 14 }
           : active || running
-            ? { duration: 2.6, repeat: Infinity, ease: 'easeInOut' }
+            ? { duration: 0.9, repeat: running ? Infinity : 1, ease: 'easeInOut' }
             : { duration: 0.2 }
       }
       style={

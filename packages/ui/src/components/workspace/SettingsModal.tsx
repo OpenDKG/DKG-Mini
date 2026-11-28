@@ -47,7 +47,8 @@ import {
   DEFAULT_UI_CUSTOMIZATION,
   getIconShapeStyle,
   resolveModeTheme,
-  SPRING_COZY,
+  OVERLAY_ENTER,
+  OVERLAY_EXIT,
 } from '../../lib/theme';
 import { HarnessesMcpSection } from './HarnessesMcpSection';
 import { SecurityGuardCard } from './SecurityGuardCard';
@@ -154,6 +155,12 @@ export function SettingsModal({
   const [sandboxPolicy, setSandboxPolicy] = useState<SandboxPolicy | null>(null);
   const [copiedEth, setCopiedEth] = useState(false);
   const [selectedKeyHint, setSelectedKeyHint] = useState<string | null>(null);
+  const [bodyReady, setBodyReady] = useState(false);
+  // Fallback in case the entrance never reports completion (for example, a hidden window).
+  useEffect(() => {
+    const timer = setTimeout(() => setBodyReady(true), 260);
+    return () => clearTimeout(timer);
+  }, []);
   const backdropMouseDownRef = useRef(false);
   const aiSectionRef = useRef<HTMLDivElement | null>(null);
   const aiApiKeyInputRef = useRef<HTMLInputElement | null>(null);
@@ -376,8 +383,8 @@ export function SettingsModal({
   return (
     <motion.div
       initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
+      animate={{ opacity: 1, transition: OVERLAY_ENTER }}
+      exit={{ opacity: 0, transition: OVERLAY_EXIT }}
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -387,15 +394,16 @@ export function SettingsModal({
         }
         backdropMouseDownRef.current = false;
       }}
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm"
+      className="absolute inset-0 z-50 flex items-center justify-center bg-black/75 p-3"
     >
       <motion.div
-        initial={{ opacity: 0, scale: 0.94, y: 8 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.94, y: 8 }}
-        transition={SPRING_COZY}
+        initial={{ opacity: 0, scale: 0.98, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0, transition: OVERLAY_ENTER }}
+        exit={{ opacity: 0, scale: 0.98, y: 6, transition: OVERLAY_EXIT }}
+        onAnimationComplete={() => setBodyReady(true)}
         onClick={(e) => e.stopPropagation()}
-        className="cozy-scroll max-h-[90%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl"
+        // Fixed height, so the card does not grow when the body arrives.
+        className="cozy-scroll h-[90%] w-full overflow-y-auto rounded-2xl p-4 shadow-2xl"
         style={{
           background: 'rgba(10, 12, 22, 0.98)',
           border: `1px solid ${modeTheme.accentHex}60`,
@@ -425,7 +433,9 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="mt-3 space-y-3">
+        {/* The long body mounts once the card has arrived, so the entrance stays smooth. */}
+        {bodyReady && (
+        <div className="dkg-settings-body mt-3 space-y-3">
           {/* Appearance & Ergonomics */}
           <div
             className="rounded-2xl p-3"
@@ -1179,6 +1189,7 @@ export function SettingsModal({
             </div>
           </div>
         </div>
+        )}
       </motion.div>
     </motion.div>
   );

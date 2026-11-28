@@ -24,9 +24,13 @@ export function NoteEditor({ edit, saving, error, accentHex, onChange, onSave, o
     }
   };
   const field =
-    'w-full rounded-lg bg-[#111216] px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1';
+    'w-full rounded-lg bg-[#111216] px-2.5 py-1.5 text-xs text-white transition-colors duration-150 focus:outline-none focus:ring-1';
   return (
-    <div className="mt-2 flex flex-col gap-1.5" data-testid="note-editor" onKeyDown={onKeyDown}>
+    <div
+      className="mt-2 flex flex-col gap-1.5 motion-safe:animate-[fade-in_140ms_ease-out]"
+      data-testid="note-editor"
+      onKeyDown={onKeyDown}
+    >
       <input
         type="text"
         aria-label="Note title"
@@ -64,7 +68,7 @@ export function NoteEditor({ edit, saving, error, accentHex, onChange, onSave, o
             type="button"
             onClick={onCancel}
             disabled={saving}
-            className="cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-slate-200 disabled:opacity-45"
+            className="cursor-pointer rounded-lg bg-white/[0.08] px-2.5 py-1 text-[10px] font-semibold text-slate-200 transition-colors duration-150 hover:bg-white/[0.14] disabled:opacity-45"
           >
             Cancel
           </button>
@@ -72,7 +76,7 @@ export function NoteEditor({ edit, saving, error, accentHex, onChange, onSave, o
             type="button"
             onClick={onSave}
             disabled={saving}
-            className="cursor-pointer rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950 disabled:cursor-wait disabled:opacity-60"
+            className="cursor-pointer rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950 transition-[opacity,transform] duration-150 hover:brightness-105 active:scale-[0.98] disabled:cursor-wait disabled:opacity-60"
             style={{ background: accentHex }}
           >
             {saving ? 'Saving…' : 'Save'}
