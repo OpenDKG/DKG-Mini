@@ -56,6 +56,8 @@ export interface AuthWorkerEnv {
   MAIL_FROM?: string;
   CF_MAIL_FROM?: string;
   DEV_RETURN_OTP?: string;
+  /** Maximum real verification emails per 24 hours, across all users. */
+  MAIL_DAILY_CAP?: string;
 }
 
 export type MailProvider = 'smtp2go' | 'resend' | 'cloudflare' | 'local_dev' | 'unconfigured';
@@ -130,12 +132,6 @@ interface OtpChallengeRow {
   created_at: string;
 }
 
-interface RateLimitRow {
-  bucket: string;
-  count: number;
-  window_start_ms: number;
-}
-
 class HttpError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -161,6 +157,8 @@ const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
 const MAX_IP_REQUESTS_PER_WINDOW = 15;
 const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
 const MAX_OTP_ATTEMPTS = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAIL_DAILY_CAP = 1000;
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -437,47 +435,56 @@ async function sendOtpEmail(
   }
 }
 
-async function checkAndIncrementRateLimit(
+/**
+ * Counts one hit against a fixed-window bucket in a single SQL statement, so concurrent
+ * requests cannot read the same count. Returns false, without counting, when the bucket
+ * is already full: the `WHERE` then skips the update and `RETURNING` yields no row.
+ */
+async function consumeRateLimit(
+  db: D1Database,
+  bucket: string,
+  limit: number,
+  windowMs: number,
+  nowMs: number
+): Promise<boolean> {
+  if (limit < 1) return false;
+  const row = await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, 1, ?)
+       ON CONFLICT(bucket) DO UPDATE SET
+         count = CASE WHEN excluded.window_start_ms - rate_limits.window_start_ms >= ? THEN 1 ELSE rate_limits.count + 1 END,
+         window_start_ms = CASE WHEN excluded.window_start_ms - rate_limits.window_start_ms >= ? THEN excluded.window_start_ms ELSE rate_limits.window_start_ms END
+       WHERE excluded.window_start_ms - rate_limits.window_start_ms >= ? OR rate_limits.count < ?
+       RETURNING count`
+    )
+    .bind(bucket, nowMs, windowMs, windowMs, windowMs, limit)
+    .first<{ count: number }>();
+  return row !== null;
+}
+
+/**
+ * Buckets are consumed in order and the first full one stops the request. List the
+ * client's own bucket (IP) first, so a blocked client cannot fill other people's buckets.
+ */
+async function enforceRateLimits(
   db: D1Database,
   buckets: Array<{ bucket: string; limit: number }>,
   nowMs: number
 ): Promise<void> {
-  const states: Array<{ bucket: string; exists: boolean; nextCount: number; nextWindowStart: number }> = [];
-
   for (const { bucket, limit } of buckets) {
-    const row = await db
-      .prepare('SELECT bucket, count, window_start_ms FROM rate_limits WHERE bucket = ?')
-      .bind(bucket)
-      .first<RateLimitRow>();
-
-    if (!row) {
-      states.push({ bucket, exists: false, nextCount: 1, nextWindowStart: nowMs });
-    } else if (nowMs - row.window_start_ms >= RATE_LIMIT_WINDOW_MS) {
-      states.push({ bucket, exists: true, nextCount: 1, nextWindowStart: nowMs });
-    } else if (row.count >= limit) {
+    if (!(await consumeRateLimit(db, bucket, limit, RATE_LIMIT_WINDOW_MS, nowMs))) {
       throw new HttpError(
         429,
         'Too many verification code requests. Please wait before trying again.',
         'RATE_LIMITED'
       );
-    } else {
-      states.push({ bucket, exists: true, nextCount: row.count + 1, nextWindowStart: row.window_start_ms });
     }
   }
+}
 
-  for (const state of states) {
-    if (!state.exists) {
-      await db
-        .prepare('INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, ?, ?)')
-        .bind(state.bucket, state.nextCount, state.nextWindowStart)
-        .run();
-    } else {
-      await db
-        .prepare('UPDATE rate_limits SET count = ?, window_start_ms = ? WHERE bucket = ?')
-        .bind(state.nextCount, state.nextWindowStart, state.bucket)
-        .run();
-    }
-  }
+function resolveMailDailyCap(env: AuthWorkerEnv): number {
+  const raw = env.MAIL_DAILY_CAP?.trim() ?? '';
+  return /^\d+$/.test(raw) ? Number(raw) : DEFAULT_MAIL_DAILY_CAP;
 }
 
 function rowToAccount(row: AccountRow): AccountRecord {
@@ -623,11 +630,11 @@ async function handleOtpRequest(
   const clientIp = getClientIp(request);
 
   const nowMs = Date.now();
-  await checkAndIncrementRateLimit(
+  await enforceRateLimits(
     env.DB,
     [
-      { bucket: `email:${emailNormalized}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
       { bucket: `ip:${clientIp}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
+      { bucket: `email:${emailNormalized}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
     ],
     nowMs
   );
@@ -655,6 +662,17 @@ async function handleOtpRequest(
 
   const displayName =
     typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null;
+
+  if (
+    mailProvider !== 'local_dev' &&
+    !(await consumeRateLimit(env.DB, 'mail:global', resolveMailDailyCap(env), DAY_MS, nowMs))
+  ) {
+    throw new HttpError(
+      429,
+      'The daily verification email limit has been reached. Please try again later.',
+      'MAIL_DAILY_CAP'
+    );
+  }
 
   const code = generateSixDigitCode();
   const codeHash = await sha256Hex(code);
@@ -946,7 +964,7 @@ async function handleKeyChallenge(request: Request, env: AuthWorkerEnv): Promise
   }
 
   const nowMs = Date.now();
-  await checkAndIncrementRateLimit(
+  await enforceRateLimits(
     env.DB,
     [{ bucket: `key_ip:${getClientIp(request)}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
     nowMs
