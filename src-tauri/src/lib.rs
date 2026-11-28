@@ -1,6 +1,7 @@
 mod daemon;
 mod paths;
 mod platform;
+mod session;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -955,6 +956,11 @@ fn is_cursor_inside_window(
     window: WebviewWindow,
     padding_logical: Option<f64>,
 ) -> Result<bool, String> {
+    // Wayland has no global cursor position (tao returns (0,0), so this always said
+    // "outside"); the compositor's pointer focus is the truth there (#62).
+    if let Some(inside) = session::wayland_pointer_inside(&window) {
+        return Ok(inside);
+    }
     let cursor = window
         .cursor_position()
         .map_err(|e| format!("Failed to get cursor position: {e}"))?;
