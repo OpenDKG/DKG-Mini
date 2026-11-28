@@ -223,7 +223,7 @@ pnpm typecheck
 
 Every `/api/*` request, `/mcp` and `/ws` need `Authorization: Bearer <token>`. Only a minimal `GET /api/health` liveness probe and `POST /api/pairing/complete` are open. The token is one of:
 - the per-install token: `DEVICE_BEARER_TOKEN` if set, otherwise `<data dir>/device-token`, which is created on first start with mode 0600 and also written to `<data dir>/connection.json`;
-- a device token issued by pairing.
+- a device token issued by pairing (a paired browser keeps it in its own `localStorage` so it stays paired; the install token is never put there, in argv or in logs). A device token can use the workspace but cannot change security-relevant settings (`PUT /api/settings`, `PATCH /api/wiki/settings`, `PATCH /api/updates/settings`) or manage pairing.
 
 Browsers cannot send headers on a WebSocket. They call `POST /api/ws/ticket` with the bearer token and open `/ws?ticket=<ticket>`; a ticket is single-use and valid for 30 seconds. Non-browser clients send `Authorization` on the upgrade. A token in `?token=` is refused.
 
