@@ -1,0 +1,6 @@
+# Pinned so a new Rust release cannot turn `cargo clippy -D warnings` red by itself.
+# Bump deliberately, together with any new lint fixes.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
