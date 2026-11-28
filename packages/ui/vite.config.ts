@@ -1,9 +1,11 @@
-import { defineConfig } from 'vite';
+import { defaultClientConditions, defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
+  // Use @dkg-mini/shared from source, so dev and build work on a clean checkout.
+  resolve: { conditions: ['@dkg-mini/source', ...defaultClientConditions] },
   plugins: [
     react(),
     tailwindcss(),
