@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { DEVICE_TOKEN_FILE, readConnectionFile } from '../device-auth.js';
@@ -260,19 +261,32 @@ describe('#6 authentication by default', () => {
     fs.rmSync(path.join(path.dirname(uiDir), 'secret.txt'), { force: true });
   });
 
-  it('writes a 0600 connection file after listen and removes it on SIGTERM', async () => {
+  it('writes a 0600 connection file after listen and removes it on clean shutdown', async () => {
     const cwd = tmp('dkgm-sec06-run-');
     const home = tmp('dkgm-sec06-home-');
     const dataDir = path.join(cwd, 'data');
     const connectionFile = path.join(cwd, 'connection.json');
+    const isWin = process.platform === 'win32';
+    const exitPreload = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '..',
+      '..',
+      '..',
+      '..',
+      'src-tauri',
+      'sidecar',
+      'exit-with-parent.cjs',
+    );
     const d = spawnDaemon({
       cwd,
       home,
+      ...(isWin ? { nodeArgs: ['--require', exitPreload], pipeStdin: true } : {}),
       env: {
         DAEMON_PORT: '0',
         DKG_MINI_DATA_DIR: dataDir,
         DKG_MINI_CONNECTION_FILE: connectionFile,
         DKG_MINI_UI_DIR: 'off',
+        ...(isWin ? { DKG_MINI_EXIT_WITH_PARENT: '1' } : {}),
       },
     });
     daemons.push(d);
@@ -287,7 +301,11 @@ describe('#6 authentication by default', () => {
     expect(d.output()).not.toContain(c.token);
     expect((await fetch(`${base}/api/settings`, { headers: bearer(c.token) })).status).toBe(200);
 
-    d.child.kill('SIGTERM');
+    if (isWin) {
+      d.child.stdin?.end();
+    } else {
+      d.child.kill('SIGTERM');
+    }
     expect(await d.exited).toBe(0);
     expect(fs.existsSync(connectionFile)).toBe(false);
   }, 30_000);

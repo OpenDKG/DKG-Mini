@@ -28,6 +28,8 @@ export function spawnDaemon(options: {
   cwd: string;
   home: string;
   env?: Record<string, string>;
+  nodeArgs?: string[];
+  pipeStdin?: boolean;
 }): SpawnedDaemon {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '',
@@ -43,11 +45,15 @@ export function spawnDaemon(options: {
     ...options.env,
   };
   // Same source condition as vitest.config.ts and `pnpm dev`, so a clean checkout needs no build.
-  const child = spawn(process.execPath, ['--conditions=@dkg-mini/source', '--import', tsxLoader, entry], {
-    cwd: options.cwd,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawn(
+    process.execPath,
+    [...(options.nodeArgs ?? []), '--conditions=@dkg-mini/source', '--import', tsxLoader, entry],
+    {
+      cwd: options.cwd,
+      env,
+      stdio: [options.pipeStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    },
+  );
   let out = '';
   const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
   const ready = new Promise<string>((resolve, reject) => {
