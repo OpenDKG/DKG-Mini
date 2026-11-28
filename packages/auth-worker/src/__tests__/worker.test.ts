@@ -3,334 +3,17 @@ import workerDefault, {
   handleRequest,
   resolveMailProvider,
   type AuthWorkerEnv,
-  type D1AllResult,
-  type D1Database,
-  type D1PreparedStatement,
-  type D1RunResult,
 } from '../index.js';
+import { SqliteD1 } from './helpers/sqlite-d1.js';
 
-interface AccountRow {
-  email_normalized: string;
-  email: string;
-  actor_id: string;
-  handle: string;
-  display_name: string;
-  email_verified: number;
-  created_at: string;
-  last_login_at: string;
-}
+const TEST_PEPPER = 'test-only-pepper-0123456789abcdef0123456789';
 
-interface OtpChallengeRow {
-  challenge_id: string;
-  email_normalized: string;
-  email: string;
-  desired_handle: string | null;
-  display_name: string | null;
-  code_hash: string;
-  attempts: number;
-  expires_at: string;
-  created_at: string;
-}
-
-interface RateLimitRow {
-  bucket: string;
-  count: number;
-  window_start_ms: number;
-}
-
-interface KeyAccountRow {
-  public_key: string;
-  actor_id: string;
-  handle: string;
-  display_name: string;
-  email: string | null;
-  created_at: string;
-  last_login_at: string;
-}
-
-interface AuthChallengeRow {
-  challenge_id: string;
-  nonce: string;
-  purpose: string;
-  public_key: string | null;
-  expires_at: string;
-  created_at: string;
-}
-
-/**
- * Minimal in-memory D1 mock implementing the exact queries used by auth-worker.
- */
-class MockD1Database implements D1Database {
-  accounts = new Map<string, AccountRow>();
-  keyAccounts = new Map<string, KeyAccountRow>();
-  authChallenges = new Map<string, AuthChallengeRow>();
-  otpChallenges = new Map<string, OtpChallengeRow>();
-  rateLimits = new Map<string, RateLimitRow>();
-
-  prepare(query: string): D1PreparedStatement {
-    return new MockD1PreparedStatement(this, query, []);
-  }
-}
-
-class MockD1PreparedStatement implements D1PreparedStatement {
-  constructor(
-    private readonly db: MockD1Database,
-    private readonly query: string,
-    private readonly params: unknown[]
-  ) {}
-
-  bind(...values: unknown[]): D1PreparedStatement {
-    return new MockD1PreparedStatement(this.db, this.query, values);
-  }
-
-  async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
-    const res = await this.all<T>();
-    if (res.results.length === 0) return null;
-    const row = res.results[0]!;
-    if (colName) {
-      return ((row as Record<string, unknown>)[colName] ?? null) as T | null;
-    }
-    return row;
-  }
-
-  async all<T = Record<string, unknown>>(): Promise<D1AllResult<T>> {
-    const q = this.query.replace(/\s+/g, ' ').trim();
-
-    if (q.startsWith('SELECT email_normalized FROM accounts WHERE handle = ?')) {
-      const handle = String(this.params[0]).toLowerCase();
-      for (const acc of this.db.accounts.values()) {
-        if (acc.handle.toLowerCase() === handle) {
-          return { results: [{ email_normalized: acc.email_normalized } as T], success: true };
-        }
-      }
-      return { results: [], success: true };
-    }
-
-    if (q.startsWith('SELECT public_key FROM key_accounts WHERE handle = ?')) {
-      const handle = String(this.params[0]).toLowerCase();
-      for (const acc of this.db.keyAccounts.values()) {
-        if (acc.handle.toLowerCase() === handle) {
-          return { results: [{ public_key: acc.public_key } as T], success: true };
-        }
-      }
-      return { results: [], success: true };
-    }
-
-    if (q.includes('FROM key_accounts WHERE public_key = ?')) {
-      const key = String(this.params[0]);
-      const acc = this.db.keyAccounts.get(key);
-      return { results: acc ? ([{ ...acc }] as T[]) : [], success: true };
-    }
-
-    if (q.includes('FROM auth_challenges WHERE challenge_id = ?')) {
-      const id = String(this.params[0]);
-      const row = this.db.authChallenges.get(id);
-      return { results: row ? ([{ ...row }] as T[]) : [], success: true };
-    }
-
-    if (q.includes('FROM accounts WHERE email_normalized = ?')) {
-      const key = String(this.params[0]);
-      const acc = this.db.accounts.get(key);
-      return { results: acc ? ([{ ...acc }] as T[]) : [], success: true };
-    }
-
-    if (q.includes('FROM rate_limits WHERE bucket = ?')) {
-      const bucket = String(this.params[0]);
-      const rl = this.db.rateLimits.get(bucket);
-      return { results: rl ? ([{ ...rl }] as T[]) : [], success: true };
-    }
-
-    if (q.includes('FROM otp_challenges WHERE challenge_id = ?')) {
-      const id = String(this.params[0]);
-      const row = this.db.otpChallenges.get(id);
-      return { results: row ? ([{ ...row }] as T[]) : [], success: true };
-    }
-
-    if (q.includes('FROM otp_challenges WHERE email_normalized = ? ORDER BY created_at DESC LIMIT 1')) {
-      const email = String(this.params[0]);
-      const matches = Array.from(this.db.otpChallenges.values())
-        .filter((c) => c.email_normalized === email)
-        .sort((a, b) => b.created_at.localeCompare(a.created_at));
-      return { results: matches.length > 0 ? ([{ ...matches[0]! }] as T[]) : [], success: true };
-    }
-
-    throw new Error(`MockD1 unsupported SELECT query: ${q}`);
-  }
-
-  async run(): Promise<D1RunResult> {
-    const q = this.query.replace(/\s+/g, ' ').trim();
-
-    if (q.startsWith('INSERT INTO rate_limits')) {
-      const [bucket, count, windowStartMs] = this.params as [string, number, number];
-      this.db.rateLimits.set(bucket, { bucket, count, window_start_ms: windowStartMs });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('UPDATE rate_limits SET count = ?, window_start_ms = ? WHERE bucket = ?')) {
-      const [count, windowStartMs, bucket] = this.params as [number, number, string];
-      const existing = this.db.rateLimits.get(bucket);
-      if (!existing) return { success: true, meta: { changes: 0 } };
-      this.db.rateLimits.set(bucket, { bucket, count, window_start_ms: windowStartMs });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('INSERT INTO otp_challenges')) {
-      const [challengeId, emailNorm, email, desiredHandle, displayName, codeHash, expiresAt, createdAt] =
-        this.params as [string, string, string, string | null, string | null, string, string, string];
-      this.db.otpChallenges.set(challengeId, {
-        challenge_id: challengeId,
-        email_normalized: emailNorm,
-        email,
-        desired_handle: desiredHandle,
-        display_name: displayName,
-        code_hash: codeHash,
-        attempts: 0,
-        expires_at: expiresAt,
-        created_at: createdAt,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('DELETE FROM otp_challenges WHERE challenge_id = ?')) {
-      const id = String(this.params[0]);
-      const existed = this.db.otpChallenges.delete(id);
-      return { success: true, meta: { changes: existed ? 1 : 0 } };
-    }
-
-    if (q.startsWith('DELETE FROM otp_challenges WHERE email_normalized = ?')) {
-      const email = String(this.params[0]);
-      let changes = 0;
-      for (const [id, row] of this.db.otpChallenges.entries()) {
-        if (row.email_normalized === email) {
-          this.db.otpChallenges.delete(id);
-          changes++;
-        }
-      }
-      return { success: true, meta: { changes } };
-    }
-
-    if (q.startsWith('UPDATE otp_challenges SET attempts = attempts + 1 WHERE challenge_id = ? AND attempts < ?')) {
-      const [id, maxAttempts] = this.params as [string, number];
-      const row = this.db.otpChallenges.get(id);
-      if (!row || row.attempts >= maxAttempts) {
-        return { success: true, meta: { changes: 0 } };
-      }
-      row.attempts += 1;
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('INSERT INTO accounts')) {
-      const [emailNorm, email, actorId, handle, displayName, createdAt, lastLoginAt] = this.params as [
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-      ];
-      if (this.db.accounts.has(emailNorm)) {
-        throw new Error('UNIQUE constraint failed: accounts.email_normalized');
-      }
-      for (const acc of this.db.accounts.values()) {
-        if (acc.handle.toLowerCase() === handle.toLowerCase()) {
-          throw new Error('UNIQUE constraint failed: accounts.handle');
-        }
-        if (acc.actor_id === actorId) {
-          throw new Error('UNIQUE constraint failed: accounts.actor_id');
-        }
-      }
-      this.db.accounts.set(emailNorm, {
-        email_normalized: emailNorm,
-        email,
-        actor_id: actorId,
-        handle,
-        display_name: displayName,
-        email_verified: 1,
-        created_at: createdAt,
-        last_login_at: lastLoginAt,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('UPDATE accounts SET last_login_at = ?, display_name = ? WHERE email_normalized = ?')) {
-      const [lastLoginAt, displayName, emailNorm] = this.params as [string, string, string];
-      const acc = this.db.accounts.get(emailNorm);
-      if (!acc) return { success: true, meta: { changes: 0 } };
-      acc.last_login_at = lastLoginAt;
-      acc.display_name = displayName;
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('INSERT INTO auth_challenges')) {
-      const [challengeId, nonce, purpose, publicKey, expiresAt, createdAt] = this.params as [
-        string,
-        string,
-        string,
-        string | null,
-        string,
-        string,
-      ];
-      this.db.authChallenges.set(challengeId, {
-        challenge_id: challengeId,
-        nonce,
-        purpose,
-        public_key: publicKey,
-        expires_at: expiresAt,
-        created_at: createdAt,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('DELETE FROM auth_challenges WHERE challenge_id = ?')) {
-      const id = String(this.params[0]);
-      const existed = this.db.authChallenges.delete(id);
-      return { success: true, meta: { changes: existed ? 1 : 0 } };
-    }
-
-    if (q.startsWith('INSERT INTO key_accounts')) {
-      const [publicKey, actorId, handle, displayName, email, createdAt, lastLoginAt] = this.params as [
-        string,
-        string,
-        string,
-        string,
-        string | null,
-        string,
-        string,
-      ];
-      if (this.db.keyAccounts.has(publicKey)) {
-        throw new Error('UNIQUE constraint failed: key_accounts.public_key');
-      }
-      for (const acc of this.db.keyAccounts.values()) {
-        if (acc.handle.toLowerCase() === handle.toLowerCase()) {
-          throw new Error('UNIQUE constraint failed: key_accounts.handle');
-        }
-        if (acc.actor_id === actorId) {
-          throw new Error('UNIQUE constraint failed: key_accounts.actor_id');
-        }
-      }
-      this.db.keyAccounts.set(publicKey, {
-        public_key: publicKey,
-        actor_id: actorId,
-        handle,
-        display_name: displayName,
-        email,
-        created_at: createdAt,
-        last_login_at: lastLoginAt,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (q.startsWith('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')) {
-      const [lastLoginAt, publicKey] = this.params as [string, string];
-      const acc = this.db.keyAccounts.get(publicKey);
-      if (!acc) return { success: true, meta: { changes: 0 } };
-      acc.last_login_at = lastLoginAt;
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    throw new Error(`MockD1 unsupported RUN query: ${q}`);
-  }
+function insertAccount(db: SqliteD1, email: string, actorId: string, handle: string, displayName: string, at: string) {
+  db.sqlite
+    .prepare(
+      'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
+    )
+    .run(email, email, actorId, handle, displayName, at, at);
 }
 
 function makeRequest(
@@ -343,7 +26,8 @@ function makeRequest(
     headers['Content-Type'] = 'application/json';
     body = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
   }
-  return new Request(`https://auth.opendkg.org${path}`, {
+  // Not the production host: local_dev mail mode is refused there (#33).
+  return new Request(`https://auth.dev.test${path}`, {
     method: init.method ?? 'GET',
     headers,
     body,
@@ -355,14 +39,14 @@ afterEach(() => {
 });
 
 describe('@dkg-mini/auth-worker', () => {
-  it('handles CORS preflight and GET /health with zeroTelemetry and provider detection', async () => {
-    const db = new MockD1Database();
+  it('grants no CORS access and serves GET /health with zeroTelemetry and provider detection', async () => {
+    const db = new SqliteD1();
 
     const preflight = await workerDefault.fetch(makeRequest('/v1/otp/request', { method: 'OPTIONS' }), { DB: db });
-    expect(preflight.status).toBe(204);
-    expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*');
-    expect(preflight.headers.get('Access-Control-Allow-Methods')).toBe('GET, POST, OPTIONS');
-    expect(preflight.headers.get('Access-Control-Allow-Headers')).toBe('Content-Type, Authorization');
+    expect(preflight.status).toBe(405);
+    expect(preflight.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(preflight.headers.get('Access-Control-Allow-Methods')).toBeNull();
+    expect(preflight.headers.get('Access-Control-Allow-Headers')).toBeNull();
 
     expect(resolveMailProvider({ DB: db })).toBe('unconfigured');
     expect(resolveMailProvider({ DB: db, DEV_RETURN_OTP: '1' })).toBe('local_dev');
@@ -372,7 +56,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const healthRes = await handleRequest(makeRequest('/health'), { DB: db, RESEND_API_KEY: 're_123' });
     expect(healthRes.status).toBe(200);
-    expect(healthRes.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(healthRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health).toEqual({
       ok: true,
@@ -385,17 +69,8 @@ describe('@dkg-mini/auth-worker', () => {
   });
 
   it('validates and checks handle availability case-insensitively', async () => {
-    const db = new MockD1Database();
-    db.accounts.set('alice@example.com', {
-      email_normalized: 'alice@example.com',
-      email: 'alice@example.com',
-      actor_id: 'dkgm_u_0123456789abcdef',
-      handle: '@alice',
-      display_name: 'Alice',
-      email_verified: 1,
-      created_at: '2026-10-01T00:00:00.000Z',
-      last_login_at: '2026-10-01T00:00:00.000Z',
-    });
+    const db = new SqliteD1();
+    insertAccount(db, 'alice@example.com', 'dkgm_u_0123456789abcdef', '@alice', 'Alice', '2026-10-01T00:00:00.000Z');
 
     const invalidRes = await handleRequest(makeRequest('/v1/handles/check?handle=@a'), { DB: db });
     expect(invalidRes.status).toBe(200);
@@ -423,7 +98,7 @@ describe('@dkg-mini/auth-worker', () => {
   });
 
   it('returns 503 when no mail provider is configured', async () => {
-    const db = new MockD1Database();
+    const db = new SqliteD1();
     const res = await handleRequest(
       makeRequest('/v1/otp/request', {
         method: 'POST',
@@ -437,7 +112,7 @@ describe('@dkg-mini/auth-worker', () => {
   });
 
   it('completes full registration and returning login OTP flow in local_dev mode', async () => {
-    const db = new MockD1Database();
+    const db = new SqliteD1();
     const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
 
     const reqRes = await handleRequest(
@@ -457,13 +132,11 @@ describe('@dkg-mini/auth-worker', () => {
       challengeId: string;
       email: string;
       desiredHandle: string;
-      mode: string;
-      existingHandle: string | null;
       delivery: string;
       devCode: string;
     };
-    expect(reqJson.mode).toBe('register');
-    expect(reqJson.existingHandle).toBeNull();
+    expect(reqJson).not.toHaveProperty('mode');
+    expect(reqJson).not.toHaveProperty('existingHandle');
     expect(reqJson.desiredHandle).toBe('@alice_node');
     expect(reqJson.delivery).toBe('local_dev');
     expect(reqJson.devCode).toMatch(/^\d{6}$/);
@@ -496,7 +169,7 @@ describe('@dkg-mini/auth-worker', () => {
     expect(verifyJson.account.handle).toBe('@alice_node');
     expect(verifyJson.account.displayName).toBe('Alice Node');
     expect(verifyJson.account.emailVerified).toBe(true);
-    expect(db.otpChallenges.size).toBe(0);
+    expect(db.count('otp_challenges')).toBe(0);
 
     // Returning user keeps permanent handle and actorId even if passing a conflicting desiredHandle
     const loginReq = await handleRequest(
@@ -510,14 +183,12 @@ describe('@dkg-mini/auth-worker', () => {
     expect(loginReq.status).toBe(200);
     const loginReqJson = (await loginReq.json()) as {
       challengeId: string;
-      mode: string;
-      existingHandle: string;
       desiredHandle: string;
       devCode: string;
     };
-    expect(loginReqJson.mode).toBe('login');
-    expect(loginReqJson.existingHandle).toBe('@alice_node');
-    expect(loginReqJson.desiredHandle).toBe('@alice_node');
+    expect(loginReqJson).not.toHaveProperty('mode');
+    expect(loginReqJson).not.toHaveProperty('existingHandle');
+    expect(loginReqJson.desiredHandle).toBe('@something_else');
 
     const loginVerify = await handleRequest(
       makeRequest('/v1/otp/verify', {
@@ -539,7 +210,7 @@ describe('@dkg-mini/auth-worker', () => {
   });
 
   it('derives unique @localpart handle automatically and rejects HANDLE_TAKEN on collision', async () => {
-    const db = new MockD1Database();
+    const db = new SqliteD1();
     const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
 
     // First user registers with email localpart 'alex' -> gets '@alex'
@@ -555,11 +226,20 @@ describe('@dkg-mini/auth-worker', () => {
     const vj1 = (await v1.json()) as { account: { handle: string } };
     expect(vj1.account.handle).toBe('@alex');
 
-    // Second user tries to request explicit '@alex' -> 409 HANDLE_TAKEN
+    // Second user asks for explicit '@alex' -> 409 HANDLE_TAKEN once the email is proven
+    const conflictCode = (await (
+      await handleRequest(
+        makeRequest('/v1/otp/request', {
+          method: 'POST',
+          body: { email: 'alex@two.org', desiredHandle: '@alex' },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; devCode: string };
     const conflictReq = await handleRequest(
-      makeRequest('/v1/otp/request', {
+      makeRequest('/v1/otp/verify', {
         method: 'POST',
-        body: { email: 'alex@two.org', desiredHandle: '@alex' },
+        body: { challengeId: conflictCode.challengeId, code: conflictCode.devCode },
       }),
       env
     );
@@ -582,7 +262,7 @@ describe('@dkg-mini/auth-worker', () => {
   });
 
   it('sends OTP via SMTP2GO, Resend, and Cloudflare Email Service without leaking devCode', async () => {
-    const db = new MockD1Database();
+    const db = new SqliteD1();
 
     // 1. SMTP2GO
     let capturedCode = '';
@@ -606,7 +286,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const smtpRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'bob@opendkg.org' } }),
-      { DB: db, SMTP2GO_API_KEY: 'smtp2go-key' },
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, SMTP2GO_API_KEY: 'smtp2go-key' },
       { fetchFn: smtpFetch as unknown as typeof fetch }
     );
     expect(smtpRes.status).toBe(200);
@@ -620,7 +300,7 @@ describe('@dkg-mini/auth-worker', () => {
         method: 'POST',
         body: { challengeId: smtpJson.challengeId, code: capturedCode },
       }),
-      { DB: db, SMTP2GO_API_KEY: 'smtp2go-key' }
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, SMTP2GO_API_KEY: 'smtp2go-key' }
     );
     expect(verifySmtp.status).toBe(200);
 
@@ -637,7 +317,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const resendRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'carol@opendkg.org' } }),
-      { DB: db, RESEND_API_KEY: 'resend-key', MAIL_FROM: 'Auth <auth@opendkg.org>' },
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, RESEND_API_KEY: 'resend-key', MAIL_FROM: 'Auth <auth@opendkg.org>' },
       { fetchFn: resendFetch as unknown as typeof fetch }
     );
     expect(resendRes.status).toBe(200);
@@ -652,7 +332,7 @@ describe('@dkg-mini/auth-worker', () => {
 
     const cfRes = await handleRequest(
       makeRequest('/v1/otp/request', { method: 'POST', body: { email: 'dave@opendkg.org' } }),
-      { DB: db, EMAIL: { send: cfSend }, CF_MAIL_FROM: 'noreply@auth.opendkg.org' }
+      { DB: db, AUTH_PEPPER: TEST_PEPPER, EMAIL: { send: cfSend }, CF_MAIL_FROM: 'noreply@auth.opendkg.org' }
     );
     expect(cfRes.status).toBe(200);
     expect(cfSend).toHaveBeenCalledTimes(2);
@@ -667,7 +347,7 @@ describe('@dkg-mini/auth-worker', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-27T12:00:00.000Z'));
 
-    const db = new MockD1Database();
+    const db = new SqliteD1();
     const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
 
     // Challenge 1: wrong code 5 times -> 6th attempt returns 429
@@ -793,7 +473,7 @@ describe('@dkg-mini/auth-worker', () => {
       return bytesToHex(sig);
     }
 
-    const db = new MockD1Database();
+    const db = new SqliteD1();
     const env: AuthWorkerEnv = { DB: db, DEV_RETURN_OTP: '1' };
 
     const aliceKey = await generateEd25519Keypair();
@@ -848,9 +528,10 @@ describe('@dkg-mini/auth-worker', () => {
     expect(regJson.account.handle).toBe('@alice_key');
     expect(regJson.account.displayName).toBe('Alice Key');
     expect(regJson.account.publicKey).toBe(aliceKey.publicKeyHex);
-    expect(regJson.account.email).toBe('alice.key@opendkg.org');
+    // #37: an unproven email is neither stored nor returned.
+    expect(regJson.account.email).toBeUndefined();
     expect(regJson.account.verified).toBe(true);
-    expect(db.authChallenges.size).toBe(0);
+    expect(db.count('auth_challenges')).toBe(0);
 
     // 2. Replayed challenge must fail with 400
     const replayRes = await handleRequest(
@@ -899,16 +580,7 @@ describe('@dkg-mini/auth-worker', () => {
     expect(reRegJson.account.handle).toBe('@alice_key');
 
     // 4. /v1/handles/check sees @alice_key in key_accounts and @otp_user in accounts
-    db.accounts.set('otp@example.com', {
-      email_normalized: 'otp@example.com',
-      email: 'otp@example.com',
-      actor_id: 'dkgm_u_fedcba9876543210',
-      handle: '@otp_user',
-      display_name: 'OTP User',
-      email_verified: 1,
-      created_at: '2026-11-27T10:00:00.000Z',
-      last_login_at: '2026-11-27T10:00:00.000Z',
-    });
+    insertAccount(db, 'otp@example.com', 'dkgm_u_fedcba9876543210', '@otp_user', 'OTP User', '2026-11-27T10:00:00.000Z');
 
     const checkKeyHandle = await handleRequest(makeRequest('/v1/handles/check?handle=ALICE_KEY'), env);
     expect(checkKeyHandle.status).toBe(200);
@@ -964,10 +636,19 @@ describe('@dkg-mini/auth-worker', () => {
     expect(dupOtpRes.status).toBe(409);
     expect(await dupOtpRes.json()).toMatchObject({ code: 'HANDLE_TAKEN' });
 
+    const otpCollisionCode = (await (
+      await handleRequest(
+        makeRequest('/v1/otp/request', {
+          method: 'POST',
+          body: { email: 'newuser@opendkg.org', desiredHandle: '@alice_key' },
+        }),
+        env
+      )
+    ).json()) as { challengeId: string; devCode: string };
     const otpCollisionRes = await handleRequest(
-      makeRequest('/v1/otp/request', {
+      makeRequest('/v1/otp/verify', {
         method: 'POST',
-        body: { email: 'newuser@opendkg.org', desiredHandle: '@alice_key' },
+        body: { challengeId: otpCollisionCode.challengeId, code: otpCollisionCode.devCode },
       }),
       env
     );

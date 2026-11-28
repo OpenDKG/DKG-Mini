@@ -1,0 +1,56 @@
+-- Schema as deployed before the hardening changes. Every statement is IF NOT EXISTS,
+-- so applying it to an existing database changes nothing.
+
+CREATE TABLE IF NOT EXISTS accounts (
+  email_normalized TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  actor_id TEXT NOT NULL UNIQUE,
+  handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name TEXT NOT NULL,
+  email_verified INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  last_login_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_actor_id ON accounts(actor_id);
+
+CREATE TABLE IF NOT EXISTS otp_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  email_normalized TEXT NOT NULL,
+  email TEXT NOT NULL,
+  desired_handle TEXT,
+  display_name TEXT,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_otp_email_created ON otp_challenges(email_normalized, created_at);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  bucket TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  window_start_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS key_accounts (
+  public_key TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL UNIQUE,
+  handle TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  display_name TEXT NOT NULL,
+  email TEXT,
+  created_at TEXT NOT NULL,
+  last_login_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_key_accounts_actor_id ON key_accounts(actor_id);
+
+CREATE TABLE IF NOT EXISTS auth_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  public_key TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);

@@ -56,6 +56,13 @@ export interface AuthWorkerEnv {
   MAIL_FROM?: string;
   CF_MAIL_FROM?: string;
   DEV_RETURN_OTP?: string;
+  /**
+   * Secret (`wrangler secret put AUTH_PEPPER`), at least 32 characters. Keys the hashes of
+   * rate-limit identifiers. Required unless the request resolves to `local_dev`.
+   */
+  AUTH_PEPPER?: string;
+  /** Maximum real verification emails per 24 hours, across all users. */
+  MAIL_DAILY_CAP?: string;
 }
 
 export type MailProvider = 'smtp2go' | 'resend' | 'cloudflare' | 'local_dev' | 'unconfigured';
@@ -82,7 +89,7 @@ export interface KeyAccountRecord {
   handle: string;
   displayName: string;
   publicKey: string;
-  email?: string;
+  /** The key holder proved possession of the key. It says nothing about any email. */
   verified: boolean;
   createdAt: string;
   lastLoginAt: string;
@@ -104,7 +111,6 @@ interface KeyAccountRow {
   actor_id: string;
   handle: string;
   display_name: string;
-  email: string | null;
   created_at: string;
   last_login_at: string;
 }
@@ -130,12 +136,6 @@ interface OtpChallengeRow {
   created_at: string;
 }
 
-interface RateLimitRow {
-  bucket: string;
-  count: number;
-  window_start_ms: number;
-}
-
 class HttpError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -149,25 +149,45 @@ class HttpError extends Error {
 
 const SERVICE_NAME = 'opendkg-auth';
 const SERVICE_VERSION = '1.2.0';
+const PRODUCTION_HOSTNAME = 'auth.opendkg.org';
 const DEFAULT_MAIL_FROM = 'DKG Mini <noreply@opendkg.org>';
 const DEFAULT_CF_MAIL_FROM = 'noreply@auth.opendkg.org';
 const HANDLE_REGEX = /^@[a-z0-9][a-z0-9._-]{1,31}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const HEX_REGEX = /^[0-9a-f]+$/i;
+// Address-list, display-name and quoting syntax, plus control and invisible format characters.
+// A mail provider may read these as a different recipient than the string we rate-limit.
+const EMAIL_FORBIDDEN_CHARS = /[<>",;:()[\]\\\p{C}]/u;
+// Dot-separated non-empty labels of letters, digits and hyphens (including non-ASCII letters).
+const EMAIL_DOMAIN_REGEX = /^[\p{L}\p{M}\p{N}-]+(\.[\p{L}\p{M}\p{N}-]+)+$/u;
+const DOTLESS_MAILBOX_DOMAINS = new Set(['gmail.com', 'googlemail.com']);
 const OTP_TTL_MS = 10 * 60 * 1000;
 const KEY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_EMAIL_REQUESTS_PER_WINDOW = 5;
 const MAX_IP_REQUESTS_PER_WINDOW = 15;
 const MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW = 30;
+const MAX_KEY_REGISTRATIONS_PER_IP_PER_DAY = 10;
+// Compared with `.`, `_` and `-` removed. Existing accounts keep any of these they hold.
+const RESERVED_HANDLES = new Set(
+  (
+    'abuse admin administrator agent agents all anonymous api auth billing blackbox channel contact ' +
+    'dkg dkgmini everyone help helpdesk here hostmaster info legal login mail mailer mod moderator ' +
+    'neuroweb noreply null official owner postmaster privacy root security staff status superuser ' +
+    'support sysadmin system team trac undefined verified verify webmaster www'
+  ).split(' ')
+);
+// Project and partner names are reserved wherever they appear in a handle.
+const RESERVED_BRANDS = ['opendkg', 'origintrail', 'tracelabs', 'umanitek'];
 const MAX_OTP_ATTEMPTS = 5;
-
-const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  'Access-Control-Max-Age': '86400',
-};
+// Across all codes of one address: past this, verification is locked until the window ends.
+const MAX_OTP_GUESSES_PER_EMAIL = 10;
+const OTP_GUESS_WINDOW_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_PEPPER_LENGTH = 32;
+// Only for `local_dev`, which is refused on the production host. Not a secret.
+const LOCAL_DEV_PEPPER = 'opendkg-local-dev-pepper-not-for-production';
+const DEFAULT_MAIL_DAILY_CAP = 1000;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -175,7 +195,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...CORS_HEADERS,
     },
   });
 }
@@ -184,11 +203,16 @@ function errorResponse(status: number, error: string, code?: string): Response {
   return jsonResponse(code ? { error, code } : { error }, status);
 }
 
-export function resolveMailProvider(env: AuthWorkerEnv): MailProvider {
+function isProductionHost(hostname: string): boolean {
+  return hostname.toLowerCase().replace(/\.+$/, '') === PRODUCTION_HOSTNAME;
+}
+
+/** `hostname` is the request host; the `local_dev` mode is never available on production. */
+export function resolveMailProvider(env: AuthWorkerEnv, hostname = ''): MailProvider {
   if (env.SMTP2GO_API_KEY?.trim()) return 'smtp2go';
   if (env.RESEND_API_KEY?.trim()) return 'resend';
   if (env.EMAIL && typeof env.EMAIL.send === 'function') return 'cloudflare';
-  if (env.DEV_RETURN_OTP === '1') return 'local_dev';
+  if (env.DEV_RETURN_OTP === '1' && !isProductionHost(hostname)) return 'local_dev';
   return 'unconfigured';
 }
 
@@ -208,16 +232,75 @@ function normalizeHandle(raw: string): { valid: boolean; normalizedHandle: strin
   return { valid: true, normalizedHandle: normalized };
 }
 
+function isReservedHandle(normalizedHandle: string): boolean {
+  const compact = normalizedHandle.replace(/[@._-]/g, '');
+  return RESERVED_HANDLES.has(compact) || RESERVED_BRANDS.some((brand) => compact.includes(brand));
+}
+
+function handleReservedError(): HttpError {
+  return new HttpError(409, 'Handle is reserved', 'HANDLE_RESERVED');
+}
+
 function normalizeAndValidateEmail(raw: unknown): { valid: boolean; email: string; emailNormalized: string } {
   if (typeof raw !== 'string') {
     return { valid: false, email: '', emailNormalized: '' };
   }
   const email = raw.trim();
   const emailNormalized = email.toLowerCase();
-  if (!email || email.length > 254 || !EMAIL_REGEX.test(emailNormalized)) {
+  if (
+    !email ||
+    email.length > 254 ||
+    !EMAIL_REGEX.test(emailNormalized) ||
+    EMAIL_FORBIDDEN_CHARS.test(email) ||
+    !EMAIL_DOMAIN_REGEX.test(emailNormalized.slice(emailNormalized.indexOf('@') + 1))
+  ) {
     return { valid: false, email, emailNormalized };
   }
   return { valid: true, email, emailNormalized };
+}
+
+/**
+ * The mailbox an address most likely reaches, used only as a rate-limit key (never as
+ * account identity): `+tag` removed, Gmail dots removed, domain in its IDNA form.
+ */
+function mailboxRateLimitKey(emailNormalized: string): string {
+  const at = emailNormalized.indexOf('@');
+  let local = emailNormalized.slice(0, at).normalize('NFKC').toLowerCase();
+  let domain = emailNormalized.slice(at + 1);
+  try {
+    domain = new URL(`http://${domain}`).hostname.replace(/\.+$/, '');
+  } catch {
+    // Not a resolvable host name: keep the validated spelling.
+  }
+  local = local.split('+')[0] || local;
+  if (DOTLESS_MAILBOX_DOMAINS.has(domain)) {
+    local = local.replace(/\./g, '') || local;
+    domain = 'gmail.com';
+  }
+  return `${local}@${domain}`;
+}
+
+/** One IPv6 subscriber normally holds a whole /64, so that prefix is the client. */
+function ipRateLimitKey(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  let canonical: string;
+  try {
+    // The URL parser validates, lowercases, strips leading zeros and turns a dotted tail into hex.
+    canonical = new URL(`http://[${ip.split('%')[0]}]/`).hostname.slice(1, -1);
+  } catch {
+    return ip;
+  }
+  const [head = '', tail] = canonical.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail ? tail.split(':') : [];
+  const zeros = tail === undefined ? 0 : 8 - headGroups.length - tailGroups.length;
+  const groups = [...headGroups, ...Array<string>(zeros).fill('0'), ...tailGroups];
+  if (groups.slice(0, 5).every((g) => g === '0') && groups[5] === 'ffff') {
+    const high = parseInt(groups[6]!, 16);
+    const low = parseInt(groups[7]!, 16);
+    return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+  }
+  return `${groups.slice(0, 4).join(':')}::/64`;
 }
 
 function randomHex(length: number): string {
@@ -246,6 +329,54 @@ async function sha256Hex(input: string): Promise<string> {
     hex += bytes[i]!.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(message))));
+}
+
+function requirePepper(env: AuthWorkerEnv, hostname: string): string {
+  const pepper = env.AUTH_PEPPER?.trim() ?? '';
+  if (pepper.length >= MIN_PEPPER_LENGTH) return pepper;
+  if (!pepper && resolveMailProvider(env, hostname) === 'local_dev') return LOCAL_DEV_PEPPER;
+  throw new HttpError(503, 'The authentication service is not fully configured yet', 'AUTH_UNCONFIGURED');
+}
+
+/** Keyed with the pepper, so a database copy alone cannot be searched for the 6-digit code. */
+function otpCodeHash(pepper: string, challengeId: string, code: string): Promise<string> {
+  return hmacSha256Hex(pepper, `otp:v2:${challengeId}:${code}`);
+}
+
+/** Rate-limit keys never contain the email or IP address itself. */
+async function rateLimitBucket(
+  pepper: string,
+  kind: 'ip' | 'email' | 'key_ip' | 'otp_fail' | 'reg_ip',
+  value: string
+): Promise<string> {
+  return `v2:${kind}:${await hmacSha256Hex(pepper, `rate-limit:${kind}:${value}`)}`;
+}
+
+/**
+ * Deletes expired email codes and key challenges, and rate-limit counters older than the
+ * longest window. Runs from the cron trigger in wrangler.jsonc.
+ */
+export async function purgeExpiredData(db: D1Database, nowMs: number): Promise<void> {
+  const nowIso = new Date(nowMs).toISOString();
+  await db.prepare('DELETE FROM otp_challenges WHERE expires_at <= ?').bind(nowIso).run();
+  await db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').bind(nowIso).run();
+  await db.prepare('DELETE FROM rate_limits WHERE window_start_ms <= ?').bind(nowMs - DAY_MS).run();
 }
 
 function hexToBytes(hex: string, expectedBytes: number): Uint8Array<ArrayBuffer> | null {
@@ -290,12 +421,9 @@ async function verifyEd25519Signature(
   }
 }
 
+/** Only `cf-connecting-ip` is set by Cloudflare itself; other forwarding headers are client input. */
 function getClientIp(request: Request): string {
-  return (
-    request.headers.get('cf-connecting-ip')?.trim() ||
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown'
-  );
+  return request.headers.get('cf-connecting-ip')?.trim() || 'unknown';
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -437,47 +565,69 @@ async function sendOtpEmail(
   }
 }
 
-async function checkAndIncrementRateLimit(
+/**
+ * Counts one hit against a fixed-window bucket in a single SQL statement, so concurrent
+ * requests cannot read the same count. Returns false, without counting, when the bucket
+ * is already full: the `WHERE` then skips the update and `RETURNING` yields no row.
+ */
+async function consumeRateLimit(
+  db: D1Database,
+  bucket: string,
+  limit: number,
+  windowMs: number,
+  nowMs: number
+): Promise<boolean> {
+  if (limit < 1) return false;
+  const row = await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, 1, ?)
+       ON CONFLICT(bucket) DO UPDATE SET
+         count = CASE WHEN excluded.window_start_ms - rate_limits.window_start_ms >= ? THEN 1 ELSE rate_limits.count + 1 END,
+         window_start_ms = CASE WHEN excluded.window_start_ms - rate_limits.window_start_ms >= ? THEN excluded.window_start_ms ELSE rate_limits.window_start_ms END
+       WHERE excluded.window_start_ms - rate_limits.window_start_ms >= ? OR rate_limits.count < ?
+       RETURNING count`
+    )
+    .bind(bucket, nowMs, windowMs, windowMs, windowMs, limit)
+    .first<{ count: number }>();
+  return row !== null;
+}
+
+/**
+ * Buckets are consumed in order and the first full one stops the request. List the
+ * client's own bucket (IP) first, so a blocked client cannot fill other people's buckets.
+ */
+async function enforceRateLimits(
   db: D1Database,
   buckets: Array<{ bucket: string; limit: number }>,
   nowMs: number
 ): Promise<void> {
-  const states: Array<{ bucket: string; exists: boolean; nextCount: number; nextWindowStart: number }> = [];
-
   for (const { bucket, limit } of buckets) {
-    const row = await db
-      .prepare('SELECT bucket, count, window_start_ms FROM rate_limits WHERE bucket = ?')
-      .bind(bucket)
-      .first<RateLimitRow>();
-
-    if (!row) {
-      states.push({ bucket, exists: false, nextCount: 1, nextWindowStart: nowMs });
-    } else if (nowMs - row.window_start_ms >= RATE_LIMIT_WINDOW_MS) {
-      states.push({ bucket, exists: true, nextCount: 1, nextWindowStart: nowMs });
-    } else if (row.count >= limit) {
+    if (!(await consumeRateLimit(db, bucket, limit, RATE_LIMIT_WINDOW_MS, nowMs))) {
       throw new HttpError(
         429,
         'Too many verification code requests. Please wait before trying again.',
         'RATE_LIMITED'
       );
-    } else {
-      states.push({ bucket, exists: true, nextCount: row.count + 1, nextWindowStart: row.window_start_ms });
     }
   }
+}
 
-  for (const state of states) {
-    if (!state.exists) {
-      await db
-        .prepare('INSERT INTO rate_limits (bucket, count, window_start_ms) VALUES (?, ?, ?)')
-        .bind(state.bucket, state.nextCount, state.nextWindowStart)
-        .run();
-    } else {
-      await db
-        .prepare('UPDATE rate_limits SET count = ?, window_start_ms = ? WHERE bucket = ?')
-        .bind(state.nextCount, state.nextWindowStart, state.bucket)
-        .run();
-    }
-  }
+function resolveMailDailyCap(env: AuthWorkerEnv): number {
+  const raw = env.MAIL_DAILY_CAP?.trim() ?? '';
+  return /^\d+$/.test(raw) ? Number(raw) : DEFAULT_MAIL_DAILY_CAP;
+}
+
+function handleTakenError(): HttpError {
+  return new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return err instanceof Error && /UNIQUE constraint failed/i.test(err.message);
+}
+
+/** SQLite and D1 name the violated column, for example `accounts.handle`. */
+function isHandleViolation(err: unknown): boolean {
+  return err instanceof Error && /UNIQUE constraint failed: \w+\.handle\b/i.test(err.message);
 }
 
 function rowToAccount(row: AccountRow): AccountRecord {
@@ -498,23 +648,22 @@ function rowToKeyAccount(row: KeyAccountRow, lastLoginAtOverride?: string): KeyA
     handle: row.handle,
     displayName: row.display_name,
     publicKey: row.public_key,
-    ...(row.email ? { email: row.email } : {}),
     verified: true,
     createdAt: row.created_at,
     lastLoginAt: lastLoginAtOverride ?? row.last_login_at,
   };
 }
 
-async function isHandleRegisteredElsewhere(
-  db: D1Database,
-  normalizedHandle: string,
-  excludeEmailNormalized?: string
-): Promise<boolean> {
+/**
+ * A friendly early answer only. Uniqueness is enforced by the `handles` table, which both
+ * account tables claim through triggers (migration 0004).
+ */
+async function isHandleRegisteredElsewhere(db: D1Database, normalizedHandle: string): Promise<boolean> {
   const emailOwner = await db
     .prepare('SELECT email_normalized FROM accounts WHERE handle = ?')
     .bind(normalizedHandle)
     .first<{ email_normalized: string }>();
-  if (emailOwner && emailOwner.email_normalized !== excludeEmailNormalized) {
+  if (emailOwner) {
     return true;
   }
   const keyOwner = await db
@@ -537,7 +686,8 @@ function sanitizeHandleBaseFromEmail(emailNormalized: string): string {
 }
 
 async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: string): Promise<string> {
-  const base = sanitizeHandleBaseFromEmail(emailNormalized);
+  let base = sanitizeHandleBaseFromEmail(emailNormalized);
+  if (isReservedHandle(`@${base}`)) base = `user-${randomHex(8)}`;
   for (let suffixNum = 1; suffixNum <= 1000; suffixNum++) {
     const suffix = suffixNum === 1 ? '' : String(suffixNum);
     const maxBaseLen = 32 - suffix.length;
@@ -545,7 +695,7 @@ async function resolveUniqueDerivedHandle(db: D1Database, emailNormalized: strin
     if (stem.length === 0) stem = 'u';
     if (stem.length + suffix.length < 2) stem = `${stem}0`;
     const candidate = `@${stem}${suffix}`;
-    if (!(await isHandleRegisteredElsewhere(db, candidate))) {
+    if (!isReservedHandle(candidate) && !(await isHandleRegisteredElsewhere(db, candidate))) {
       return candidate;
     }
   }
@@ -558,6 +708,15 @@ function isDefaultDisplayName(current: string, handle: string, email: string): b
 }
 
 async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
+  // The service is called by the local daemon, never by web pages. Browsers add `Origin` to
+  // cross-origin POSTs, and can only send a JSON content type after a preflight we never approve.
+  if (request.headers.has('origin')) {
+    throw new HttpError(403, 'Browser requests are not accepted', 'BROWSER_ORIGIN_NOT_ALLOWED');
+  }
+  const mediaType = request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    throw new HttpError(415, 'Content-Type must be application/json', 'UNSUPPORTED_MEDIA_TYPE');
+  }
   let parsed: unknown;
   try {
     parsed = await request.json();
@@ -583,14 +742,18 @@ async function handleCheckHandle(url: URL, env: AuthWorkerEnv): Promise<Response
     return jsonResponse(result, 200);
   }
 
-  const taken = await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle);
+  const unavailable = isReservedHandle(check.normalizedHandle)
+    ? 'Handle is reserved'
+    : (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle))
+      ? 'Handle is already registered'
+      : null;
 
-  const result: HandleCheckResult = taken
+  const result: HandleCheckResult = unavailable
     ? {
         valid: true,
         available: false,
         normalizedHandle: check.normalizedHandle,
-        reason: 'Handle is already registered',
+        reason: unavailable,
       }
     : {
         valid: true,
@@ -611,7 +774,7 @@ async function handleOtpRequest(
     throw new HttpError(400, 'Valid email address is required', 'INVALID_EMAIL');
   }
 
-  const mailProvider = resolveMailProvider(env);
+  const mailProvider = resolveMailProvider(env, new URL(request.url).hostname);
   if (mailProvider === 'unconfigured') {
     throw new HttpError(
       503,
@@ -620,57 +783,75 @@ async function handleOtpRequest(
     );
   }
 
-  const clientIp = getClientIp(request);
+  const pepper = requirePepper(env, new URL(request.url).hostname);
 
   const nowMs = Date.now();
-  await checkAndIncrementRateLimit(
+  await enforceRateLimits(
     env.DB,
     [
-      { bucket: `email:${emailNormalized}`, limit: MAX_EMAIL_REQUESTS_PER_WINDOW },
-      { bucket: `ip:${clientIp}`, limit: MAX_IP_REQUESTS_PER_WINDOW },
+      {
+        bucket: await rateLimitBucket(pepper, 'ip', ipRateLimitKey(getClientIp(request))),
+        limit: MAX_IP_REQUESTS_PER_WINDOW,
+      },
+      {
+        bucket: await rateLimitBucket(pepper, 'email', mailboxRateLimitKey(emailNormalized)),
+        limit: MAX_EMAIL_REQUESTS_PER_WINDOW,
+      },
     ],
     nowMs
   );
 
-  const existingAccount = await env.DB.prepare(
-    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
-  )
-    .bind(emailNormalized)
-    .first<AccountRow>();
-
-  const mode: 'login' | 'register' = existingAccount ? 'login' : 'register';
-  const existingHandle = existingAccount ? existingAccount.handle : null;
-
-  let normalizedDesiredHandle: string | null = null;
-  if (mode === 'register' && typeof body.desiredHandle === 'string' && body.desiredHandle.trim() !== '') {
+  // Checked for every request alike. Whether the handle is free is only decided at verify,
+  // after the caller has proved control of the mailbox: an earlier answer that depended on
+  // the account would reveal whether this email is registered, and under which handle.
+  let desiredHandle: string | null = null;
+  if (typeof body.desiredHandle === 'string' && body.desiredHandle.trim() !== '') {
     const check = normalizeHandle(body.desiredHandle);
     if (!check.valid) {
       throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
     }
-    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle, emailNormalized)) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
-    normalizedDesiredHandle = check.normalizedHandle;
+    desiredHandle = check.normalizedHandle;
   }
+
+  // Used only for the wording of the email, which reaches nobody but the mailbox owner.
+  const existingAccount = await env.DB.prepare('SELECT handle FROM accounts WHERE email_normalized = ?')
+    .bind(emailNormalized)
+    .first<{ handle: string }>();
 
   const displayName =
     typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null;
 
+  if (
+    mailProvider !== 'local_dev' &&
+    !(await consumeRateLimit(env.DB, 'v2:mail_global', resolveMailDailyCap(env), DAY_MS, nowMs))
+  ) {
+    throw new HttpError(
+      429,
+      'The daily verification email limit has been reached. Please try again later.',
+      'MAIL_DAILY_CAP'
+    );
+  }
+
   const code = generateSixDigitCode();
-  const codeHash = await sha256Hex(code);
   const challengeId = crypto.randomUUID();
+  const codeHash = await otpCodeHash(pepper, challengeId, code);
   const createdAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
-  const effectiveDesiredHandle = existingHandle ?? normalizedDesiredHandle;
 
+  // One live code per address: a new code replaces the previous one in a single statement.
   await env.DB.prepare(
-    'INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
+    `INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+     ON CONFLICT(email_normalized) DO UPDATE SET
+       challenge_id = excluded.challenge_id, email = excluded.email, desired_handle = excluded.desired_handle,
+       display_name = excluded.display_name, code_hash = excluded.code_hash, attempts = 0,
+       expires_at = excluded.expires_at, created_at = excluded.created_at`
   )
     .bind(
       challengeId,
       emailNormalized,
       email,
-      effectiveDesiredHandle,
+      desiredHandle,
       displayName,
       codeHash,
       expiresAt,
@@ -680,8 +861,8 @@ async function handleOtpRequest(
 
   const emailContent = buildOtpEmailContent({
     code,
-    mode,
-    handleHint: effectiveDesiredHandle,
+    mode: existingAccount ? 'login' : 'register',
+    handleHint: existingAccount?.handle ?? desiredHandle,
   });
 
   try {
@@ -701,13 +882,12 @@ async function handleOtpRequest(
     {
       challengeId,
       email,
-      desiredHandle: effectiveDesiredHandle,
-      mode,
-      existingHandle,
+      // Only echoes the request. Absent values are omitted: clients accept a missing field, not null.
+      ...(desiredHandle ? { desiredHandle } : {}),
       expiresAt,
       delivery,
       message,
-      ...(env.DEV_RETURN_OTP === '1' ? { devCode: code } : {}),
+      ...(mailProvider === 'local_dev' ? { devCode: code } : {}),
     },
     200
   );
@@ -747,6 +927,7 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     throw new HttpError(400, 'Verification challenge does not match email address', 'CHALLENGE_EMAIL_MISMATCH');
   }
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
   if (Date.parse(challenge.expires_at) <= nowMs) {
     await env.DB.prepare('DELETE FROM otp_challenges WHERE challenge_id = ?')
@@ -777,23 +958,36 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     );
   }
 
-  const candidateHash = await sha256Hex(rawCode);
+  // Counted before the comparison, so parallel guesses cannot slip past the budget.
+  const guessBucket = await rateLimitBucket(pepper, 'otp_fail', challenge.email_normalized);
+  if (!(await consumeRateLimit(env.DB, guessBucket, MAX_OTP_GUESSES_PER_EMAIL, OTP_GUESS_WINDOW_MS, nowMs))) {
+    throw new HttpError(
+      429,
+      'Too many failed verification attempts for this address. Please try again in an hour.',
+      'OTP_ATTEMPTS_EXCEEDED'
+    );
+  }
+
+  const candidateHash = await otpCodeHash(pepper, challenge.challenge_id, rawCode);
   if (!timingSafeEqual(candidateHash, challenge.code_hash)) {
     throw new HttpError(400, 'Invalid 6-digit verification code', 'INVALID_OTP');
   }
+  // Only failures count: a correct code clears the budget.
+  await env.DB.prepare('DELETE FROM rate_limits WHERE bucket = ?').bind(guessBucket).run();
 
   const nowIso = new Date(nowMs).toISOString();
   const explicitDisplayName =
     (typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : null) ??
     challenge.display_name;
 
-  const existing = await env.DB.prepare(
-    'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
-  )
-    .bind(challenge.email_normalized)
-    .first<AccountRow>();
+  const findAccount = () =>
+    env.DB.prepare(
+      'SELECT email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at FROM accounts WHERE email_normalized = ?'
+    )
+      .bind(challenge.email_normalized)
+      .first<AccountRow>();
 
-  if (existing) {
+  const signIn = async (existing: AccountRow): Promise<Response> => {
     const nextDisplayName =
       explicitDisplayName && isDefaultDisplayName(existing.display_name, existing.handle, existing.email)
         ? explicitDisplayName
@@ -801,10 +995,6 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
 
     await env.DB.prepare('UPDATE accounts SET last_login_at = ?, display_name = ? WHERE email_normalized = ?')
       .bind(nowIso, nextDisplayName, existing.email_normalized)
-      .run();
-
-    await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
-      .bind(challenge.email_normalized)
       .run();
 
     return jsonResponse(
@@ -819,60 +1009,100 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
       },
       200
     );
+  };
+
+  const existing = await findAccount();
+
+  // Reject a bad handle before the code is used up, so the same code works with another one.
+  let explicitHandle: string | null = null;
+  if (!existing) {
+    const explicitHandleRaw =
+      typeof body.desiredHandle === 'string' && body.desiredHandle.trim()
+        ? body.desiredHandle.trim()
+        : challenge.desired_handle;
+    if (explicitHandleRaw) {
+      const check = normalizeHandle(explicitHandleRaw);
+      if (!check.valid) {
+        throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
+      }
+      if (isReservedHandle(check.normalizedHandle)) {
+        throw handleReservedError();
+      }
+      if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
+        throw handleTakenError();
+      }
+      explicitHandle = check.normalizedHandle;
+    }
   }
 
-  const explicitHandleRaw =
-    typeof body.desiredHandle === 'string' && body.desiredHandle.trim()
-      ? body.desiredHandle.trim()
-      : challenge.desired_handle;
-
-  let finalHandle: string;
-  if (explicitHandleRaw) {
-    const check = normalizeHandle(explicitHandleRaw);
-    if (!check.valid) {
-      throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
-    }
-    if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
-    finalHandle = check.normalizedHandle;
-  } else {
-    finalHandle = await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized);
+  // The success gate: of any number of concurrent requests, exactly one deletes the row.
+  const consumed = await env.DB.prepare(
+    'DELETE FROM otp_challenges WHERE challenge_id = ? AND code_hash = ? RETURNING challenge_id, attempts'
+  )
+    .bind(challenge.challenge_id, challenge.code_hash)
+    .first<{ challenge_id: string; attempts: number }>();
+  if (!consumed) {
+    throw new HttpError(400, 'Verification challenge not found or expired', 'CHALLENGE_NOT_FOUND');
   }
 
-  const finalDisplayName = explicitDisplayName ?? finalHandle.slice(1);
+  if (existing) {
+    return signIn(existing);
+  }
+
+  let finalHandle = explicitHandle ?? (await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized));
   const actorId = `dkgm_u_${randomHex(16)}`;
 
-  try {
-    await env.DB.prepare(
-      'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
-    )
-      .bind(
-        challenge.email_normalized,
-        challenge.email,
-        actorId,
-        finalHandle,
-        finalDisplayName,
-        nowIso,
-        nowIso
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO accounts (email_normalized, email, actor_id, handle, display_name, email_verified, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
       )
-      .run();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+        .bind(
+          challenge.email_normalized,
+          challenge.email,
+          actorId,
+          finalHandle,
+          explicitDisplayName ?? finalHandle.slice(1),
+          nowIso,
+          nowIso
+        )
+        .run();
+      break;
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      // The address has an account after all: its owner just proved control of it.
+      const created = await findAccount();
+      if (created) return signIn(created);
+      if (!isHandleViolation(err)) throw err;
+      if (!explicitHandle && attempt < 3) {
+        finalHandle = await resolveUniqueDerivedHandle(env.DB, challenge.email_normalized);
+        continue;
+      }
+      // Lost the race for the handle: give the code back so it works with another handle.
+      await env.DB.prepare(
+        `INSERT INTO otp_challenges (challenge_id, email_normalized, email, desired_handle, display_name, code_hash, attempts, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
+      )
+        .bind(
+          challenge.challenge_id,
+          challenge.email_normalized,
+          challenge.email,
+          challenge.desired_handle,
+          challenge.display_name,
+          challenge.code_hash,
+          consumed.attempts,
+          challenge.expires_at,
+          challenge.created_at
+        )
+        .run();
+      throw handleTakenError();
     }
-    throw err;
   }
-
-  await env.DB.prepare('DELETE FROM otp_challenges WHERE email_normalized = ?')
-    .bind(challenge.email_normalized)
-    .run();
 
   const account: AccountRecord = {
     actorId,
     handle: finalHandle,
-    displayName: finalDisplayName,
+    displayName: explicitDisplayName ?? finalHandle.slice(1),
     email: challenge.email,
     emailVerified: true,
     createdAt: nowIso,
@@ -887,6 +1117,39 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     },
     200
   );
+}
+
+/**
+ * The text a key holder signs to register.
+ *
+ * Version 2 covers every field sent with the request:
+ *   `opendkg-auth:v2:register:` + JSON.stringify({ challengeId, nonce, publicKey, handle, displayName, email })
+ * with exactly that key order; `publicKey` in lowercase hex; `handle` normalized (`@name`);
+ * `displayName` and `email` exactly as sent in the body, or `null` when not sent. The body
+ * carries `signatureVersion: 2`.
+ *
+ * Version 1 does not cover `displayName` or `email`. It remains only for daemons that do not
+ * sign version 2 yet. A version 2 request cannot be downgraded: its signature does not
+ * verify as version 1.
+ */
+function registerSignatureMessage(
+  version: 1 | 2,
+  fields: { challengeId: string; nonce: string; publicKey: string; handle: string },
+  body: Record<string, unknown>
+): string {
+  const { challengeId, nonce, publicKey, handle } = fields;
+  if (version === 1) {
+    return `opendkg-auth:v1:register:${challengeId}:${nonce}:${handle}:${publicKey}`;
+  }
+  const asSent = (value: unknown) => (typeof value === 'string' ? value : null);
+  return `opendkg-auth:v2:register:${JSON.stringify({
+    challengeId,
+    nonce,
+    publicKey,
+    handle,
+    displayName: asSent(body.displayName),
+    email: asSent(body.email),
+  })}`;
 }
 
 async function consumeKeyChallenge(
@@ -945,10 +1208,16 @@ async function handleKeyChallenge(request: Request, env: AuthWorkerEnv): Promise
     }
   }
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
-  await checkAndIncrementRateLimit(
+  await enforceRateLimits(
     env.DB,
-    [{ bucket: `key_ip:${getClientIp(request)}`, limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW }],
+    [
+      {
+        bucket: await rateLimitBucket(pepper, 'key_ip', ipRateLimitKey(getClientIp(request))),
+        limit: MAX_KEY_CHALLENGE_IP_REQUESTS_PER_WINDOW,
+      },
+    ],
     nowMs
   );
 
@@ -983,38 +1252,43 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     throw new HttpError(400, 'Valid 64-byte hex signature is required', 'INVALID_SIGNATURE');
   }
 
+  const signatureVersion = body.signatureVersion ?? 1;
+  if (signatureVersion !== 1 && signatureVersion !== 2) {
+    throw new HttpError(400, 'Unsupported signatureVersion', 'INVALID_SIGNATURE');
+  }
+
   const rawHandle = typeof body.handle === 'string' ? body.handle : '';
   const check = normalizeHandle(rawHandle);
   if (!check.valid) {
     throw new HttpError(400, check.reason ?? 'Invalid handle', 'INVALID_HANDLE');
   }
 
-  let optionalEmail: string | undefined;
-  if (body.email !== undefined && body.email !== null && body.email !== '') {
-    const emailCheck = normalizeAndValidateEmail(body.email);
-    if (!emailCheck.valid) {
-      throw new HttpError(400, 'Valid email address is required when email is provided', 'INVALID_EMAIL');
-    }
-    optionalEmail = emailCheck.email;
-  }
+  // An `email` field, which older clients may send, is ignored: nothing here proves who owns
+  // that mailbox. Only the OTP flow records an address.
 
+  const pepper = requirePepper(env, new URL(request.url).hostname);
   const nowMs = Date.now();
   const challenge = await consumeKeyChallenge(env.DB, challengeId, 'register', publicKey, nowMs);
 
-  const message = `opendkg-auth:v1:register:${challengeId}:${challenge.nonce}:${check.normalizedHandle}:${publicKey}`;
+  const message = registerSignatureMessage(
+    signatureVersion,
+    { challengeId, nonce: challenge.nonce, publicKey, handle: check.normalizedHandle },
+    body
+  );
   const validSig = await verifyEd25519Signature(publicKey, signature, message);
   if (!validSig) {
     throw new HttpError(401, 'Invalid Ed25519 signature', 'INVALID_SIGNATURE');
   }
 
   const nowIso = new Date(nowMs).toISOString();
-  const existing = await env.DB.prepare(
-    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
-  )
-    .bind(publicKey)
-    .first<KeyAccountRow>();
+  const findKeyAccount = () =>
+    env.DB.prepare(
+      'SELECT public_key, actor_id, handle, display_name, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+    )
+      .bind(publicKey)
+      .first<KeyAccountRow>();
 
-  if (existing) {
+  const alreadyRegistered = async (existing: KeyAccountRow): Promise<Response> => {
     await env.DB.prepare('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')
       .bind(nowIso, publicKey)
       .run();
@@ -1025,10 +1299,21 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
       },
       200
     );
+  };
+
+  const existing = await findKeyAccount();
+  if (existing) {
+    return alreadyRegistered(existing);
   }
 
+  if (isReservedHandle(check.normalizedHandle)) {
+    throw handleReservedError();
+  }
   if (await isHandleRegisteredElsewhere(env.DB, check.normalizedHandle)) {
-    throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
+    // A concurrent request for this same key may have just taken the handle.
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    throw handleTakenError();
   }
 
   const displayName =
@@ -1037,17 +1322,28 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
       : check.normalizedHandle.slice(1);
   const actorId = `dkgm_u_${(await sha256Hex(publicKey)).slice(0, 16)}`;
 
+  // Spent only when an account is about to be created.
+  const registrationBucket = await rateLimitBucket(pepper, 'reg_ip', ipRateLimitKey(getClientIp(request)));
+  if (
+    !(await consumeRateLimit(env.DB, registrationBucket, MAX_KEY_REGISTRATIONS_PER_IP_PER_DAY, DAY_MS, nowMs))
+  ) {
+    // A concurrent request for this same key may have used the last slot.
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    throw new HttpError(429, 'Too many new accounts from this network today. Please try again tomorrow.', 'REGISTRATION_LIMIT');
+  }
+
   try {
     await env.DB.prepare(
-      'INSERT INTO key_accounts (public_key, actor_id, handle, display_name, email, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO key_accounts (public_key, actor_id, handle, display_name, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?)'
     )
-      .bind(publicKey, actorId, check.normalizedHandle, displayName, optionalEmail ?? null, nowIso, nowIso)
+      .bind(publicKey, actorId, check.normalizedHandle, displayName, nowIso, nowIso)
       .run();
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('handle')) {
-      throw new HttpError(409, 'Handle is already registered to another account', 'HANDLE_TAKEN');
-    }
+    if (!isUniqueViolation(err)) throw err;
+    const concurrent = await findKeyAccount();
+    if (concurrent) return alreadyRegistered(concurrent);
+    if (isHandleViolation(err)) throw handleTakenError();
     throw err;
   }
 
@@ -1056,7 +1352,6 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     handle: check.normalizedHandle,
     displayName,
     publicKey,
-    ...(optionalEmail ? { email: optionalEmail } : {}),
     verified: true,
     createdAt: nowIso,
     lastLoginAt: nowIso,
@@ -1092,7 +1387,7 @@ async function handleKeyLogin(request: Request, env: AuthWorkerEnv): Promise<Res
   }
 
   const existing = await env.DB.prepare(
-    'SELECT public_key, actor_id, handle, display_name, email, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
+    'SELECT public_key, actor_id, handle, display_name, created_at, last_login_at FROM key_accounts WHERE public_key = ?'
   )
     .bind(publicKey)
     .first<KeyAccountRow>();
@@ -1120,10 +1415,6 @@ export async function handleRequest(
   env: AuthWorkerEnv,
   opts?: { fetchFn?: typeof fetch }
 ): Promise<Response> {
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
-  }
-
   const fetchFn = opts?.fetchFn ?? globalThis.fetch.bind(globalThis);
   const url = new URL(request.url);
   const path = url.pathname.length > 1 && url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
@@ -1139,7 +1430,7 @@ export async function handleRequest(
           service: SERVICE_NAME,
           version: SERVICE_VERSION,
           authMethods: ['ed25519', 'otp'],
-          mailProvider: resolveMailProvider(env),
+          mailProvider: resolveMailProvider(env, url.hostname),
           zeroTelemetry: true,
         },
         200
@@ -1200,5 +1491,8 @@ export async function handleRequest(
 export default {
   async fetch(request: Request, env: AuthWorkerEnv): Promise<Response> {
     return handleRequest(request, env);
+  },
+  async scheduled(_controller: unknown, env: AuthWorkerEnv): Promise<void> {
+    await purgeExpiredData(env.DB, Date.now());
   },
 };

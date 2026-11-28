@@ -16,6 +16,9 @@
       "database_id": "4c0c48d6-7734-4bdb-9839-925cd51492a5"
     }
   ],
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
   "send_email": [
     {
       "name": "EMAIL"
