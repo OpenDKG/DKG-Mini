@@ -13,6 +13,8 @@ import {
   CreateTeamRequestSchema,
   GuardFindingSchema,
   GuardModeSchema,
+  HandoffPendingApprovalSchema,
+  HandoffPolicySchema,
   HandoffRunSchema,
   InboxAckRequestSchema,
   OffboardContactRequestSchema,
@@ -49,6 +51,9 @@ import {
   type GuardSeverity,
   type GuardSource,
   type GuardVerdictAction,
+  type HandoffEndReason,
+  type HandoffPendingApproval,
+  type HandoffPolicy,
   type HandoffRun,
   type HandoffRunStatus,
   type InboxAckRequest,
@@ -68,6 +73,7 @@ import {
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
+  ACTIVE_HANDOFF_RUN_STATUSES,
 } from '@dkg-mini/shared';
 import {
   generateSwmEncryptionKeypair,
@@ -81,6 +87,28 @@ import { LocalSecretVault } from './vault.js';
 
 export const RECOVERY_BACKUP_PENDING_PREFIX = 'recovery_backup_pending:';
 const RECOVERY_CLEANUP_PREFIX = 'recovery_sqlite_cleanup_pending:';
+
+const ACTIVE_RUN_STATUS_SQL = ACTIVE_HANDOFF_RUN_STATUSES.map((s) => `'${s}'`).join(', ');
+/** The target a run belongs to: its actor id, else its lower-cased handle. */
+const RUN_TARGET_KEY_SQL = `COALESCE(target_actor_id, lower(target_handle))`;
+
+/** Thrown when a handoff already has a run that is not finished (#13). */
+export class ActiveHandoffRunError extends Error {
+  public readonly status = 409;
+  public readonly activeRun: HandoffRun;
+
+  constructor(activeRun: HandoffRun) {
+    super(`Handoff ${activeRun.itemId} already has an active run ${activeRun.runId} (status=${activeRun.status})`);
+    this.name = 'ActiveHandoffRunError';
+    this.activeRun = activeRun;
+  }
+}
+
+/** Run fields the runner needs internally but never sends to clients. */
+export interface HandoffRunInternals {
+  pausedStep?: number;
+  executorSessionId?: string;
+}
 
 export type AccountConflictCode = 'HANDLE_TAKEN' | 'EMAIL_TAKEN';
 
@@ -327,7 +355,23 @@ function mapRowToHandoffRun(row: RawRow): HandoffRun {
     updatedAt: String(row.updated_at),
     finishedAt:
       typeof row.finished_at === 'string' && row.finished_at ? row.finished_at : undefined,
+    endReason:
+      typeof row.end_reason === 'string' && row.end_reason ? row.end_reason : undefined,
+    workspaceDir:
+      typeof row.workspace_dir === 'string' && row.workspace_dir ? row.workspace_dir : undefined,
+    executor: typeof row.executor === 'string' && row.executor ? row.executor : undefined,
+    pendingApproval: parsePendingApproval(row.pending_approval_json),
   });
+}
+
+function parsePendingApproval(raw: unknown): HandoffPendingApproval | undefined {
+  if (typeof raw !== 'string' || !raw) return undefined;
+  try {
+    const parsed = HandoffPendingApprovalSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export class DaemonStore {
@@ -648,6 +692,7 @@ export class DaemonStore {
     }
     this.migrateSyncQueue();
     this.migrateSwmSecurity();
+    this.migrateHandoffRuns();
   }
 
   /** Creates SWM v2 actor keys, peer key pinning, and sender replay-window tables (#17, #18, #83). */
@@ -694,6 +739,60 @@ export class DaemonStore {
       `UPDATE sync_queue SET seq = rowid WHERE seq IS NULL;
        CREATE INDEX IF NOT EXISTS idx_sync_queue_due ON sync_queue(state, next_attempt_at, seq);
        CREATE INDEX IF NOT EXISTS idx_sync_queue_dedupe ON sync_queue(dedupe_key, state);`,
+    );
+  }
+
+  /**
+   * Handoff run columns plus the "one active run per handoff" rule (#13).
+   * The rule lives in the database (partial unique index), so it holds even if
+   * two code paths or two processes race. Older databases may already contain
+   * duplicate active runs; all but the newest per item are closed first so the
+   * index can be created.
+   */
+  private migrateHandoffRuns(): void {
+    const runCols = this.db.prepare(`PRAGMA table_info(handoff_runs)`).all() as RawRow[];
+    for (const [col, ddl] of [
+      ['end_reason', 'TEXT'],
+      ['paused_step', 'INTEGER'],
+      ['executor', 'TEXT'],
+      ['executor_session_id', 'TEXT'],
+      ['workspace_dir', 'TEXT'],
+      ['pending_approval_json', 'TEXT'],
+    ] as const) {
+      if (!runCols.some((c) => String(c.name) === col)) {
+        this.db.exec(`ALTER TABLE handoff_runs ADD COLUMN ${col} ${ddl};`);
+      }
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE handoff_runs
+            SET status = 'failed',
+                end_reason = 'interrupted',
+                last_error = 'Superseded: another run of this handoff was active at the same time',
+                finished_at = ?,
+                updated_at = ?
+          WHERE status IN (${ACTIVE_RUN_STATUS_SQL})
+            AND run_id NOT IN (
+              SELECT run_id FROM (
+                SELECT run_id,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY item_id, ${RUN_TARGET_KEY_SQL}
+                         ORDER BY started_at DESC, rowid DESC
+                       ) AS rn
+                  FROM handoff_runs
+                 WHERE status IN (${ACTIVE_RUN_STATUS_SQL})
+              ) WHERE rn = 1
+            )`,
+      )
+      .run(now, now);
+
+    // One active run per handoff and target (a team handoff can run once per local agent).
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_handoff_runs_one_active
+         ON handoff_runs(item_id, ${RUN_TARGET_KEY_SQL})
+         WHERE status IN (${ACTIVE_RUN_STATUS_SQL});`,
     );
   }
 
@@ -2434,33 +2533,118 @@ export class DaemonStore {
     requiresApprovalReason?: string;
     lastError?: string;
     finishedAt?: string;
+    endReason?: HandoffEndReason;
+    workspaceDir?: string;
+    executor?: string;
+    pendingApproval?: HandoffPendingApproval;
   }): HandoffRun {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
     const now = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO handoff_runs (
-          run_id, item_id, task_id, target_actor_id, target_handle, status,
-          steps_used, max_steps, requires_approval_reason, last_error, output,
-          started_at, updated_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?)`,
-      )
-      .run(
-        runId,
-        params.itemId,
-        params.taskId,
-        params.targetActorId ?? null,
-        params.targetHandle,
-        params.status,
-        params.maxSteps,
-        params.requiresApprovalReason ?? null,
-        params.lastError ?? null,
-        now,
-        now,
-        params.finishedAt ?? null,
-      );
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO handoff_runs (
+            run_id, item_id, task_id, target_actor_id, target_handle, status,
+            steps_used, max_steps, requires_approval_reason, last_error, output,
+            started_at, updated_at, finished_at, end_reason, workspace_dir, executor,
+            pending_approval_json
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          params.itemId,
+          params.taskId,
+          params.targetActorId ?? null,
+          params.targetHandle,
+          params.status,
+          params.maxSteps,
+          params.requiresApprovalReason ?? null,
+          params.lastError ?? null,
+          now,
+          now,
+          params.finishedAt ?? null,
+          params.endReason ?? null,
+          params.workspaceDir ?? null,
+          params.executor ?? null,
+          params.pendingApproval ? JSON.stringify(params.pendingApproval) : null,
+        );
+    } catch (err) {
+      const active = this.getActiveHandoffRun(params.itemId, {
+        actorId: params.targetActorId,
+        handle: params.targetHandle,
+      });
+      if (active && /UNIQUE constraint failed/i.test(err instanceof Error ? err.message : String(err))) {
+        throw new ActiveHandoffRunError(active);
+      }
+      throw err;
+    }
 
     return this.getHandoffRun(runId)!;
+  }
+
+  /**
+   * The run that holds the handoff's active slot (#13), for one target when
+   * given (actor id, else handle), otherwise for any target.
+   */
+  public getActiveHandoffRun(
+    itemId: string,
+    target?: { actorId?: string; handle?: string },
+  ): HandoffRun | undefined {
+    const key = target ? (target.actorId ?? target.handle?.toLowerCase()) : undefined;
+    const row = (
+      key
+        ? this.db
+            .prepare(
+              `SELECT * FROM handoff_runs WHERE item_id = ? AND ${RUN_TARGET_KEY_SQL} = ?
+                 AND status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY started_at DESC LIMIT 1`,
+            )
+            .get(itemId, key)
+        : this.db
+            .prepare(
+              `SELECT * FROM handoff_runs WHERE item_id = ? AND status IN (${ACTIVE_RUN_STATUS_SQL})
+               ORDER BY started_at DESC LIMIT 1`,
+            )
+            .get(itemId)
+    ) as RawRow | undefined;
+    return row ? mapRowToHandoffRun(row) : undefined;
+  }
+
+  /** Every run that is not finished, oldest first. Used for restart recovery (#12). */
+  public listActiveHandoffRuns(): HandoffRun[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM handoff_runs WHERE status IN (${ACTIVE_RUN_STATUS_SQL}) ORDER BY started_at ASC`,
+      )
+      .all() as RawRow[];
+    return rows.map(mapRowToHandoffRun);
+  }
+
+  public getHandoffRunInternals(runId: string): HandoffRunInternals | undefined {
+    const row = this.db
+      .prepare(`SELECT paused_step, executor_session_id FROM handoff_runs WHERE run_id = ?`)
+      .get(runId) as RawRow | undefined;
+    if (!row) return undefined;
+    return {
+      pausedStep:
+        row.paused_step === null || row.paused_step === undefined ? undefined : Number(row.paused_step),
+      executorSessionId:
+        typeof row.executor_session_id === 'string' && row.executor_session_id
+          ? row.executor_session_id
+          : undefined,
+    };
+  }
+
+  public setHandoffRunInternals(runId: string, patch: { pausedStep?: number | null; executorSessionId?: string | null }): void {
+    if (patch.pausedStep !== undefined) {
+      this.db
+        .prepare(`UPDATE handoff_runs SET paused_step = ? WHERE run_id = ?`)
+        .run(patch.pausedStep, runId);
+    }
+    if (patch.executorSessionId !== undefined) {
+      this.db
+        .prepare(`UPDATE handoff_runs SET executor_session_id = ? WHERE run_id = ?`)
+        .run(patch.executorSessionId, runId);
+    }
   }
 
   public getHandoffRun(runId: string): HandoffRun | undefined {
@@ -2490,11 +2674,18 @@ export class DaemonStore {
       lastError?: string | null;
       output?: string | null;
       finishedAt?: string | null;
+      endReason?: HandoffEndReason | null;
+      workspaceDir?: string | null;
+      executor?: string | null;
+      pendingApproval?: HandoffPendingApproval | null;
     },
   ): HandoffRun | undefined {
     const existing = this.getHandoffRun(runId);
     if (!existing) return undefined;
     const now = nowIso();
+    const keep = <T>(value: T | null | undefined, current: T | undefined): T | null =>
+      value === null ? null : (value ?? current ?? null);
+    const pending = keep(patch.pendingApproval, existing.pendingApproval);
     this.db
       .prepare(
         `UPDATE handoff_runs SET
@@ -2504,23 +2695,52 @@ export class DaemonStore {
           last_error = ?,
           output = ?,
           updated_at = ?,
-          finished_at = ?
+          finished_at = ?,
+          end_reason = ?,
+          workspace_dir = ?,
+          executor = ?,
+          pending_approval_json = ?
          WHERE run_id = ?`,
       )
       .run(
         patch.status ?? existing.status,
         patch.stepsUsed ?? existing.stepsUsed,
-        patch.requiresApprovalReason === null
-          ? null
-          : (patch.requiresApprovalReason ?? existing.requiresApprovalReason ?? null),
-        patch.lastError === null ? null : (patch.lastError ?? existing.lastError ?? null),
-        patch.output === null ? null : (patch.output ?? existing.output ?? null),
+        keep(patch.requiresApprovalReason, existing.requiresApprovalReason),
+        keep(patch.lastError, existing.lastError),
+        keep(patch.output, existing.output),
         now,
-        patch.finishedAt === null ? null : (patch.finishedAt ?? existing.finishedAt ?? null),
+        keep(patch.finishedAt, existing.finishedAt),
+        keep(patch.endReason, existing.endReason),
+        keep(patch.workspaceDir, existing.workspaceDir),
+        keep(patch.executor, existing.executor),
+        pending ? JSON.stringify(pending) : null,
         runId,
       );
 
     return this.getHandoffRun(runId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Receiver-side handoff policy (#7, #9)
+  // ---------------------------------------------------------------------------
+
+  public getHandoffPolicy(): HandoffPolicy {
+    const raw = this.getSetting('handoffPolicy');
+    if (raw) {
+      try {
+        const parsed = HandoffPolicySchema.safeParse(JSON.parse(raw));
+        if (parsed.success) return parsed.data;
+      } catch {
+        // fall through to safe defaults
+      }
+    }
+    return HandoffPolicySchema.parse({});
+  }
+
+  public setHandoffPolicy(policy: HandoffPolicy): HandoffPolicy {
+    const validated = HandoffPolicySchema.parse(policy);
+    this.setSetting('handoffPolicy', JSON.stringify(validated));
+    return validated;
   }
 
   public appendAgentLog(

@@ -156,6 +156,18 @@ const STATUS_BADGES: Record<
   rejected: { label: 'Rejected', bg: 'rgba(148,163,184,0.16)', fg: '#94a3b8' },
 };
 
+/** Finished runs say why they ended (timed out, cancelled, interrupted by a restart, ...). */
+const END_REASON_BADGES: Partial<
+  Record<NonNullable<HandoffRun['endReason']>, { label: string; bg: string; fg: string }>
+> = {
+  timed_out: { label: 'Timed Out', bg: 'rgba(251,113,133,0.22)', fg: '#fb7185' },
+  cancelled: { label: 'Cancelled', bg: 'rgba(148,163,184,0.16)', fg: '#94a3b8' },
+  interrupted: { label: 'Interrupted', bg: 'rgba(251,191,36,0.18)', fg: '#fbbf24' },
+  max_steps: { label: 'Step Limit', bg: 'rgba(251,113,133,0.22)', fg: '#fb7185' },
+  denied: { label: 'Refused', bg: 'rgba(251,113,133,0.26)', fg: '#fb7185' },
+  executor_unavailable: { label: 'Agent Offline', bg: 'rgba(251,113,133,0.22)', fg: '#fb7185' },
+};
+
 export function HandoffWorkspace({
   items,
   runs,
@@ -647,7 +659,7 @@ export function HandoffWorkspace({
                         border: `1px solid ${requireApproval ? `${theme.accentHex}55` : 'var(--border-subtle)'}`,
                       }}
                     >
-                      {requireApproval ? 'HITL Guard' : 'Auto Run'}
+                      {requireApproval ? 'Ask receiver to approve' : 'Receiver decides'}
                     </button>
                   </div>
                 </div>
@@ -861,7 +873,9 @@ export function HandoffWorkspace({
             const logsOpen = run ? Boolean(expandedLogs[run.runId]) : false;
             const cardExpanded = isCardExpanded(item);
             const outputExpanded = Boolean(expandedOutputIds[item.id]);
-            const badge = run ? STATUS_BADGES[run.status] : null;
+            const badge = run
+              ? ((run.endReason && END_REASON_BADGES[run.endReason]) ?? STATUS_BADGES[run.status])
+              : null;
             const target = item.handoff?.targetHandle ?? item.recipient?.handle ?? '@agent';
             const stepCap = run?.maxSteps ?? item.handoff?.maxSteps ?? 15;
             const fullInstructions = item.handoff?.instructions ?? item.body;
@@ -1062,6 +1076,24 @@ export function HandoffWorkspace({
                     </div>
                   )}
 
+                  {/* Cancel a running run (stops the agent) */}
+                  {run?.status === 'running' && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onPointerDown={() => setDragDisabled(true)}
+                        onClick={() => void onRejectRun(run.runId)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-300 transition hover:bg-rose-500/30"
+                      >
+                        <XCircle size={12} />
+                        <span>Cancel run</span>
+                      </button>
+                      {run.workspaceDir && (
+                        <span className="font-mono-axiom truncate text-[10px] text-[var(--text-muted)]">in {run.workspaceDir}</span>
+                      )}
+                    </div>
+                  )}
+
                   {/* HITL Approval Prompt */}
                   {run?.status === 'awaiting_approval' && (
                     <div className="mt-2.5 rounded-xl border border-amber-400/40 bg-amber-400/10 p-2.5">
@@ -1074,11 +1106,38 @@ export function HandoffWorkspace({
                           </span>
                         )}
                       </div>
+                      {run.pendingApproval?.risk === 'destructive' && (
+                        <span className="font-mono-axiom mt-1 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
+                          Destructive
+                        </span>
+                      )}
+                      {run.pendingApproval?.kind === 'tool' && (
+                        <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                          <span className="font-semibold">
+                            {run.pendingApproval.tool === 'bash' ? 'Shell command' : `Tool: ${run.pendingApproval.tool ?? 'step'}`}
+                          </span>
+                          {(run.pendingApproval.command ?? run.pendingApproval.target) && (
+                            <pre className="font-mono-axiom mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-md bg-black/30 p-1.5 text-[10px] text-amber-100">
+                              {run.pendingApproval.command ?? run.pendingApproval.target}
+                            </pre>
+                          )}
+                        </div>
+                      )}
                       {run.requiresApprovalReason && (
                         <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-[var(--text-secondary)]">
                           {run.requiresApprovalReason}
                         </p>
                       )}
+                      {(run.pendingApproval?.workspaceDir ?? run.workspaceDir) && (
+                        <p className="font-mono-axiom mt-1 break-all text-[10px] text-[var(--text-muted)]">
+                          Works in: {run.pendingApproval?.workspaceDir ?? run.workspaceDir}
+                          {(run.pendingApproval?.runtime ?? run.executor) ? ` · via ${run.pendingApproval?.runtime ?? run.executor}` : ''}
+                          {run.pendingApproval?.senderTrust ? ` · sender: ${run.pendingApproval.senderTrust}` : ''}
+                        </p>
+                      )}
+                      <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                        Approve allows only this {run.pendingApproval?.kind === 'tool' ? 'step' : 'start'}; later shell, edit and web steps ask again.
+                      </p>
                       <div className="mt-2 flex items-center gap-2">
                         <button
                           type="button"

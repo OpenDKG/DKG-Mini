@@ -7,7 +7,7 @@
 [![OriginTrail DKG V10](https://img.shields.io/badge/Knowledge-OriginTrail%20DKG%20V10%20(WM%2FSWM%2FVM)-8B5CF6?style=flat-square)](https://origintrail.io/)
 [![Encryption](https://img.shields.io/badge/SWM%20Privacy-AES--256--GCM-10B981?style=flat-square)](#dkg-v10-memory-tiers--privacy-model)
 
-**DKG Mini** is a Windows-first, edge-docked AI companion and collaborative workspace built with **Tauri v2** (with OS abstraction for Phase 2 Linux/macOS readiness) and an installable **Mobile/Web PWA**. It pairs instant local **SQLite** persistence (`< 10 ms`) with **OriginTrail DKG V10** (`WM` Working Memory, `SWM` Shared Working Memory, and `VM` Verifiable Memory) so humans and AI coding agents can collaborate using encrypted notes, stickies, reminders, plans, messages, staged files, and hard-sandboxed agent handoffs with zero gas fees on day-to-day work.
+**DKG Mini** is a Windows-first, edge-docked AI companion and collaborative workspace built with **Tauri v2** (with OS abstraction for Phase 2 Linux/macOS readiness) and an installable **Mobile/Web PWA**. It pairs instant local **SQLite** persistence (`< 10 ms`) with **OriginTrail DKG V10** (`WM` Working Memory, `SWM` Shared Working Memory, and `VM` Verifiable Memory) so humans and AI coding agents can collaborate using encrypted notes, stickies, reminders, plans, messages, staged files, and approval-gated agent handoffs with zero gas fees on day-to-day work.
 
 ---
 
@@ -24,7 +24,7 @@
   - **Voice Mode:** Web Speech API push-to-talk / toggle with live animated waveform bars, `listening` PocketBot mood, and optional TTS readout (`speechSynthesis`).
   - **Instant Micro-Tools (`evaluateMicroTool`):** Zero-latency offline evaluation for math (`sqrt`, `pi`, arithmetic), currency & unit conversions (`250 EUR in RSD`, `72 F in C`, `10 km to mi`), world timezones (`time in Tokyo`), and slash commands (`/captures`, `/clear`, `/hide`, `/mini`, `/focus`).
 - **Peek Notifications (`PeekToast`):** Unobtrusive slide-out notifications triggered by `peek_notification` WebSocket events (handoff status, incoming mail/handoffs, reminder alerts) with 1-click focus.
-- **Hard Non-Overridable Sandbox Guardrails (`packages/daemon/src/sandbox.ts`):** Strictly blocks destructive filesystem, system, and git-rewrite commands (`rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, `git reset --hard`) across both initial instructions and every agent step (`SANDBOX_FORBIDDEN` — cannot be approved or bypassed even when `requireApproval: false`).
+- **Layered handoff protection, not an OS sandbox (`packages/daemon/src/ai/runner.ts`, `sandbox.ts`):** you approve remote handoffs, the agent works in a folder you chose, every shell/edit/web step of OpenCode asks you, a parsed command check refuses disk wipes and piped downloads, and step limits, timeouts and a circuit breaker stop the agent. A command you approve still runs with your user rights and can reach anything your account can, not only that folder. See [Agent handoff protection](#agent-handoff-protection-what-is-and-is-not-guaranteed).
 - **Dark-Only 2027 Frame-Reactive UI, Icon Shapes & Custom Accents:** Locked to deep **Glass Dark 2027** (`rgba(10, 12, 22, 0.94)`), morphing the outer glowing frame, specular border, top shimmer bar, PocketBot visor/antenna, and focus ring per mode; includes **4 Icon Shapes** (`squircle`, `orb`, `hex`, `pebble`), **Focus / DND Mode** (PocketBot wears glowing headphones), **Custom Accent Overrides**, right-click **Context Menu**, and **Clear History** (`DELETE /api/history/:target`).
 - **GPL-3.0 License & OpenDKG Support:** Licensed under **GPL-3.0** with direct OpenDKG links and donation info in Settings.
 
@@ -45,7 +45,7 @@
 | SIDECAR DAEMON (packages/daemon — Node.js / TypeScript Orchestrator)        |
 |  +-- 1. Fast Store (node:sqlite WAL): items, staging, clipboard, sync_queue |
 |  +-- 2. Identity & Inbox: @human, @owner/agent, dkgmini://actor/... cards   |
-|  +-- 3. Ban-Safe AI Parser & Hard-Sandboxed Runner (OpenCode/API/Ollama)    |
+|  +-- 3. Ban-Safe AI Parser & Approval-Gated Runner (OpenCode/Ollama)        |
 |  +-- 4. Reminder Scheduler (15s tick -> alert mood + peek + notification)   |
 |  +-- 5. OriginTrail DKG V10 Bridge (http://127.0.0.1:9200)                  |
 |         +-- WM  (Working Memory): local RDF quad knowledge assets (loopback) |
@@ -67,7 +67,7 @@ DKG Mini locks its interior to high-contrast **Glass Dark 2027** (`Manrope` + `J
 | `reminder` | **Reminders** | `TEMPORAL TRIGGER` | Warm Peach / Gold (`#fbbf24` / `#f97316`) | Quick time chips, due triggers, and desktop/PWA chime alerts |
 | `plan` | **Plans** | `EXECUTION GRAPH` | Sky Cyan / Azure (`#38bdf8` / `#06b6d4`) | Interactive checklists with animated SVG progress tracking |
 | `message` | **Mail & Chat** | `SWM CORRESPONDENCE` | Rose Pink / Berry (`#f472b6` / `#ec4899`) | Encrypted team correspondence between humans and AI agents |
-| `handoff` | **Agent Handoff** | `AUTONOMOUS DELEGATION` | Electric Lavender (`#a78bfa` / `#8b5cf6`) | Hard-sandboxed task delegation with live logs and HITL Approve/Reject |
+| `handoff` | **Agent Handoff** | `AUTONOMOUS DELEGATION` | Electric Lavender (`#a78bfa` / `#8b5cf6`) | Approval-gated task delegation with live logs and HITL Approve/Reject/Cancel |
 
 ---
 
@@ -84,7 +84,7 @@ The custom animated SVG mascot (**PocketBot**) lives in the micro-dot, edge pill
 | `sending` | Dispatching an item or SWM packet (energy launch animation) |
 | `happy` | Task saved, handoff accepted, or run completed (happy arc eyes + sparkles) |
 | `alert` | 15s reminder trigger or incoming inbox delivery (amber glow + chime + `PeekToast`) |
-| `error` | Hard sandbox block, circuit-breaker trip, or daemon/DKG error (head shake + `@ _ @` visor) |
+| `error` | Refused command, timeout, circuit-breaker trip, or daemon/DKG error (head shake + `@ _ @` visor) |
 
 ---
 
@@ -97,7 +97,7 @@ Every participant—human or AI agent—has a typed identity (`ActorIdentity`), 
 3. **Import contacts**: Paste a teammate's or remote agent's `dkgmini://actor/...` card into the Identity & Contacts drawer (`POST /api/contacts/import-card`) and set their trust level (`trusted`, `known`, or `external`).
 4. **Poll or receive inboxes**: Any human or autonomous agent daemon can fetch work addressed to it via `GET /api/inbox/:handleOrId` and acknowledge progress via `POST /api/inbox/:itemId/ack` (`accepted` -> `running` -> `done` / `failed`).
 
-See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation regexes, sandbox rules, and IPC/wire contracts.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas, handle validation regexes, handoff guardrails, and IPC/wire contracts.
 
 ---
 
@@ -141,13 +141,25 @@ The first start after an update moves an old `local-vault.key` out of the data f
 
 ---
 
-## Ban-Safe AI & Hard Sandbox Guardrails
+## Ban-Safe AI & Agent Handoff Protection
 
-- **Official & Local Providers Only**: Supports `opencode serve` (`OPENCODE_URL`), official API-key providers (`AI_PROVIDER_API_KEY` for OpenRouter / Anthropic / Gemini), local `Ollama` (`OLLAMA_HOST`), plus a fast deterministic heuristic fallback validated with **Zod**. Consumer subscription OAuth scraping is strictly prohibited.
-- **Hard Non-Overridable Sandbox (`SANDBOX_FORBIDDEN`)**: Destructive commands (`rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, `git reset --hard`) are strictly blocked on both initial instructions and every proposed agent step—cannot be approved or bypassed even when `requireApproval: false`.
-- **Execution Bounds**: Every agent handoff enforces `maxSteps` (default `15`, max `50`) and `stepTimeoutMs` (default `60000`).
-- **Circuit Breaker**: Automatically halts execution and emits `bot_mood: 'error'` if an agent repeats the same error 3 times consecutively.
-- **Human-in-the-Loop (HITL)**: Pauses in `awaiting_approval` for `requireApproval: true` or guarded commands until explicitly approved (`POST /api/handoffs/:runId/approve`) or rejected (`POST /api/handoffs/:runId/reject`).
+- **Official & Local Providers Only**: Supports `opencode serve` (`OPENCODE_URL`), official API-key providers (`AI_PROVIDER_API_KEY` for OpenRouter / Anthropic / Gemini), local `Ollama` (`OLLAMA_HOST`), plus a fast deterministic heuristic fallback validated with **Zod**. Consumer subscription OAuth scraping is strictly prohibited. Handoffs are executed only by OpenCode (or answered in text by Ollama); a handoff is never re-sent to another provider.
+
+### Agent handoff protection: what is and is not guaranteed
+
+DKG Mini does **not** run agents in an OS sandbox. An agent that you allow to run a command runs it with your user rights. The protection is in layers, and each layer guarantees exactly this:
+
+| Layer | Guarantee |
+| :--- | :--- |
+| 1. Your approval decides | A handoff from another machine waits in `awaiting_approval` before anything runs, unless you marked that contact `trusted` **and** enabled auto-accept for it. The sender's `requireApproval` can only add an approval, never remove one. A remote item that claims to come from you is treated as `external`. Settings: `GET/PUT /api/handoffs/policy`. |
+| 2. Working folder you chose | The agent starts in an empty per-handoff scratch folder under the daemon data dir, or in one of your `workspaceRoots`. A sender's `repoPath` is used only if it resolves inside one of your roots. OpenCode is told to refuse paths outside that folder (`external_directory: deny`): it refuses literal outside paths, `cd ..` and symlinks before running. It does **not** catch a path that an approved command builds while it runs (for example a Python one-liner), so once you approve a command it can reach anything your user account can, until OS-level isolation (#201) exists. |
+| 3. Every shell, edit and web step asks you | Each OpenCode session gets permission rules: read-only tools run, everything else is `ask`. Each ask becomes a DKG Mini approval showing the exact command or file; *Approve* answers `once`, never `always`. Optional: `allowEditsWithoutAsking` for your own and trusted handoffs (shell and web still ask). |
+| 4. Command check (last line) | Each real command is parsed (quotes, `sh -c`, `cmd /c`, `powershell -enc`, `xargs`, Unicode tricks). Disk wipes, home/drive/system roots, shutdown and downloaded or decoded scripts piped into a shell are refused even if approved (`COMMAND_DENIED`). Other destructive commands are marked *Destructive* before you approve. Words and ordinary destructive commands in instructions never block a run; they add a start approval. Instructions that contain a refused command are blocked by Blackbox Guard. |
+| 5. Limits | `maxSteps` counts real tool calls, `stepTimeoutMs` bounds each step, three identical errors trip the circuit breaker. In each case the run ends (`failed`/`circuit_broken` with `endReason`) and OpenCode is told to abort. Output is capped: the run result keeps at most 64 KB (head and tail, with `…[output truncated, N bytes omitted]…`), an error 4 KB, one log line 4 KB and all log lines of a run 256 KB. The full result is stored once, in the run; the log keeps a 1 KB preview per step. |
+
+Runs are submitted to OpenCode once (`prompt_async`); completion is reported only when OpenCode says the session is idle, with its real output. An unreachable or unsupported OpenCode (2.x) fails the run (`endReason: executor_unavailable`). Each handoff has at most one active run (`409` on a second `/run`). After a daemon restart, unfinished runs end as `interrupted` (runs still waiting for their start approval stay approvable). Any unfinished run can be cancelled (`POST /api/handoffs/:runId/cancel`).
+
+Not covered yet: OS-level isolation (job objects/AppContainer, bubblewrap, macOS sandbox), commands OpenCode itself does not ask about, and earlier "always" approvals made directly in OpenCode for the same folder.
 
 ---
 
@@ -269,7 +281,7 @@ Requests must also come from an allowed `Host` (loopback, the bound address, `DA
 | | `POST /api/clipboard/history` | Record clipboard entry (`{ skipped: true }` if filtered by `isSensitiveClipboardText`) |
 | | `DELETE /api/clipboard/history` | Clear stored clipboard history |
 | **History** | `DELETE /api/history/:target` | Clear `message`/`handoff` history for `actorId`, `@handle`, or `all` |
-| **Sandbox & Tools** | `GET /api/sandbox/policy` | Return `SandboxPolicy` (`allowedCapabilities`, `forbiddenOperations`, `stagingDir`) |
+| **Sandbox & Tools** | `GET /api/sandbox/policy` | Return `SandboxPolicy` (`layers` with their guarantees, `osIsolation: false`, `allowedCapabilities`, command-check labels in `forbiddenOperations`, `stagingDir`) |
 | | `POST /api/tools/open-captures` | Ensure `Captures` directory exists and open it in the host file manager |
 | **Identity** | `GET /api/identity/self` | Get local human identity and registered local agents |
 | | `PUT /api/identity/self` | Update local human handle / display name |
@@ -282,9 +294,11 @@ Requests must also come from an allowed `Host` (loopback, the bound address, `DA
 | **Inbox** | `GET /api/inbox/:handleOrId` | Fetch messages & handoffs for a handle or `actorId` (`?status=...&mode=...`) |
 | | `POST /api/inbox/:itemId/ack` | Acknowledge or report completion (`accepted`, `running`, `done`, `failed`) |
 | **Handoffs** | `GET /api/handoffs` | List handoff execution runs and statuses |
-| | `POST /api/handoffs/:itemId/run` | Trigger local Agent Runner for a handoff item |
-| | `POST /api/handoffs/:runId/approve` | Approve an `awaiting_approval` run |
-| | `POST /api/handoffs/:runId/reject` | Reject an `awaiting_approval` run |
+| | `POST /api/handoffs/:itemId/run` | Start the Agent Runner for a handoff item (`409` with the active run if one exists) |
+| | `POST /api/handoffs/:runId/approve` | Approve an `awaiting_approval` run (one start or one step) |
+| | `POST /api/handoffs/:runId/reject` | Reject or cancel any unfinished run; the agent is stopped |
+| | `POST /api/handoffs/:runId/cancel` | Same as reject, with reason `Cancelled by user` |
+| | `GET/PUT /api/handoffs/policy` | Receiver policy: `autoStartSelf`, `autoStartTrustedContacts`, `allowEditsWithoutAsking`, `workspaceRoots` |
 | **DKG V10** | `GET /api/dkg/status` | Cached connection state, `healthState`, `peerId`, `contextGraphId`, `queuedSyncCount`, `deadLetterCount` |
 | | `POST /api/dkg/sync` | Flush pending `sync_queue`, poll SWM via SPARQL, and check pending VM anchor jobs |
 | | `GET /api/dkg/queue` | List pending count and dead-lettered queue entries (`POST .../retry`, `DELETE ...`) |

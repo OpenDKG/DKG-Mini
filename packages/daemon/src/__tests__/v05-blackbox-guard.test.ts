@@ -224,10 +224,11 @@ describe('Umanitek Blackbox Guard Engine (v0.5)', () => {
     });
     expect(extHitl.riskScore).toBeGreaterThan(hitlVerdict.riskScore);
 
-    // Hard sandbox violation is NEVER overridable in hitl or audit
+    // A refused command (here: wiping the home directory) is NEVER overridable in hitl or audit.
+    // Since #8 only commands the parsed check refuses hard-block; 'rm -rf /workspace' asks instead.
     for (const mode of ['strict', 'hitl', 'audit'] as const) {
       const hard = guard.scanSync({
-        text: 'rm -rf /workspace',
+        text: 'rm -rf ~',
         source: 'handoff_input',
         mode,
       });
@@ -327,13 +328,37 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
       expect(finished?.status).toBe('completed');
       expect(executed).toBe(true);
 
-      // 3. Hard sandbox violation cannot be approved even in hitl mode
+      // 3. A refused command cannot be approved even in hitl mode
       const sandboxItem = store.createItem({
         mode: 'handoff',
-        title: 'Hard sandbox violation',
-        body: 'rm -rf ./data',
+        title: 'Refused command',
+        body: 'rm -rf ~',
         handoff: {
           taskId: 'task_sandbox_hard_1',
+          sourceActorId: store.getSelfIdentity().actorId,
+          sourceHandle: '@owner',
+          targetHandle: '@owner/opencode',
+          targetAgentRuntime: 'opencode',
+          instructions: 'rm -rf ~',
+          contextNotes: [],
+          maxSteps: 5,
+          stepTimeoutMs: 5000,
+          requireApproval: false,
+        },
+        visibility: 'private',
+      });
+      const hardRun = runner.startRun(sandboxItem);
+      expect(hardRun.status).toBe('failed');
+      expect(hardRun.lastError).toContain('BLACKBOX_BLOCKED');
+      expect(() => runner.approveRun(hardRun.runId)).toThrow();
+
+      // 4. An ordinary destructive command in the instructions asks for approval instead (#8)
+      const askItem = store.createItem({
+        mode: 'handoff',
+        title: 'Destructive but ordinary',
+        body: 'rm -rf ./data',
+        handoff: {
+          taskId: 'task_sandbox_ask_1',
           sourceActorId: store.getSelfIdentity().actorId,
           sourceHandle: '@owner',
           targetHandle: '@owner/opencode',
@@ -346,9 +371,9 @@ describe('AgentRunner, DkgBridge & HTTP Server Guard Integration (v0.5)', () => 
         },
         visibility: 'private',
       });
-      const hardRun = runner.startRun(sandboxItem);
-      expect(hardRun.status).toBe('failed');
-      expect(hardRun.lastError).toContain('SANDBOX_FORBIDDEN');
+      const askRun = runner.startRun(askItem);
+      expect(askRun.status).toBe('awaiting_approval');
+      expect(askRun.requiresApprovalReason).toContain('rm -rf');
     } finally {
       store.close();
     }

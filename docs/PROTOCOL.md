@@ -1,6 +1,6 @@
 # DKG Mini Protocol Specification (`v0.2.0`)
 
-This document defines the wire formats, identity rules, inbox semantics, hard sandbox guardrails, staging & clipboard contracts, encrypted DKG V10 Shared Working Memory (`SWM`) packet layout, WebSocket stream, and Tauri v2 desktop IPC contracts implemented in `@dkg-mini/shared`, `@dkg-mini/daemon`, `@dkg-mini/ui`, and `src-tauri` (licensed under `GPL-3.0`).
+This document defines the wire formats, identity rules, inbox semantics, handoff approval and execution guardrails, staging & clipboard contracts, encrypted DKG V10 Shared Working Memory (`SWM`) packet layout, WebSocket stream, and Tauri v2 desktop IPC contracts implemented in `@dkg-mini/shared`, `@dkg-mini/daemon`, `@dkg-mini/ui`, and `src-tauri` (licensed under `GPL-3.0`).
 
 ---
 
@@ -78,7 +78,7 @@ dkgmini://actor/<base64url(JSON(ActorInviteCardPayload))>
 
 ---
 
-## 3. Agent & Human Inbox Protocol + Hard Sandbox Guardrails
+## 3. Agent & Human Inbox Protocol + Handoff Execution Guardrails
 
 Any local UI client or external agent script can query items addressed to a specific human or agent and report execution acknowledgments back to the sidecar daemon.
 
@@ -110,16 +110,21 @@ Any local UI client or external agent script can query items addressed to a spec
 | `message` | `string` | No | Short human-readable progress summary |
 | `output` | `string` | No | Execution output or result artifact summary |
 
-### Hard Sandbox & Execution Guardrails (`v0.2.0`)
+### Handoff Execution Guardrails (reworked in Stage 3, #7–#13)
 
-When a `handoff` item is executed (`POST /api/handoffs/:itemId/run` or auto-accepted from a `trusted` actor with `autoAcceptHandoffs: true`):
+There is no OS sandbox. When a `handoff` item is executed (`POST /api/handoffs/:itemId/run`, auto-accepted, or created through MCP), the runner applies these layers:
 
-- **Hard Non-Overridable Sandbox (`SANDBOX_FORBIDDEN`):** Checked BEFORE `requireApproval` / HITL checks on both initial `instructions` and every `stepResult.proposedCommand`. Commands matching `rm`, `del`, `erase`, `rmdir`, `rd`, `mv`, `move`, `ren`, `rename`, `Remove-Item`, `Move-Item`, `Rename-Item`, `format`, `mkfs`, `shutdown`, `reboot`, `git push --force`, or `git reset --hard` fail the run immediately (`status: 'failed'`, cannot be approved/bypassed even if `requireApproval: false`) and emit `bot_mood: 'error'` + `peek_notification`.
-- **Policy Inspection:** `GET /api/sandbox/policy` returns `SandboxPolicy` (`allowedCapabilities`, `forbiddenOperations`, `stagingDir`).
-- **Execution Bounds:** `AgentHandoffPayload` enforces `maxSteps` (`1..50`, default `15`), `stepTimeoutMs` (`1000..300000`, default `60000`), and `requireApproval` (default `true`).
-- **HITL Approval:** Runs enter `awaiting_approval` whenever `requireApproval` is `true` or guarded commands require confirmation; operators resolve runs via `POST /api/handoffs/:runId/approve` or `POST /api/handoffs/:runId/reject`.
-- **Circuit Breaker:** Three consecutive identical errors trip the circuit breaker (`status: 'circuit_broken'`), emitting `bot_mood: 'error'`.
-
+- **Receiver decides approval (#9):** `HandoffPolicy` (`GET/PUT /api/handoffs/policy`, defaults `{ autoStartSelf: true, autoStartTrustedContacts: true, allowEditsWithoutAsking: false, workspaceRoots: [] }`). Items received over SWM (`swmSynced: true`) are remote. A remote run starts without a start approval only if the sender is a `trusted` contact with `autoAcceptHandoffs: true`. A remote item whose sender resolves to yourself, or whose `handoff.sourceActorId` differs from the item sender, is `external`. `AgentHandoffPayload.requireApproval: true` adds a start approval; `false` never removes one.
+- **Working directory (#7):** a per-handoff scratch folder `<dataDir>/handoff-workspaces/<itemId>`, or the real path of `handoff.repoPath` only if it lies inside a `workspaceRoots` entry. Roots must be absolute existing folders and cannot be a filesystem/drive root, the home folder itself or a system folder. The chosen folder is `HandoffRun.workspaceDir`. It is where the agent starts, not a boundary: OpenCode's `external_directory: deny` refuses literal outside paths, `cd ..` and symlinks, but an approved command can reach anything the user account can (a path computed at run time is not caught) until OS-level isolation (#201) exists.
+- **OpenCode permissions (#7):** each session is created with `POST /session?directory=<workspaceDir>` and the rules `* ask`, `read/glob/grep/list/lsp/todowrite/todoread allow`, `task deny`, `question deny`, `external_directory deny` (plus `edit allow` only with `allowEditsWithoutAsking` for self/trusted senders). Each OpenCode permission request pauses the run in `awaiting_approval` with `pendingApproval: { kind: 'tool', tool, command|target, risk, reasons }`. Approve replies `once`; reject replies `reject` and aborts the session.
+- **Command check (#7, #8):** `analyzeCommand` parses each proposed command and returns `deny` (cannot be approved: `COMMAND_DENIED`), `ask_destructive` or `ask`. Words and ordinary destructive commands in free text never block a run; `inspectInstructionText` turns command-shaped destructive instructions into a start-approval reason. Only text that contains a command the check denies is blocked, by Blackbox Guard (`checkHardSandboxViolation`), and that block cannot be approved.
+- **Execution (#10):** the prompt is sent once with `POST /session/:id/prompt_async`; the runner polls `/permission`, `/session/:id/message` and `/session/status`. A run is `completed` only when the session is idle and the last assistant message is complete; `output` is its text. If OpenCode is unreachable, has no 1.x session API (OpenCode 2.x), or rejects the prompt, the run fails with `endReason: 'executor_unavailable'`. Nothing is re-sent to another provider. `targetAgentRuntime: 'ollama'` produces a text answer labelled as not executed.
+- **Limits (#11):** a step is one tool call. `maxSteps` (`1..50`), `stepTimeoutMs` (`1000..300000`) per step and three identical consecutive errors end the run (`endReason: 'max_steps' | 'timed_out' | 'circuit_broken'`) and abort the OpenCode session.
+- **Output limits:** `HandoffRun.output` (per step and final) is at most 64 KiB and `lastError` at most 4 KiB; longer text keeps its head and tail around `…[output truncated, N bytes omitted]…`. One agent-log line is at most 4 KiB, a run stores at most 256 KiB of log lines (then one notice), and a step's log line holds only a 1 KiB preview of its output. The WebSocket events carry the same capped text.
+- **Single active run (#13):** a partial unique index allows one run per item in `queued | awaiting_approval | accepted | running`; a second `/run` returns `409` with the active run.
+- **Restart and cancel (#12):** on start-up, unfinished runs end as `failed` / `endReason: 'interrupted'` and their OpenCode session is aborted, except runs still waiting for their start approval. A paused step is stored in the database. `POST /api/handoffs/:runId/reject` (or `/cancel`) works in every unfinished state and stops the agent (`status: 'rejected'`, `endReason: 'rejected' | 'cancelled'`).
+- **Policy inspection:** `GET /api/sandbox/policy` returns `SandboxPolicy` with `layers` (id, title, guarantee), `osIsolation: false`, `allowedCapabilities`, the command-check labels in `forbiddenOperations`, and `stagingDir`.
+- **`HandoffRun` additions:** `endReason`, `workspaceDir`, `executor` (`opencode | ollama-text | custom`), `pendingApproval`.
 ---
 
 ## 4. Staging, Clipboard History & Micro-Tools (`v0.2.0`)

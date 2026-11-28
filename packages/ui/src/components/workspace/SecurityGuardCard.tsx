@@ -58,12 +58,12 @@ const GUARD_MODES: Array<{ value: GuardMode; label: string; hint: string }> = [
   {
     value: 'hitl',
     label: 'HITL',
-    hint: 'Quarantines flagged threats for human approval; hard sandbox rules always block.',
+    hint: 'Quarantines flagged threats for human approval; refused commands (disk wipes, home or drive roots, piped downloads) always block.',
   },
   {
     value: 'audit',
     label: 'Audit',
-    hint: 'Flags & logs findings without blocking; hard sandbox rules always block.',
+    hint: 'Flags & logs findings without blocking; refused commands (disk wipes, home or drive roots, piped downloads) always block.',
   },
 ];
 
