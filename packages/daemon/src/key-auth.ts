@@ -64,12 +64,12 @@ export interface KeyLoginResult {
   publicKey: string;
 }
 
-export interface ActiveRecoveryPhraseResult {
-  actorId: string;
-  handle: string;
-  publicKey: string;
-  recoveryPhrase: string;
-}
+/**
+ * #19: the 12-word phrase is the account's Ed25519 key. It is returned once, in the response
+ * to registration, and never stored or served again.
+ */
+export const RECOVERY_PHRASE_NOT_STORED_MESSAGE =
+  'The recovery phrase is shown only once, when the account is created, and is not stored on this device.';
 
 export class KeyAuthError extends Error {
   public readonly status: number;
@@ -281,7 +281,6 @@ export class KeyAuthService {
 
   private persistKeySession(
     account: z.infer<typeof RemoteKeyAccountSchema>,
-    recoveryPhrase: string,
     publicKeyHex: string,
   ): { session: AuthSessionState; self: ActorIdentity; inviteCard: string } {
     const resolvedPublicKey = (account.publicKey ?? publicKeyHex).toLowerCase();
@@ -298,9 +297,10 @@ export class KeyAuthService {
       createdAt: account.createdAt,
       lastLoginAt: account.lastLoginAt,
     });
+    // Only the public key is kept; the phrase (= private key) never touches disk (#19).
     this.store.setSetting(
       `keypair_enc:${account.actorId}`,
-      this.vault.encrypt(JSON.stringify({ recoveryPhrase, publicKeyHex: resolvedPublicKey })),
+      this.vault.encrypt(JSON.stringify({ publicKeyHex: resolvedPublicKey })),
     );
     const self = this.store.getSelfIdentity();
     this.emitSessionEvents(session, self);
@@ -362,11 +362,7 @@ export class KeyAuthService {
       RemoteKeyRegisterResponseSchema,
     );
 
-    const { session, self, inviteCard } = this.persistKeySession(
-      regResult.account,
-      recoveryPhrase,
-      publicKeyHex,
-    );
+    const { session, self, inviteCard } = this.persistKeySession(regResult.account, publicKeyHex);
 
     return {
       registered: Boolean(regResult.registered),
@@ -381,9 +377,7 @@ export class KeyAuthService {
   public async loginWithRecoveryPhrase(input: {
     recoveryPhrase: string;
   }): Promise<KeyLoginResult> {
-    const { normalizedPhrase, privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(
-      input.recoveryPhrase,
-    );
+    const { privateKey, publicKeyHex } = deriveEd25519KeypairFromPhrase(input.recoveryPhrase);
 
     const challenge = await this.postAuthJson(
       '/v1/key/challenge',
@@ -404,11 +398,7 @@ export class KeyAuthService {
       RemoteKeyLoginResponseSchema,
     );
 
-    const { session, self, inviteCard } = this.persistKeySession(
-      loginResult.account,
-      normalizedPhrase,
-      publicKeyHex,
-    );
+    const { session, self, inviteCard } = this.persistKeySession(loginResult.account, publicKeyHex);
 
     return {
       verified: true,
@@ -416,39 +406,6 @@ export class KeyAuthService {
       self,
       inviteCard,
       publicKey: publicKeyHex,
-    };
-  }
-
-  public getActiveRecoveryPhrase(): ActiveRecoveryPhraseResult {
-    const activeUser = this.store.getSessionState().activeUser;
-    if (!activeUser) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-    const encrypted = this.store.getSetting(`keypair_enc:${activeUser.actorId}`);
-    if (!encrypted) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-
-    let decrypted: string;
-    try {
-      decrypted = this.vault.decrypt(encrypted);
-    } catch {
-      throw new KeyAuthError(500, 'Failed to decrypt stored local recovery key');
-    }
-
-    const parsed = JSON.parse(decrypted) as {
-      recoveryPhrase?: string;
-      publicKeyHex?: string;
-    };
-    if (!parsed.recoveryPhrase || !parsed.publicKeyHex) {
-      throw new KeyAuthError(404, 'No local recovery key stored for active account');
-    }
-
-    return {
-      actorId: activeUser.actorId,
-      handle: activeUser.handle,
-      publicKey: parsed.publicKeyHex,
-      recoveryPhrase: parsed.recoveryPhrase,
     };
   }
 }
