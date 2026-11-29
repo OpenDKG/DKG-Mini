@@ -499,6 +499,11 @@ fn spawn(launch: &Launch, port: u16) -> std::io::Result<(Child, Option<ChildStdi
         )
         .env("DKG_MINI_EXIT_WITH_PARENT", "1")
         .env("NODE_ENV", "production")
+        // Desktop sidecar installs automatically enable zero-setup DKG node bootstrap unless disabled.
+        .env(
+            "DKG_MINI_AUTO_BOOTSTRAP_DKG",
+            std::env::var("DKG_MINI_AUTO_BOOTSTRAP_DKG").unwrap_or_else(|_| "1".into()),
+        )
         // A user's Node settings must not reach the bundled runtime (preloads, inspector).
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")

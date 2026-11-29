@@ -225,7 +225,19 @@ function readLocalNodeHome(dir: string | null | undefined): LocalNodeHome {
     const port = Number.parseInt(fs.readFileSync(path.join(dir, 'api.port'), 'utf8').trim(), 10);
     if (Number.isInteger(port) && port > 0 && port < 65536) out.port = port;
   } catch {
-    // no running node recorded
+    // no running node recorded; fall back to config.json apiPort if present
+  }
+  if (out.port === undefined) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) as {
+        apiPort?: unknown;
+      };
+      if (typeof cfg.apiPort === 'number' && Number.isInteger(cfg.apiPort) && cfg.apiPort > 0 && cfg.apiPort < 65536) {
+        out.port = cfg.apiPort;
+      }
+    } catch {
+      // no config.json recorded
+    }
   }
   try {
     const token = fs
@@ -590,13 +602,37 @@ export class DkgBridge {
    * Resolves the local node home at call time so the managed `dkg-node-home` created after
    * startup is discovered without a restart.
    */
-  private resolveNodeHomeDir(): string | null {
-    if (this.explicitNodeHomeDir !== undefined) return this.explicitNodeHomeDir;
-    const envNodeHome = process.env.DKG_HOME?.trim();
-    if (envNodeHome) return envNodeHome;
+  private resolveCandidateNodeHomes(): string[] {
+    if (this.explicitNodeHomeDir !== undefined) {
+      return this.explicitNodeHomeDir ? [this.explicitNodeHomeDir] : [];
+    }
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const add = (dir: string | undefined) => {
+      const trimmed = dir?.trim();
+      if (!trimmed) return;
+      const key = path.resolve(trimmed);
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(trimmed);
+    };
+
     const managedNodeHome = path.join(this.config.dataDir, 'dkg-node-home');
-    if (fs.existsSync(path.join(managedNodeHome, 'api.port'))) return managedNodeHome;
-    return path.join(os.homedir(), '.dkg');
+    const managedActive =
+      this.store.getSetting('managedDkgNodeEnabled') === 'true' ||
+      fs.existsSync(path.join(managedNodeHome, 'api.port')) ||
+      fs.existsSync(path.join(managedNodeHome, 'auth.token'));
+    if (managedActive) {
+      add(managedNodeHome);
+    }
+    add(process.env.DKG_HOME);
+    add(path.join(os.homedir(), '.dkg'));
+    add(managedNodeHome);
+    return candidates;
+  }
+
+  private resolveNodeHomeDir(): string | null {
+    return this.resolveCandidateNodeHomes()[0] ?? null;
   }
 
   /**
@@ -613,7 +649,14 @@ export class DkgBridge {
       return false;
     }
     if (!isLoopbackHost(baseUrl.hostname)) return false;
-    const home = readLocalNodeHome(this.resolveNodeHomeDir());
+    let home: LocalNodeHome = {};
+    for (const dir of this.resolveCandidateNodeHomes()) {
+      const candidateHome = readLocalNodeHome(dir);
+      if (candidateHome.port) {
+        home = candidateHome;
+        break;
+      }
+    }
     if (!home.port) return false;
     const candidate = `http://127.0.0.1:${home.port}`;
     if (normalizeOrigin(candidate) === normalizeOrigin(this.getApiUrl())) return false;
@@ -644,9 +687,11 @@ export class DkgBridge {
       configuredLoopback = false;
     }
     if (configuredLoopback) {
-      const home = readLocalNodeHome(this.resolveNodeHomeDir());
-      if (home.token && home.port && origin === normalizeOrigin(`http://127.0.0.1:${home.port}`)) {
-        return home.token;
+      for (const dir of this.resolveCandidateNodeHomes()) {
+        const home = readLocalNodeHome(dir);
+        if (home.token && home.port && origin === normalizeOrigin(`http://127.0.0.1:${home.port}`)) {
+          return home.token;
+        }
       }
     }
     return undefined;

@@ -692,7 +692,19 @@ export class DkgNodeSupervisor {
   /** Restarts the managed node when it is enabled and installed; reports whether it reached running. */
   public async repair(): Promise<boolean> {
     const enabled = await this.getEnabled();
-    if (!enabled || !fs.existsSync(this.entrypoint)) return false;
+    if (!enabled) return false;
+    if (!fs.existsSync(this.entrypoint)) {
+      try {
+        await this.installAndStart();
+        return this.getStatus().state === 'running';
+      } catch (err) {
+        this.state = 'error';
+        this.lastError = `Managed DKG node repair failed: ${(err as Error).message}`;
+        this.touch();
+        this.logger?.error(this.lastError);
+        return false;
+      }
+    }
     this.killChild();
     try {
       return await this.launchAndProbe();

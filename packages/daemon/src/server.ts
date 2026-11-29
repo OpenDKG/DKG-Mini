@@ -2625,9 +2625,15 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         console.error(`[dkg-mini/daemon] initial DKG status check failed: ${String(err)}`);
       });
       healthSupervisor.start();
-      // #219: boots the node only when the owner enabled it AND it is installed. On a fresh
-      // install this makes zero spawns and zero network calls (#116, no-outbound-on-first-run).
-      void managedDkgNode.autoStartIfEnabled().catch((err: unknown) => {
+      // #219: boots the node only when the owner enabled it AND it is installed, unless
+      // the desktop sidecar explicitly requests automatic first-run bootstrap via env.
+      const autoBootstrapUnset =
+        process.env.DKG_MINI_AUTO_BOOTSTRAP_DKG === '1' &&
+        store.getSetting('managedDkgNodeEnabled') == null;
+      const bootstrapPromise = autoBootstrapUnset
+        ? managedDkgNode.installAndStart()
+        : managedDkgNode.autoStartIfEnabled();
+      void bootstrapPromise.catch((err: unknown) => {
         console.error(
           `[dkg-mini/daemon] managed DKG node auto-start failed: ${String(err)}`,
         );
