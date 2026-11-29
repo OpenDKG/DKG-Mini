@@ -331,6 +331,7 @@ export class DkgBridge {
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.passphraseResolver = options.passphraseResolver;
     this.explicitNodeHomeDir = options.nodeHomeDir;
+    this.store.discardUnreadableLegacyDeadLetters();
     this.lastStatus = DkgStatusSchema.parse({
       connected: false,
       url: this.getApiUrl(),
@@ -697,6 +698,10 @@ export class DkgBridge {
     return undefined;
   }
 
+  public getNodeAuthForUrl(baseUrl: string): string | undefined {
+    return this.tokenFor(baseUrl);
+  }
+
   public async repair(): Promise<{
     repaired: boolean;
     status: DkgStatus;
@@ -706,6 +711,8 @@ export class DkgBridge {
     actions: string[];
   }> {
     const actions: string[] = [];
+    const purgedLegacy = this.store.discardUnreadableLegacyDeadLetters();
+    if (purgedLegacy > 0) actions.push(`purged-${purgedLegacy}-legacy-dead-letters`);
     if (this.discoveredApiUrl) {
       // Prefer the URL the user chose whenever it works again.
       const atBase = await this.probe(this.getBaseApiUrl());
@@ -1574,7 +1581,11 @@ export class DkgBridge {
       if (this.inFlightQueueIds.has(entry.id)) continue;
       const payload = this.parseQueuedPayload(entry);
       if (!payload) {
-        this.store.deadLetterSyncQueueEntry(entry.id, 'Unreadable queue entry');
+        if (this.isLegacyPreV2SwmPayload(entry)) {
+          this.store.deleteSyncQueueEntry(entry.id);
+        } else {
+          this.store.deadLetterSyncQueueEntry(entry.id, 'Unreadable queue entry');
+        }
         continue;
       }
       try {
@@ -1639,6 +1650,32 @@ export class DkgBridge {
     // Rows written by earlier versions: `{ name, contextGraphId, visibility, content }`.
     if (entry.opType === 'wm_publish' && entry.itemId) return { kind: 'wm', itemId: entry.itemId };
     return undefined;
+  }
+
+  private isLegacyPreV2SwmPayload(entry: SyncQueueEntry): boolean {
+    if (entry.opType !== 'swm_publish' && entry.opType !== 'swm_status') return false;
+    try {
+      const raw = JSON.parse(entry.payloadJson) as Record<string, unknown>;
+      if (!raw || typeof raw !== 'object') return false;
+      if (raw.kind === 'wm' || raw.kind === 'swm') return false;
+      const content = raw.content as Record<string, unknown> | undefined;
+      const encrypted = content?.encrypted as Record<string, unknown> | undefined;
+      return (
+        raw.visibility === 'swm' ||
+        encrypted?.v === 1 ||
+        (Boolean(content) && typeof raw.name === 'string')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  public discardAllDeadLetters(): number {
+    const deleted = this.store.discardAllDeadSyncQueue();
+    if (deleted > 0) {
+      this.publishStatus(this.composeStatus(new Date().toISOString()));
+    }
+    return deleted;
   }
 
   public listDeadLetters(): SyncQueueEntry[] {

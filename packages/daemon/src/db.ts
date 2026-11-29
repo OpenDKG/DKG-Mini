@@ -3143,6 +3143,22 @@ export class DaemonStore {
     return Number(row?.cnt ?? 0);
   }
 
+  /** Drops obsolete pre-v2 unreadable SWM queue entries so they do not pin status to degraded. */
+  public discardUnreadableLegacyDeadLetters(): number {
+    const res = this.db
+      .prepare(
+        `DELETE FROM sync_queue WHERE state = 'dead' AND last_error = 'Unreadable queue entry'`,
+      )
+      .run();
+    return Number(res.changes ?? 0);
+  }
+
+  /** Drops all dead-lettered entries from sync_queue. */
+  public discardAllDeadSyncQueue(): number {
+    const res = this.db.prepare(`DELETE FROM sync_queue WHERE state = 'dead'`).run();
+    return Number(res.changes ?? 0);
+  }
+
   public hasSeenSwmPacket(packetId: string): boolean {
     const row = this.db
       .prepare(`SELECT packet_id FROM seen_swm_packets WHERE packet_id = ?`)

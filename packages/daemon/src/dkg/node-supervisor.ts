@@ -483,7 +483,12 @@ export class DkgNodeSupervisor {
       this.logger?.info('Managed DKG node is already running');
       return this.state === 'running';
     }
-    return this.launchAndProbe();
+    const ok = await this.launchAndProbe();
+    if (ok) {
+      await this.store.setSetting(ENABLED_SETTING, 'true');
+      this.enabledCached = true;
+    }
+    return ok;
   }
 
   private async launchAndProbe(): Promise<boolean> {
@@ -689,10 +694,18 @@ export class DkgNodeSupervisor {
     this.logger?.info('Managed DKG node stopped and disabled');
   }
 
-  /** Restarts the managed node when it is enabled and installed; reports whether it reached running. */
-  public async repair(): Promise<boolean> {
-    const enabled = await this.getEnabled();
-    if (!enabled) return false;
+  /** Restarts the managed node when it is enabled (or force-enabled on manual repair) and installed; reports whether it reached running. */
+  public async repair(options: { forceEnable?: boolean } = {}): Promise<boolean> {
+    let enabled = await this.getEnabled();
+    if (!enabled) {
+      if (options.forceEnable && fs.existsSync(this.entrypoint)) {
+        await this.store.setSetting(ENABLED_SETTING, 'true');
+        this.enabledCached = true;
+        enabled = true;
+      } else {
+        return false;
+      }
+    }
     if (!fs.existsSync(this.entrypoint)) {
       try {
         await this.installAndStart();
@@ -760,10 +773,11 @@ export class DkgNodeSupervisor {
   }
 
   public getStatus(): ManagedDkgNodeStatus {
+    const installed = fs.existsSync(this.entrypoint);
     return {
-      state: this.state,
+      state: this.state === 'not_installed' && installed ? 'stopped' : this.state,
       enabled: this.readEnabledSync(),
-      installed: fs.existsSync(this.entrypoint),
+      installed,
       ...(this.phase ? { phase: this.phase } : {}),
       ...(typeof this.progressPct === 'number' ? { progressPct: this.progressPct } : {}),
       ...(this.pid ? { pid: this.pid } : {}),

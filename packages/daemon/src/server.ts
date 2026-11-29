@@ -696,8 +696,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     bridge: dkg,
     getGuardMode: () => store.getRuntimeSettings(config).guardMode,
-    // #219: restart the managed node (when enabled + installed) before re-probing DKG.
-    onRepairManagedNode: async () => Boolean(await managedDkgNode.repair()),
+    // #219: restart the managed node (when enabled + installed, or force-enabled on manual repair) before re-probing DKG.
+    onRepairManagedNode: async (opts) =>
+      Boolean(await managedDkgNode.repair({ forceEnable: Boolean(opts?.manual) })),
     onHealthChanged: (snapshot) => {
       broadcast({
         type: 'services_health',
@@ -2002,6 +2003,12 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/dkg/queue/clear-dead') {
+        const deletedCount = dkg.discardAllDeadLetters();
+        sendJson(res, 200, { ok: true, deletedCount, status: dkg.getCachedStatus() });
+        return;
+      }
+
       const dkgQueueMatch = pathname.match(/^\/api\/dkg\/queue\/([^/]+)(\/retry)?$/);
       if (dkgQueueMatch && (method === 'POST' || method === 'DELETE')) {
         const id = decodeURIComponent(dkgQueueMatch[1]);
@@ -2149,7 +2156,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = ServicesRepairSchema.parse(rawBody);
         const target = input.target ?? 'all';
-        await healthSupervisor.repair(target);
+        await healthSupervisor.repair(target, { manual: true });
         sendJson(res, 200, {
           ok: true,
           target,
@@ -2400,7 +2407,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         };
         const dkgUrl = dkgSettings.dkgApiUrl?.trim() || resolveManagedNodeApiUrl();
         const contextGraphId = dkgSettings.dkgContextGraphId?.trim();
-        const dkgToken = (config as unknown as { dkgAuthToken?: string }).dkgAuthToken;
+        const dkgToken =
+          (dkgUrl ? dkg.getNodeAuthForUrl(dkgUrl) : undefined) ??
+          (config as unknown as { dkgAuthToken?: string }).dkgAuthToken;
         const result = await guard.syncRuleset({
           ...(dkgUrl ? { dkgUrl } : {}),
           ...(dkgToken ? { dkgToken } : {}),

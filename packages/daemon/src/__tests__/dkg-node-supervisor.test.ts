@@ -507,7 +507,32 @@ describe('DkgNodeSupervisor', () => {
     await (sup.repair() as any);
 
     expect(spawnFn).not.toHaveBeenCalled();
-    expect((sup.getStatus() as any).state).toBe('not_installed');
+    expect((sup.getStatus() as any).state).toBe('stopped');
+    expect((sup.getStatus() as any).installed).toBe(true);
+  });
+
+  it('start() persists managedDkgNodeEnabled and repair({ forceEnable: true }) starts an installed disabled node', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'false');
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn } = makeSpawnFn();
+    const probeFn = vi.fn(async () => true);
+
+    const sup = makeSupervisor({ store, spawnFn, probeFn, entrypointPath });
+    expect((sup.getStatus() as any).state).toBe('stopped');
+
+    const started = await sup.start();
+    expect(started).toBe(true);
+    expect(store.getSetting(ENABLED_SETTING)).toBe('true');
+    expect((sup.getStatus() as any).state).toBe('running');
+    await sup.stop();
+    expect(store.getSetting(ENABLED_SETTING)).toBe('false');
+
+    const repaired = await sup.repair({ forceEnable: true });
+    expect(repaired).toBe(true);
+    expect(store.getSetting(ENABLED_SETTING)).toBe('true');
+    expect((sup.getStatus() as any).state).toBe('running');
+    await sup.stop();
   });
 
   it('.runtime-bin shim is created and prepended to PATH for install and node spawns', async () => {

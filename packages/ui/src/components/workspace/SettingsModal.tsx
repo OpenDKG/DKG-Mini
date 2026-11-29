@@ -169,6 +169,7 @@ export function SettingsModal({
   const [daemonSaveError, setDaemonSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [clearingDead, setClearingDead] = useState(false);
   const [repairingAll, setRepairingAll] = useState(false);
   const [repairingDkg, setRepairingDkg] = useState(false);
   const [managedNode, setManagedNode] = useState<ManagedDkgNodeStatus | null>(null);
@@ -512,6 +513,9 @@ export function SettingsModal({
     setRepairingAll(true);
     try {
       await onRepairServices('all');
+      if (daemonOnline) {
+        await daemonApi.getManagedDkgNodeStatus().then(setManagedNode).catch(() => {});
+      }
     } finally {
       setRepairingAll(false);
     }
@@ -522,8 +526,24 @@ export function SettingsModal({
     setRepairingDkg(true);
     try {
       await onRepairServices('dkg');
+      if (daemonOnline) {
+        await daemonApi.getManagedDkgNodeStatus().then(setManagedNode).catch(() => {});
+      }
     } finally {
       setRepairingDkg(false);
+    }
+  };
+
+  const handleClearDeadLetters = async () => {
+    if (!daemonOnline || clearingDead) return;
+    setClearingDead(true);
+    try {
+      await daemonApi.clearDkgDeadLetters();
+      await onSyncDkg();
+    } catch {
+      // ignore; DKG status will still show current count
+    } finally {
+      setClearingDead(false);
     }
   };
 
@@ -559,7 +579,10 @@ export function SettingsModal({
     },
   ];
 
-  const managedNodeState = managedNode?.state ?? null;
+  const managedNodeState =
+    managedNode?.state === 'not_installed' && managedNode.installed
+      ? 'stopped'
+      : (managedNode?.state ?? null);
   const managedNodeBadge =
     managedNodeState === 'not_installed'
       ? {
@@ -1200,6 +1223,20 @@ export function SettingsModal({
               <p>Node URL: {dkgStatus?.url ?? 'http://127.0.0.1:9200'}</p>
               <p>Context Graph: {dkgStatus?.contextGraphId ?? 'dkg-mini-team'}</p>
               <p>Queued SWM Packets: {dkgStatus?.queuedSyncCount ?? 0}</p>
+              {(dkgStatus?.deadLetterCount ?? 0) > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5 text-amber-300">
+                  <span>Rejected Queue Items: {dkgStatus?.deadLetterCount}</span>
+                  <button
+                    type="button"
+                    disabled={!daemonOnline || clearingDead}
+                    onClick={() => void handleClearDeadLetters()}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Trash2 size={9} />
+                    <span>{clearingDead ? 'Clearing…' : 'Clear Rejected'}</span>
+                  </button>
+                </div>
+              )}
               {dkgStatus?.peerId && (
                 <p className="truncate">Peer ID: {dkgStatus.peerId}</p>
               )}

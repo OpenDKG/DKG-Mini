@@ -764,6 +764,12 @@ export const daemonApi = {
 
   syncDkg: () => apiFetch<{ synced?: number; status?: DkgStatus }>('/api/dkg/sync', { method: 'POST' }),
 
+  clearDkgDeadLetters: () =>
+    apiFetch<{ ok: boolean; deletedCount: number; status: DkgStatus }>('/api/dkg/queue/clear-dead', {
+      method: 'POST',
+      body: '{}',
+    }),
+
   getManagedDkgNodeStatus: () =>
     apiFetch<ManagedDkgNodeStatus>('/api/dkg/node/status'),
 

@@ -48,7 +48,7 @@ export interface ServiceHealthSupervisorOptions {
    * Returns `true` when the managed DKG node was (re)started, `false` otherwise.
    * Failures are swallowed and treated as `false` (#219).
    */
-  onRepairManagedNode?: () => Promise<boolean>;
+  onRepairManagedNode?: (options?: { manual?: boolean }) => Promise<boolean>;
 }
 
 /** Structural view of the (optional) health surface exposed by BlackboxGuard. */
@@ -109,7 +109,7 @@ export class ServiceHealthSupervisor {
   private readonly getGuardMode: () => GuardMode;
   private readonly onHealthChanged?: (snapshot: ServicesHealthSnapshot) => void;
   private readonly autoRepairEnabled: boolean;
-  private readonly onRepairManagedNode?: () => Promise<boolean>;
+  private readonly onRepairManagedNode?: (options?: { manual?: boolean }) => Promise<boolean>;
 
   private lastBlackboxEntry: ServiceHealthEntry = buildPlaceholderEntry('blackbox');
   private lastDkgEntry: ServiceHealthEntry = buildPlaceholderEntry('dkg');
@@ -239,9 +239,13 @@ export class ServiceHealthSupervisor {
     }
   }
 
-  public async repair(target: RepairTarget = 'all'): Promise<ServicesHealthSnapshot> {
+  public async repair(
+    target: RepairTarget = 'all',
+    options: { manual?: boolean } = {},
+  ): Promise<ServicesHealthSnapshot> {
     const repairBlackbox = target === 'all' || target === 'blackbox';
     const repairDkg = target === 'all' || target === 'dkg';
+    const manual = Boolean(options.manual);
     const startedAt = new Date().toISOString();
 
     if (repairBlackbox) {
@@ -259,7 +263,7 @@ export class ServiceHealthSupervisor {
 
     const tasks: Array<Promise<void>> = [];
     if (repairBlackbox) tasks.push(this.repairBlackbox(startedAt));
-    if (repairDkg) tasks.push(this.repairDkg(startedAt));
+    if (repairDkg) tasks.push(this.repairDkg(startedAt, manual));
     await Promise.allSettled(tasks);
 
     this.lastBlackboxEntry = { ...this.lastBlackboxEntry, repairing: false };
@@ -308,7 +312,7 @@ export class ServiceHealthSupervisor {
     for (const target of due) {
       if (!this.running) return;
       try {
-        await this.repair(target);
+        await this.repair(target, { manual: false });
       } catch {
         // Ignore; next tick will retry based on backoff timing.
       }
@@ -365,12 +369,12 @@ export class ServiceHealthSupervisor {
     }
   }
 
-  private async repairDkg(startedAt: string): Promise<void> {
+  private async repairDkg(startedAt: string, manual = false): Promise<void> {
     // Give the managed DKG node supervisor a chance to (re)start the node before the
     // bridge-level repair re-check runs, so a freshly bootstrapped node is reflected (#219).
     if (this.onRepairManagedNode) {
       try {
-        await this.onRepairManagedNode();
+        await this.onRepairManagedNode({ manual });
       } catch {
         // Swallow: a failed managed-node repair must never break the existing repair path.
       }
