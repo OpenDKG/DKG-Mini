@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import crypto from 'node:crypto';
 import {
-  encodeInviteCard,
   normalizeHandle,
   validateHandle,
   type ActorIdentity,
@@ -10,6 +9,7 @@ import {
 } from '@dkg-mini/shared';
 import { deriveSwmIdentityKeypairsFromSeed } from '@dkg-mini/shared/crypto';
 import { z } from 'zod';
+import { buildSignedInviteCard, verifyAndStoreRemoteAssertion } from './auth-assertion.js';
 import { RECOVERY_BACKUP_PENDING_PREFIX, type DaemonStore } from './db.js';
 import type { LocalSecretVault } from './vault.js';
 
@@ -156,11 +156,13 @@ const RemoteKeyAccountSchema = z.object({
 const RemoteKeyRegisterResponseSchema = z.object({
   registered: z.boolean().default(true),
   account: RemoteKeyAccountSchema,
+  loginAssertion: z.string().min(32).max(2048).optional(),
 });
 
 const RemoteKeyLoginResponseSchema = z.object({
   verified: z.literal(true),
   account: RemoteKeyAccountSchema,
+  loginAssertion: z.string().min(32).max(2048).optional(),
 });
 
 /** Generate a 12-word recovery phrase with 96 bits of uniform entropy. */
@@ -353,11 +355,33 @@ export class KeyAuthService {
     return parsed.data;
   }
 
-  private persistKeySession(
+  private async verifyAndPersistKeySession(
     account: z.infer<typeof RemoteKeyAccountSchema>,
     publicKeyHex: string,
+    loginAssertion?: string,
     swmKeys?: ReturnType<typeof deriveSwmKeysFromPhrase>,
-  ): { session: AuthSessionState; self: ActorIdentity; inviteCard: string } {
+  ): Promise<{ session: AuthSessionState; self: ActorIdentity; inviteCard: string }> {
+    if (account.publicKey && account.publicKey.toLowerCase() !== publicKeyHex.toLowerCase()) {
+      throw new KeyAuthError(
+        502,
+        'Auth service returned a mismatched account public key',
+        'AUTH_KEY_MISMATCH',
+      );
+    }
+
+    const assertionCheck = await verifyAndStoreRemoteAssertion({
+      store: this.store,
+      authServiceUrl: this.authServiceUrl,
+      fetchFn: this.fetchFn,
+      loginAssertion,
+      expectedActorId: account.actorId,
+      expectedHandle: account.handle,
+      expectedPublicKeyHex: publicKeyHex,
+    });
+    if (!assertionCheck.ok) {
+      throw new KeyAuthError(502, assertionCheck.message, assertionCheck.code);
+    }
+
     const resolvedPublicKey = (account.publicKey ?? publicKeyHex).toLowerCase();
     const resolvedEmail =
       typeof account.email === 'string' && account.email ? account.email : undefined;
@@ -387,7 +411,7 @@ export class KeyAuthService {
     return {
       session,
       self,
-      inviteCard: encodeInviteCard(self),
+      inviteCard: buildSignedInviteCard(this.store, self, { loginAssertion }),
     };
   }
 
@@ -577,9 +601,10 @@ export class KeyAuthService {
       regResult = await registerWith(1);
     }
 
-    const { session, self, inviteCard } = this.persistKeySession(
+    const { session, self, inviteCard } = await this.verifyAndPersistKeySession(
       regResult.account,
       publicKeyHex,
+      regResult.loginAssertion,
       deriveSwmKeysFromPhrase(recoveryPhrase),
     );
 
@@ -622,9 +647,10 @@ export class KeyAuthService {
       RemoteKeyLoginResponseSchema,
     );
 
-    const { session, self, inviteCard } = this.persistKeySession(
+    const { session, self, inviteCard } = await this.verifyAndPersistKeySession(
       loginResult.account,
       publicKeyHex,
+      loginResult.loginAssertion,
       deriveSwmKeysFromPhrase(input.recoveryPhrase),
     );
 

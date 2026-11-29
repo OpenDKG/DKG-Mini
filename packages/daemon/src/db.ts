@@ -80,10 +80,12 @@ import {
 import {
   generateSwmEncryptionKeypair,
   generateSwmSigningKeypair,
+  verifyInviteCardSignature,
   type SwmEncryptionKeypair,
   type SwmKeypair,
   type SwmSigningKeypair,
 } from '@dkg-mini/shared/crypto';
+import { verifyInviteCardAssertionIfPinned } from './auth-assertion.js';
 import type { DaemonConfig } from './config.js';
 import { LocalSecretVault } from './vault.js';
 
@@ -1776,6 +1778,11 @@ export class DaemonStore {
       return this.importRawDkgId(trimmedInput, options);
     }
     const payload = decodeInviteCard(uriOrDkgId);
+    const sigCheck = verifyInviteCardSignature(payload);
+    if (sigCheck.status === 'invalid') {
+      throw new Error(sigCheck.reason ?? 'Invalid invite card signature');
+    }
+    verifyInviteCardAssertionIfPinned(payload);
     const existing = this.getActorById(payload.actorId);
     if (existing && existing.trustLevel === 'self') {
       return existing;

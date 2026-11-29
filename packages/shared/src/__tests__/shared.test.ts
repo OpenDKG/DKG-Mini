@@ -15,7 +15,10 @@ import {
   encryptSwmPacketV2,
   encryptSwmPayload,
   sealTeamKeyForPeer,
+  signInviteCard,
   unsealTeamKeyFromPeer,
+  verifyInviteCardSignature,
+  verifyLoginAssertion,
   verifySwmPacketV2Signature,
 } from '../crypto.js';
 import {
@@ -375,5 +378,77 @@ describe('@dkg-mini/shared bounded array caps (#28)', () => {
         checklist: tooManyChecklist,
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('@dkg-mini/shared signed invite cards and login assertions (#40)', () => {
+  it('signs and verifies Ed25519 invite cards while preserving legacy unsigned fallback', () => {
+    const { signing, encryption } = deriveSwmIdentityKeypairsFromSeed(new Uint8Array(32).fill(0x2a));
+    const actor: ActorIdentity = {
+      actorId: 'dkgm_u_signed123456',
+      kind: 'human',
+      handle: '@signed_user',
+      displayName: 'Signed User',
+      swmPublicKey: signing.publicKeyB64,
+      swmEncPublicKey: encryption.publicKeyB64,
+      capabilities: ['chat'],
+      trustLevel: 'self',
+      autoAcceptHandoffs: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const legacyCard = encodeInviteCard(actor);
+    expect(verifyInviteCardSignature(decodeInviteCard(legacyCard))).toEqual({ status: 'unsigned' });
+
+    const signedCard = signInviteCard(actor, signing.privateKeyPkcs8B64);
+    const decodedSigned = decodeInviteCard(signedCard);
+    expect(decodedSigned.sig).toBeTruthy();
+    expect(verifyInviteCardSignature(decodedSigned)).toEqual({ status: 'verified' });
+
+    expect(
+      verifyInviteCardSignature({
+        ...decodedSigned,
+        handle: '@attacker',
+      }).status,
+    ).toBe('invalid');
+  });
+
+  it('verifies Ed25519 login assertions and rejects tampered, expired, or mismatched claims', async () => {
+    const nodeCrypto = await import('node:crypto');
+    const { privateKey, publicKey } = nodeCrypto.generateKeyPairSync('ed25519');
+    const spki = publicKey.export({ format: 'der', type: 'spki' });
+    const pubHex = spki.subarray(spki.length - 32).toString('hex');
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const payloadObj = {
+      v: 1,
+      iss: 'auth.opendkg.org',
+      sub: 'dkgm_u_assert123456',
+      handle: '@asserted',
+      publicKey: 'a'.repeat(64),
+      emailVerified: true,
+      iat: nowSec,
+      exp: nowSec + 600,
+      jti: 'jti_12345678',
+    };
+    const payloadPart = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sigPart = nodeCrypto.sign(null, Buffer.from(payloadPart, 'utf8'), privateKey).toString('base64url');
+    const token = `${payloadPart}.${sigPart}`;
+
+    const ok = verifyLoginAssertion(token, pubHex, {
+      nowSec,
+      expectedActorId: 'dkgm_u_assert123456',
+      expectedHandle: '@asserted',
+      expectedPublicKeyHex: 'a'.repeat(64),
+    });
+    expect(ok.valid).toBe(true);
+
+    expect(verifyLoginAssertion(token, pubHex, { nowSec: nowSec + 1000 }).valid).toBe(false);
+    expect(verifyLoginAssertion(token, pubHex, { expectedActorId: 'dkgm_u_other123' }).valid).toBe(false);
+    const tamperedPayload = Buffer.from(
+      JSON.stringify({ ...payloadObj, handle: '@evil' }),
+      'utf8',
+    ).toString('base64url');
+    expect(verifyLoginAssertion(`${tamperedPayload}.${sigPart}`, pubHex).valid).toBe(false);
   });
 });

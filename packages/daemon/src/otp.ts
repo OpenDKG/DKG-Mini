@@ -2,7 +2,6 @@
 import crypto from 'node:crypto';
 import {
   OtpRequestResponseSchema,
-  encodeInviteCard,
   generateActorId,
   normalizeHandle,
   validateHandle,
@@ -12,6 +11,7 @@ import {
   type OtpRequestResponse,
 } from '@dkg-mini/shared';
 import { z } from 'zod';
+import { buildSignedInviteCard, verifyAndStoreRemoteAssertion } from './auth-assertion.js';
 import { deriveHandleFromEmail, type DaemonStore } from './db.js';
 
 export const RequestOtpSchema = z.object({
@@ -77,6 +77,7 @@ const RemoteVerifyResponseSchema = z.object({
   verified: z.literal(true),
   isNewAccount: z.boolean().default(false),
   account: RemoteAccountSchema,
+  loginAssertion: z.string().min(32).max(2048).optional(),
 });
 
 const RemoteHandleCheckSchema = z.object({
@@ -310,7 +311,7 @@ export class OtpService {
       isNewAccount,
       session,
       self,
-      inviteCard: encodeInviteCard(self),
+      inviteCard: buildSignedInviteCard(this.store, self, { loginAssertion: '' }),
     };
   }
 
@@ -417,6 +418,18 @@ export class OtpService {
       );
     }
 
+    const assertionCheck = await verifyAndStoreRemoteAssertion({
+      store: this.store,
+      authServiceUrl: this.authServiceUrl,
+      fetchFn: this.fetchFn,
+      loginAssertion: parsed.data.loginAssertion,
+      expectedActorId: parsed.data.account.actorId,
+      expectedHandle: parsed.data.account.handle,
+    });
+    if (!assertionCheck.ok) {
+      throw new OtpError(502, assertionCheck.message, assertionCheck.code);
+    }
+
     const session = this.store.syncVerifiedRemoteAccount(parsed.data.account);
     const self = this.store.getSelfIdentity();
     this.emitSessionEvents(session, self);
@@ -426,7 +439,9 @@ export class OtpService {
       isNewAccount: parsed.data.isNewAccount,
       session,
       self,
-      inviteCard: encodeInviteCard(self),
+      inviteCard: buildSignedInviteCard(this.store, self, {
+        loginAssertion: parsed.data.loginAssertion ?? '',
+      }),
     };
   }
 

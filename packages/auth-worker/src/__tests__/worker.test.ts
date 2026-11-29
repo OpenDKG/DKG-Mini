@@ -744,4 +744,113 @@ describe('@dkg-mini/auth-worker', () => {
     expect(unknownLoginRes.status).toBe(404);
     expect(await unknownLoginRes.json()).toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
   });
+
+  it('publishes Ed25519 verification key and attaches signed loginAssertion when AUTH_ASSERTION_SEED is set (#40)', async () => {
+    const db = new SqliteD1();
+    const assertionSeed = '11'.repeat(32);
+
+    const unconfiguredRes = await handleRequest(makeRequest('/.well-known/auth-public-key'), { DB: db });
+    expect(unconfiguredRes.status).toBe(503);
+
+    const env: AuthWorkerEnv = {
+      DB: db,
+      DEV_RETURN_OTP: '1',
+      AUTH_ASSERTION_SEED: assertionSeed,
+    };
+
+    const keyInfoRes = await handleRequest(makeRequest('/.well-known/auth-public-key'), env);
+    expect(keyInfoRes.status).toBe(200);
+    const keyInfo = (await keyInfoRes.json()) as {
+      algorithm: string;
+      issuer: string;
+      publicKey: string;
+      publicKeyBase64Url: string;
+    };
+    expect(keyInfo.algorithm).toBe('Ed25519');
+    expect(keyInfo.issuer).toBe('auth.opendkg.org');
+    expect(keyInfo.publicKey).toMatch(/^[0-9a-f]{64}$/);
+
+    const reqRes = await handleRequest(
+      makeRequest('/v1/otp/request', {
+        method: 'POST',
+        body: { email: 'signed@opendkg.org', desiredHandle: '@signed_otp' },
+      }),
+      env,
+    );
+    const reqJson = (await reqRes.json()) as { challengeId: string; devCode: string };
+    const verifyRes = await handleRequest(
+      makeRequest('/v1/otp/verify', {
+        method: 'POST',
+        body: { challengeId: reqJson.challengeId, code: reqJson.devCode },
+      }),
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as {
+      verified: boolean;
+      account: { actorId: string; handle: string; emailVerified: boolean };
+      loginAssertion?: string;
+    };
+    expect(verifyJson.loginAssertion).toBeTruthy();
+
+    const verifyPayloadSignature = async (token: string, rawPubHex: string) => {
+      const [payloadPart, sigPart] = token.split('.');
+      expect(payloadPart).toBeTruthy();
+      expect(sigPart).toBeTruthy();
+      const pubBytes = Uint8Array.from(rawPubHex.match(/../g)!.map((h) => parseInt(h, 16)));
+      const b64 = sigPart!.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(sigPart!.length / 4) * 4, '=');
+      const sigBytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const importedKey = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+      const valid = await crypto.subtle.verify(
+        'Ed25519',
+        importedKey,
+        sigBytes,
+        new TextEncoder().encode(payloadPart!),
+      );
+      expect(valid).toBe(true);
+      const payloadJson = b64urlDecodeJson(payloadPart!);
+      return payloadJson;
+    };
+    const b64urlDecodeJson = (part: string) => {
+      const padded = part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '=');
+      return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(padded), (c) => c.charCodeAt(0)))) as Record<
+        string,
+        unknown
+      >;
+    };
+
+    const otpClaims = await verifyPayloadSignature(verifyJson.loginAssertion!, keyInfo.publicKey);
+    expect(otpClaims.iss).toBe('auth.opendkg.org');
+    expect(otpClaims.sub).toBe(verifyJson.account.actorId);
+    expect(otpClaims.handle).toBe('@signed_otp');
+    expect(otpClaims.emailVerified).toBe(true);
+    expect(Number(otpClaims.exp)).toBeGreaterThan(Number(otpClaims.iat));
+
+    const kp = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
+    const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+    const pubHex = Array.from(rawPub, (b) => b.toString(16).padStart(2, '0')).join('');
+    const ch = (await (
+      await handleRequest(
+        makeRequest('/v1/key/challenge', { method: 'POST', body: { purpose: 'register', publicKey: pubHex } }),
+        env,
+      )
+    ).json()) as { challengeId: string; nonce: string };
+    const regMsg = `opendkg-auth:v1:register:${ch.challengeId}:${ch.nonce}:@key_asserted:${pubHex}`;
+    const sigBuf = await crypto.subtle.sign('Ed25519', kp.privateKey, new TextEncoder().encode(regMsg));
+    const sigHex = Array.from(new Uint8Array(sigBuf), (b) => b.toString(16).padStart(2, '0')).join('');
+    const regRes = await handleRequest(
+      makeRequest('/v1/key/register', {
+        method: 'POST',
+        body: { challengeId: ch.challengeId, publicKey: pubHex, handle: '@key_asserted', signature: sigHex },
+      }),
+      env,
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = (await regRes.json()) as { account: { actorId: string }; loginAssertion?: string };
+    expect(regJson.loginAssertion).toBeTruthy();
+    const keyClaims = await verifyPayloadSignature(regJson.loginAssertion!, keyInfo.publicKey);
+    expect(keyClaims.sub).toBe(regJson.account.actorId);
+    expect(keyClaims.handle).toBe('@key_asserted');
+    expect(keyClaims.publicKey).toBe(pubHex);
+  });
 });

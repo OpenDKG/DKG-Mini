@@ -14,6 +14,12 @@ import {
   verify as edVerify,
 } from 'node:crypto';
 import { z } from 'zod';
+import {
+  canonicalInviteCardSigningInput,
+  encodeInviteCard,
+  type ActorIdentity,
+  type ActorInviteCardPayload,
+} from './identity.js';
 import { ActorKindSchema, WorkspaceItemSchema, WorkspaceModeSchema } from './schema.js';
 
 /** Known public default/example passphrases that must never be used as SWM keys (#3). */
@@ -526,4 +532,186 @@ export function decryptSwmPayload(envelope: EncryptedEnvelope, teamPassphrase: s
     decipher.final(),
   ]);
   return decrypted.toString('utf8');
+}
+
+export const LoginAssertionPayloadSchema = z.object({
+  v: z.literal(1),
+  iss: z.string().min(1),
+  sub: z.string().min(6),
+  handle: z.string().min(3),
+  publicKey: z.string().min(64).max(64).optional(),
+  emailVerified: z.boolean().optional(),
+  iat: z.number().int(),
+  exp: z.number().int(),
+  jti: z.string().min(8),
+});
+export type LoginAssertionPayload = z.infer<typeof LoginAssertionPayloadSchema>;
+
+function buildUnsignedInviteCardPayload(
+  actor: ActorIdentity,
+  loginAssertion?: string,
+): Omit<ActorInviteCardPayload, 'sig'> {
+  return {
+    v: 1,
+    actorId: actor.actorId,
+    kind: actor.kind,
+    handle: actor.handle,
+    displayName: actor.displayName,
+    ...(actor.email ? { email: actor.email } : {}),
+    ...(actor.emailVerified !== undefined ? { emailVerified: actor.emailVerified } : {}),
+    ...(actor.agentRuntime ? { agentRuntime: actor.agentRuntime } : {}),
+    ...(actor.dkgPeerId ? { dkgPeerId: actor.dkgPeerId } : {}),
+    ...(actor.swmPublicKey ? { swmPublicKey: actor.swmPublicKey } : {}),
+    ...(actor.swmEncPublicKey ? { swmEncPublicKey: actor.swmEncPublicKey } : {}),
+    capabilities: actor.capabilities,
+    ...(loginAssertion ? { loginAssertion } : {}),
+  };
+}
+
+export function signInviteCard(
+  actor: ActorIdentity,
+  signingKeyPkcs8B64: string,
+  opts?: { loginAssertion?: string },
+): string {
+  const loginAssertion = opts?.loginAssertion;
+  const payload = buildUnsignedInviteCardPayload(actor, loginAssertion);
+  const signingInput = canonicalInviteCardSigningInput(payload);
+  const privateKey = createPrivateKey({
+    key: decodePrivateKeyPkcs8B64(signingKeyPkcs8B64),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const sig = edSign(null, Buffer.from(signingInput, 'utf8'), privateKey).toString('base64url');
+  return encodeInviteCard(actor, {
+    sig,
+    ...(loginAssertion ? { loginAssertion } : {}),
+  });
+}
+
+export function verifyInviteCardSignature(
+  payload: ActorInviteCardPayload,
+): { status: 'verified' | 'unsigned' | 'invalid'; reason?: string } {
+  if (!payload.sig) {
+    return { status: 'unsigned' };
+  }
+  if (!payload.swmPublicKey) {
+    return { status: 'invalid', reason: 'Signed invite card is missing swmPublicKey' };
+  }
+
+  const sigBytes = Buffer.from(payload.sig, 'base64url');
+  if (sigBytes.length !== 64) {
+    return { status: 'invalid', reason: 'Invalid Ed25519 invite card signature length' };
+  }
+
+  try {
+    const publicKey = ed25519PublicKeyFromRawB64(payload.swmPublicKey);
+    const { sig: _sig, ...unsigned } = payload;
+    const signingInput = canonicalInviteCardSigningInput(unsigned);
+    const ok = edVerify(null, Buffer.from(signingInput, 'utf8'), publicKey, sigBytes);
+    return ok
+      ? { status: 'verified' }
+      : { status: 'invalid', reason: 'Invalid Ed25519 invite card signature' };
+  } catch (err) {
+    return {
+      status: 'invalid',
+      reason: err instanceof Error ? err.message : 'Invalid Ed25519 invite card signature',
+    };
+  }
+}
+
+function decodeAuthPublicKey(authPublicKey: string): Buffer {
+  const trimmed = authPublicKey.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  const raw = Buffer.from(trimmed, 'base64url');
+  if (raw.length !== 32) {
+    throw new Error('Auth public key must be 32 raw bytes');
+  }
+  return raw;
+}
+
+export function verifyLoginAssertion(
+  token: string,
+  authPublicKey: string,
+  opts?: {
+    nowSec?: number;
+    expectedActorId?: string;
+    expectedHandle?: string;
+    expectedPublicKeyHex?: string;
+  },
+): { valid: true; payload: LoginAssertionPayload } | { valid: false; reason: string } {
+  const parts = token.trim().split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { valid: false, reason: 'Invalid login assertion format' };
+  }
+  const [payloadPartEncoded, sigPartEncoded] = parts;
+
+  let payloadPart: string;
+  try {
+    payloadPart = Buffer.from(payloadPartEncoded, 'base64url').toString('utf8');
+  } catch {
+    return { valid: false, reason: 'Invalid login assertion payload encoding' };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(payloadPart);
+  } catch {
+    return { valid: false, reason: 'Invalid login assertion payload JSON' };
+  }
+
+  const parsed = LoginAssertionPayloadSchema.safeParse(parsedJson);
+  if (!parsed.success) {
+    return { valid: false, reason: 'Invalid login assertion payload' };
+  }
+  const payload = parsed.data;
+
+  const sigBytes = Buffer.from(sigPartEncoded, 'base64url');
+  if (sigBytes.length !== 64) {
+    return { valid: false, reason: 'Invalid login assertion signature length' };
+  }
+
+  let publicKey: ReturnType<typeof createPublicKey>;
+  try {
+    publicKey = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, decodeAuthPublicKey(authPublicKey)]),
+      format: 'der',
+      type: 'spki',
+    });
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : 'Invalid auth public key',
+    };
+  }
+
+  const verified = edVerify(null, Buffer.from(payloadPartEncoded, 'utf8'), publicKey, sigBytes);
+  if (!verified) {
+    return { valid: false, reason: 'Login assertion signature verification failed' };
+  }
+
+  const nowSec = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  if (payload.exp <= nowSec - 30) {
+    return { valid: false, reason: 'Login assertion expired' };
+  }
+  if (payload.iat > nowSec + 60) {
+    return { valid: false, reason: 'Login assertion issued in the future' };
+  }
+  if (opts?.expectedActorId && payload.sub !== opts.expectedActorId) {
+    return { valid: false, reason: 'Login assertion actor mismatch' };
+  }
+  if (opts?.expectedHandle && payload.handle.toLowerCase() !== opts.expectedHandle.trim().toLowerCase()) {
+    return { valid: false, reason: 'Login assertion handle mismatch' };
+  }
+  if (opts?.expectedPublicKeyHex) {
+    if (
+      !payload.publicKey ||
+      payload.publicKey.toLowerCase() !== opts.expectedPublicKeyHex.trim().toLowerCase()
+    ) {
+      return { valid: false, reason: 'Login assertion public key mismatch' };
+    }
+  }
+
+  return { valid: true, payload };
 }

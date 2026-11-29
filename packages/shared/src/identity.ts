@@ -51,8 +51,33 @@ export const ActorInviteCardPayloadSchema = z.object({
   /** Base64url-encoded 32-byte X25519 public key used to seal rotated team keys. */
   swmEncPublicKey: z.string().min(32).optional(),
   capabilities: z.array(z.string()).default([]),
+  sig: z.string().min(64).max(160).optional(),
+  loginAssertion: z.string().min(32).max(2048).optional(),
 });
 export type ActorInviteCardPayload = z.infer<typeof ActorInviteCardPayloadSchema>;
+
+export function canonicalInviteCardSigningInput(
+  payload: Omit<ActorInviteCardPayload, 'sig'>,
+): string {
+  return (
+    'dkg-mini-invite-v1\n' +
+    JSON.stringify({
+      v: payload.v,
+      actorId: payload.actorId,
+      kind: payload.kind,
+      handle: payload.handle,
+      displayName: payload.displayName,
+      email: payload.email ?? null,
+      emailVerified: payload.emailVerified ?? null,
+      agentRuntime: payload.agentRuntime ?? null,
+      dkgPeerId: payload.dkgPeerId ?? null,
+      swmPublicKey: payload.swmPublicKey ?? null,
+      swmEncPublicKey: payload.swmEncPublicKey ?? null,
+      capabilities: payload.capabilities ?? [],
+      loginAssertion: payload.loginAssertion ?? null,
+    })
+  );
+}
 
 export function normalizeHandle(raw: string, kind: ActorKind = 'human'): string {
   const trimmed = raw.trim().toLowerCase().replace(/\s+/g, '-');
@@ -112,7 +137,10 @@ function fromBase64Url(encoded: string): string {
 
 export const INVITE_CARD_PREFIX = 'dkgmini://actor/';
 
-export function encodeInviteCard(actor: ActorIdentity): string {
+export function encodeInviteCard(
+  actor: ActorIdentity,
+  opts?: { sig?: string; loginAssertion?: string },
+): string {
   const payload: ActorInviteCardPayload = {
     v: 1,
     actorId: actor.actorId,
@@ -126,6 +154,8 @@ export function encodeInviteCard(actor: ActorIdentity): string {
     ...(actor.swmPublicKey ? { swmPublicKey: actor.swmPublicKey } : {}),
     ...(actor.swmEncPublicKey ? { swmEncPublicKey: actor.swmEncPublicKey } : {}),
     capabilities: actor.capabilities,
+    ...(opts?.sig ? { sig: opts.sig } : {}),
+    ...(opts?.loginAssertion ? { loginAssertion: opts.loginAssertion } : {}),
   };
   return `${INVITE_CARD_PREFIX}${toBase64Url(JSON.stringify(payload))}`;
 }

@@ -62,6 +62,8 @@ export interface AuthWorkerEnv {
    * rate-limit identifiers. Required unless the request resolves to `local_dev`.
    */
   AUTH_PEPPER?: string;
+  /** Optional 64-char hex Ed25519 seed used to sign short-lived loginAssertion tokens (#40). */
+  AUTH_ASSERTION_SEED?: string;
   /** Maximum real verification emails per 24 hours, across all users. */
   MAIL_DAILY_CAP?: string;
 }
@@ -420,6 +422,97 @@ async function verifyEd25519Signature(
   } catch {
     return false;
   }
+}
+
+const ED25519_PKCS8_PREFIX_HEX = '302e020100300506032b657004220420';
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(encoded: string): Uint8Array {
+  const padded = encoded
+    .replace(/-/g, '+')
+    .replace(/_/g, '/')
+    .padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+async function importEd25519AssertionKey(
+  seedHex: string,
+): Promise<{ signingKey: CryptoKey; publicKeyHex: string; publicKeyBase64Url: string } | null> {
+  const seed: Uint8Array | null = hexToBytes(seedHex.trim().toLowerCase(), 32);
+  const prefix: Uint8Array | null = hexToBytes(ED25519_PKCS8_PREFIX_HEX, 16);
+  if (!seed || seed.length !== 32 || !prefix || prefix.length !== 16) return null;
+
+  const pkcs8 = new Uint8Array(prefix.length + seed.length);
+  pkcs8.set(prefix, 0);
+  pkcs8.set(seed, prefix.length);
+
+  let signingKey: CryptoKey;
+  try {
+    signingKey = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
+  } catch {
+    return null;
+  }
+
+  const jwk = (await crypto.subtle.exportKey('jwk', signingKey)) as JsonWebKey;
+  if (!jwk.x) return null;
+  const publicKeyHex = bytesToHex(fromBase64Url(jwk.x));
+  return { signingKey, publicKeyHex, publicKeyBase64Url: jwk.x };
+}
+
+async function issueLoginAssertion(
+  env: AuthWorkerEnv,
+  claims: { sub: string; handle: string; publicKey?: string; emailVerified?: boolean; ttlSeconds?: number },
+): Promise<string | undefined> {
+  if (!env.AUTH_ASSERTION_SEED?.trim()) return undefined;
+  const imported = await importEd25519AssertionKey(env.AUTH_ASSERTION_SEED);
+  if (!imported) return undefined;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ttl = claims.ttlSeconds ?? 900;
+  const payload = {
+    v: 1,
+    iss: 'auth.opendkg.org',
+    sub: claims.sub,
+    handle: claims.handle,
+    ...(claims.publicKey ? { publicKey: claims.publicKey } : {}),
+    ...(claims.emailVerified !== undefined ? { emailVerified: claims.emailVerified } : {}),
+    iat: nowSec,
+    exp: nowSec + ttl,
+    jti: randomHex(12),
+  };
+
+  const encoder = new TextEncoder();
+  const payloadPart = toBase64Url(encoder.encode(JSON.stringify(payload)));
+  const sigBuf = await crypto.subtle.sign('Ed25519', imported.signingKey, encoder.encode(payloadPart));
+  const sigPart = toBase64Url(new Uint8Array(sigBuf));
+  return `${payloadPart}.${sigPart}`;
+}
+
+async function handleGetAuthPublicKey(env: AuthWorkerEnv): Promise<Response> {
+  if (!env.AUTH_ASSERTION_SEED?.trim()) {
+    return errorResponse(503, 'Auth assertion signing key is not configured', 'SIGNING_KEY_NOT_CONFIGURED');
+  }
+  const imported = await importEd25519AssertionKey(env.AUTH_ASSERTION_SEED);
+  if (!imported) {
+    return errorResponse(503, 'Auth assertion signing key is not configured', 'SIGNING_KEY_NOT_CONFIGURED');
+  }
+  return jsonResponse(
+    {
+      algorithm: 'Ed25519',
+      issuer: 'auth.opendkg.org',
+      publicKey: imported.publicKeyHex,
+      publicKeyBase64Url: imported.publicKeyBase64Url,
+    },
+    200,
+  );
 }
 
 /** Only `cf-connecting-ip` is set by Cloudflare itself; other forwarding headers are client input. */
@@ -998,6 +1091,12 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
       .bind(nowIso, nextDisplayName, existing.email_normalized)
       .run();
 
+    const loginAssertion = await issueLoginAssertion(env, {
+      sub: existing.actor_id,
+      handle: existing.handle,
+      emailVerified: existing.email_verified === 1,
+    });
+
     return jsonResponse(
       {
         verified: true,
@@ -1007,6 +1106,7 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
           displayName: nextDisplayName,
           lastLoginAt: nowIso,
         },
+        ...(loginAssertion ? { loginAssertion } : {}),
       },
       200
     );
@@ -1110,11 +1210,18 @@ async function handleOtpVerify(request: Request, env: AuthWorkerEnv): Promise<Re
     lastLoginAt: nowIso,
   };
 
+  const loginAssertion = await issueLoginAssertion(env, {
+    sub: account.actorId,
+    handle: account.handle,
+    emailVerified: true,
+  });
+
   return jsonResponse(
     {
       verified: true,
       isNewAccount: true,
       account,
+      ...(loginAssertion ? { loginAssertion } : {}),
     },
     200
   );
@@ -1293,10 +1400,16 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     await env.DB.prepare('UPDATE key_accounts SET last_login_at = ? WHERE public_key = ?')
       .bind(nowIso, publicKey)
       .run();
+    const loginAssertion = await issueLoginAssertion(env, {
+      sub: existing.actor_id,
+      handle: existing.handle,
+      publicKey: existing.public_key,
+    });
     return jsonResponse(
       {
         registered: false,
         account: rowToKeyAccount(existing, nowIso),
+        ...(loginAssertion ? { loginAssertion } : {}),
       },
       200
     );
@@ -1358,7 +1471,20 @@ async function handleKeyRegister(request: Request, env: AuthWorkerEnv): Promise<
     lastLoginAt: nowIso,
   };
 
-  return jsonResponse({ registered: true, account }, 201);
+  const loginAssertion = await issueLoginAssertion(env, {
+    sub: account.actorId,
+    handle: account.handle,
+    publicKey: account.publicKey,
+  });
+
+  return jsonResponse(
+    {
+      registered: true,
+      account,
+      ...(loginAssertion ? { loginAssertion } : {}),
+    },
+    201,
+  );
 }
 
 async function handleKeyLogin(request: Request, env: AuthWorkerEnv): Promise<Response> {
@@ -1402,10 +1528,17 @@ async function handleKeyLogin(request: Request, env: AuthWorkerEnv): Promise<Res
     .bind(nowIso, publicKey)
     .run();
 
+  const loginAssertion = await issueLoginAssertion(env, {
+    sub: existing.actor_id,
+    handle: existing.handle,
+    publicKey: existing.public_key,
+  });
+
   return jsonResponse(
     {
       verified: true,
       account: rowToKeyAccount(existing, nowIso),
+      ...(loginAssertion ? { loginAssertion } : {}),
     },
     200
   );
@@ -1443,6 +1576,13 @@ export async function handleRequest(
         return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
       }
       return await handleCheckHandle(url, env);
+    }
+
+    if (path === '/.well-known/auth-public-key' || path === '/v1/auth-key') {
+      if (request.method !== 'GET') {
+        return errorResponse(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+      }
+      return await handleGetAuthPublicKey(env);
     }
 
     if (path === '/v1/key/challenge') {

@@ -24,7 +24,6 @@ import {
   UpdateTeamRequestSchema,
   WorkspaceItemSchema,
   WorkspaceModeSchema,
-  encodeInviteCard,
   type CreateItemRequest,
   type DaemonWsEvent,
   type GuardScanResult,
@@ -38,6 +37,7 @@ import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
+import { AUTH_LOGIN_ASSERTION_SETTING, buildSignedInviteCard } from './auth-assertion.js';
 import {
   AccessDeniedError,
   OriginPolicy,
@@ -1016,7 +1016,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 201, {
           session,
           self,
-          inviteCard: encodeInviteCard(self),
+          inviteCard: buildSignedInviteCard(store, self),
         });
         return;
       }
@@ -1129,13 +1129,14 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           session,
           self,
-          inviteCard: encodeInviteCard(self),
+          inviteCard: buildSignedInviteCard(store, self),
         });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/auth/logout') {
         const session = store.logoutSession();
+        store.setSetting(AUTH_LOGIN_ASSERTION_SETTING, '');
         broadcast({
           type: 'auth_session_changed',
           authenticated: false,
@@ -1608,7 +1609,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           self,
           agents,
-          inviteCard: encodeInviteCard(self),
+          inviteCard: buildSignedInviteCard(store, self),
         });
         return;
       }
@@ -1623,7 +1624,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           self,
           agents,
-          inviteCard: encodeInviteCard(self),
+          inviteCard: buildSignedInviteCard(store, self),
         });
         return;
       }
@@ -1654,7 +1655,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         broadcast({ type: 'identity_updated', self: store.getSelfIdentity() });
         sendJson(res, 201, {
           agent,
-          inviteCard: encodeInviteCard(agent),
+          inviteCard: buildSignedInviteCard(store, agent),
         });
         return;
       }
@@ -1701,7 +1702,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         }
         sendJson(res, 201, {
           contact,
-          inviteCard: encodeInviteCard(contact),
+          inviteCard: buildSignedInviteCard(store, contact),
         });
         return;
       }
