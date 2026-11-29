@@ -484,7 +484,7 @@ export function SecurityGuardCard({
 
   return (
     <div
-      className="rounded-2xl p-3"
+      className="min-w-0 overflow-hidden rounded-2xl p-3"
       style={{
         background: '#17181f',
         border: '1px solid rgba(255, 255, 255, 0.08)',
@@ -566,7 +566,7 @@ export function SecurityGuardCard({
             </button>
           </div>
           {installErrorText && (
-            <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+            <p className="font-mono-axiom mt-1.5 min-w-0 break-all rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
               {installErrorText}
             </p>
           )}
@@ -592,9 +592,9 @@ export function SecurityGuardCard({
                   </span>
                 ) : null}
               </p>
-              <p className="font-mono-axiom mt-0.5 text-[9px] text-slate-400">{rulesetSummary}</p>
+              <p className="font-mono-axiom mt-0.5 min-w-0 break-words text-[9px] text-slate-400">{rulesetSummary}</p>
               {!uma.umanitekRuntimeReady && (
-                <p className="font-mono-axiom mt-1 text-[9px] leading-snug text-amber-300">
+                <p className="font-mono-axiom mt-1 min-w-0 break-words text-[9px] leading-snug text-amber-300">
                   Installed, but the live shim health probe has not succeeded yet — DKG Mini local
                   rules keep enforcing until it recovers. Try Repair.
                 </p>
@@ -612,12 +612,12 @@ export function SecurityGuardCard({
             </button>
           </div>
           {syncMessage && (
-            <p className="font-mono-axiom mt-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 text-[10px] text-emerald-300">
+            <p className="font-mono-axiom mt-1.5 min-w-0 break-words rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 text-[10px] text-emerald-300">
               {syncMessage}
             </p>
           )}
           {syncError && (
-            <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+            <p className="font-mono-axiom mt-1.5 min-w-0 break-all rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
               {syncError}
             </p>
           )}
@@ -657,7 +657,7 @@ export function SecurityGuardCard({
           {activeModeMeta.hint}
         </p>
         {healthEntry && (
-          <p className="font-mono-axiom mt-1 text-[10px] text-slate-500">
+          <p className="font-mono-axiom mt-1 min-w-0 break-words text-[10px] text-slate-500">
             {healthEntry.repairing ? 'Auto-repairing in background… · ' : ''}
             {healthEntry.summary}
             {healthEntry.lastRepairResult && healthEntry.lastRepairResult !== healthEntry.summary
@@ -740,7 +740,7 @@ export function SecurityGuardCard({
         )}
 
         {error && (
-          <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+          <p className="font-mono-axiom mt-1.5 min-w-0 break-all rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
             {error}
           </p>
         )}
@@ -775,7 +775,7 @@ export function SecurityGuardCard({
             </div>
 
             {scanDegradedReason && (
-              <p className="font-mono-axiom mt-1.5 rounded-lg border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
+              <p className="font-mono-axiom mt-1.5 min-w-0 break-words rounded-lg border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
                 Umanitek Blackbox fallback
                 {scanCoverage ? ` (${scanCoverage})` : ''}: {scanDegradedReason}
               </p>
@@ -801,7 +801,7 @@ export function SecurityGuardCard({
                         {finding.severity} · {finding.category}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-slate-300">{finding.message}</p>
+                    <p className="mt-0.5 min-w-0 break-words text-slate-300">{finding.message}</p>
                     {finding.excerpt && (
                       <p className="font-mono-axiom mt-0.5 truncate text-[9px] text-slate-500">
                         {finding.excerpt}
@@ -912,7 +912,7 @@ export function SecurityGuardCard({
                         })}
                       </span>
                     </div>
-                    <p className="mt-1 text-[10px] leading-snug text-slate-300">
+                    <p className="mt-1 min-w-0 break-words text-[10px] leading-snug text-slate-300">
                       {ev.summary}
                     </p>
                   </div>

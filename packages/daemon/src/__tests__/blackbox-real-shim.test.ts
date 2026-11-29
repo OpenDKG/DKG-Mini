@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgMiniMcpServer } from '../mcp/server.js';
 import { BlackboxGuard } from '../security/blackbox.js';
+import { UmanitekBlackboxRuntime } from '../security/blackbox-runtime.js';
 
 interface PythonCmd {
   cmd: string;
@@ -280,4 +281,21 @@ describe('v1.2 real Umanitek Blackbox shim engine', () => {
       rmSync(upstream, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('resolves bundled blackbox_shim.py even when cwd is an unrelated data directory', () => {
+    const prevCwd = process.cwd();
+    const emptyCwd = tmpDir('bb-cwd');
+    const dataDir = tmpDir('bb-data');
+    try {
+      process.chdir(emptyCwd);
+      const runtime = new UmanitekBlackboxRuntime({ dataDir });
+      const paths = runtime.getPaths();
+      expect(existsSync(paths.shimPath)).toBe(true);
+      expect(paths.shimPath.endsWith('blackbox_shim.py')).toBe(true);
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(emptyCwd, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

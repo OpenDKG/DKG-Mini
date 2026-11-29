@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
+import { fileURLToPath } from 'node:url';
 
 export const UMANITEK_BLACKBOX_COMMIT = '4377c90b050f9ab861723ae0a27bfc8e7eb9ac0d';
 export const UMANITEK_BLACKBOX_VERSION = '1.7.2';
@@ -16,7 +17,27 @@ const FETCH_TIMEOUT_MS = 60_000;
 const MIN_PYTHON_MAJOR = 3;
 const MIN_PYTHON_MINOR = 10;
 
-const MODULE_DIR = typeof __dirname === 'string' ? __dirname : process.cwd();
+function collectModuleDirs(): string[] {
+  const dirs = new Set<string>();
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    if (here) dirs.add(here);
+  } catch {
+    // ignore invalid import.meta.url
+  }
+  if (typeof __dirname === 'string' && __dirname) {
+    dirs.add(__dirname);
+  }
+  const entry = process.argv[1]?.trim();
+  if (entry) {
+    try {
+      dirs.add(path.dirname(path.resolve(entry)));
+    } catch {
+      // ignore invalid argv[1]
+    }
+  }
+  return Array.from(dirs);
+}
 
 export type InstallState = 'not_installed' | 'installing' | 'ready' | 'error';
 
@@ -283,9 +304,15 @@ export class UmanitekBlackboxRuntime {
       return path.resolve(explicit);
     }
 
+    const moduleDirs = collectModuleDirs();
     const candidates = [
-      path.join(MODULE_DIR, 'blackbox_shim.py'),
-      path.resolve(MODULE_DIR, '..', 'security', 'blackbox_shim.py'),
+      ...moduleDirs.flatMap((dir) => [
+        path.join(dir, 'blackbox_shim.py'),
+        path.join(dir, 'security', 'blackbox_shim.py'),
+        path.resolve(dir, '..', 'security', 'blackbox_shim.py'),
+        path.resolve(dir, '..', '..', 'src', 'security', 'blackbox_shim.py'),
+      ]),
+      path.resolve(process.cwd(), 'dist', 'blackbox_shim.py'),
       path.resolve(process.cwd(), 'dist', 'security', 'blackbox_shim.py'),
       path.resolve(process.cwd(), 'src', 'security', 'blackbox_shim.py'),
       path.resolve(process.cwd(), 'packages', 'daemon', 'src', 'security', 'blackbox_shim.py'),
