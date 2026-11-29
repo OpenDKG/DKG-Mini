@@ -67,6 +67,13 @@ import {
 export { DkgRequestError } from './errors.js';
 export * from './rdf.js';
 
+function isWmLifecycleLocked(status: number, body: Record<string, unknown>): boolean {
+  return (
+    (status === 400 || status === 409) &&
+    (body.code === 'KA_ASSERTION_ALREADY_FINALIZED' || body.code === 'KA_WM_LIFECYCLE_REQUIRED')
+  );
+}
+
 export function mapModeToSubGraph(mode: WorkspaceMode): SwmSubGraph {
   switch (mode) {
     case 'message':
@@ -1010,7 +1017,8 @@ export class DkgBridge {
   private async sendWm(item: WorkspaceItem): Promise<void> {
     const name = this.wmAssetName(item.id);
     const quads = buildWorkspaceItemQuads(item);
-    const body = JSON.stringify({ name, contextGraphId: this.getContextGraphId(), quads });
+    const cg = this.getContextGraphId();
+    const body = JSON.stringify({ name, contextGraphId: cg, quads });
     const create = () =>
       this.request(
         '/api/knowledge-assets',
@@ -1019,19 +1027,42 @@ export class DkgBridge {
       );
     let res = await create();
     let parsed = (await this.readJson(res)) ?? {};
-    if ((res.status === 400 || res.status === 409) && parsed.code === 'KA_ASSERTION_ALREADY_FINALIZED') {
-      // The mirror of an earlier version is sealed: discard that unpublished draft, then rewrite.
+    if (isWmLifecycleLocked(res.status, parsed)) {
+      // The mirror of an earlier version is sealed/promoted: discard draft or pull from SWM/VM to reopen.
+      let reopened = false;
       const discard = await this.request(
         `/api/knowledge-assets/${encodeURIComponent(name)}/wm/discard`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contextGraphId: this.getContextGraphId() }),
+          body: JSON.stringify({ contextGraphId: cg }),
         },
         WRITE_TIMEOUT_MS,
       );
       const discardBody = (await this.readJson(discard)) ?? {};
-      if (!discard.ok) throw this.httpError('WM discard', discard.status, discardBody);
+      if (discard.ok) {
+        reopened = true;
+      } else if (discard.status === 400 || discard.status === 404 || discard.status === 409) {
+        for (const layer of ['shared-working-memory', 'verifiable-memory'] as const) {
+          const pull = await this.request(
+            `/api/knowledge-assets/${encodeURIComponent(name)}/wm/pull-from`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ contextGraphId: cg, layer }),
+            },
+            WRITE_TIMEOUT_MS,
+          );
+          if (pull.ok) {
+            reopened = true;
+            break;
+          }
+          if (pull.status !== 400 && pull.status !== 404 && pull.status !== 409) {
+            break;
+          }
+        }
+      }
+      if (!reopened) throw this.httpError('WM discard', discard.status, discardBody);
       res = await create();
       parsed = (await this.readJson(res)) ?? {};
     }
@@ -2339,7 +2370,7 @@ export class DkgBridge {
       WRITE_TIMEOUT_MS,
     );
     const created = (await this.readJson(create)) ?? {};
-    const alreadySealed = create.status === 400 && created.code === 'KA_ASSERTION_ALREADY_FINALIZED';
+    const alreadySealed = isWmLifecycleLocked(create.status, created);
     if (!create.ok && !alreadySealed) {
       const e = this.httpError('VM anchor (seal and share)', create.status, created);
       this.writeAnchor({ itemId, state: 'failed', error: e.message, requestedAt: now, updatedAt: now });

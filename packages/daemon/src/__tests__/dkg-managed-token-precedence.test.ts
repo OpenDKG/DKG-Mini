@@ -380,4 +380,113 @@ describe('managed DKG node auth token precedence over global DKG_HOME', () => {
     expect(plainResult.providerUsed).toBe('opencode');
     expect(plainResult.text).toBe('Plain CLI summary fallback.');
   });
+
+  it('anchorToVm proceeds to publish-async on HTTP 409 KA_WM_LIFECYCLE_REQUIRED and sendWm reopens locked WM assets', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-wm-lifecycle-'));
+    try {
+      const store = new DaemonStore(dataDir);
+      const item = store.createItem({
+        mode: 'note',
+        title: 'VM Anchor Lifecycle Note',
+        body: 'Verify DKG V10 409 KA_WM_LIFECYCLE_REQUIRED handling',
+        visibility: 'team_swm',
+      });
+      const itemVm = store.createItem({
+        mode: 'note',
+        title: 'Second Note For VM',
+        body: 'Retry anchor after seal/share already ran',
+        visibility: 'team_swm',
+      });
+      store.setSetting('dkgContextGraphId', 'dkg-mini-lifecycle-cg');
+
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        dkgApiUrl: 'http://127.0.0.1:9200',
+        dkgContextGraphId: 'dkg-mini-lifecycle-cg',
+      };
+
+      const seenCalls: string[] = [];
+      let wmReopened = false;
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        seenCalls.push(`${method} ${new URL(url).pathname}`);
+
+        if (url.endsWith('/api/info') || url.endsWith('/api/status')) {
+          return new Response(
+            JSON.stringify({ peerId: '12D3KooWLifecyclePeer', version: '10.1.3' }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/context-graph')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith('/api/knowledge-assets') && method === 'POST') {
+          const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { name?: string };
+          if (parsedBody.name?.startsWith('dkg-mini-vm-')) {
+            return new Response(
+              JSON.stringify({
+                code: 'KA_WM_LIFECYCLE_REQUIRED',
+                error: `Assertion "${parsedBody.name}" is not an active Working Memory draft; reopen it before mutating it`,
+              }),
+              { status: 409 },
+            );
+          }
+          if (!wmReopened) {
+            return new Response(
+              JSON.stringify({
+                code: 'KA_WM_LIFECYCLE_REQUIRED',
+                error: `Assertion "${parsedBody.name}" is not an active Working Memory draft; reopen it before mutating it`,
+              }),
+              { status: 409 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, swmShared: true }), { status: 200 });
+        }
+        if (url.endsWith('/wm/discard') && method === 'POST') {
+          return new Response(JSON.stringify({ code: 'KA_WM_LIFECYCLE_REQUIRED' }), { status: 409 });
+        }
+        if (url.endsWith('/wm/pull-from') && method === 'POST') {
+          wmReopened = true;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.endsWith('/vm/publish-async') && method === 'POST') {
+          return new Response(
+            JSON.stringify({ jobId: 'job-409-recovered', kaUal: 'did:dkg:otp:20430/0xabc/1' }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({
+        store,
+        config,
+        broadcast: () => {},
+        fetchFn,
+        nodeHomeDir: null,
+      });
+      try {
+        expect(await bridge.publishToWm(item)).toBe(true);
+        expect(seenCalls.some((c) => c.endsWith('/wm/discard'))).toBe(true);
+        expect(seenCalls.some((c) => c.endsWith('/wm/pull-from'))).toBe(true);
+
+        const { anchor } = await bridge.anchorToVm(itemVm.id);
+        expect(anchor.state).toBe('pending');
+        expect(anchor.jobId).toBe('job-409-recovered');
+        expect(anchor.kaUal).toBe('did:dkg:otp:20430/0xabc/1');
+        expect(seenCalls.some((c) => c.endsWith('/vm/publish-async'))).toBe(true);
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+    }
+  });
 });
