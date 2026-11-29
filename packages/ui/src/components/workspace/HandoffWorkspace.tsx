@@ -838,7 +838,7 @@ export function HandoffWorkspace({
 
                 <div className="mt-2 flex items-center justify-between">
                   <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
-                    Circuit-breaker: 3 identical errors
+                    Safety limit: pauses after 3 repeat errors
                   </span>
                   <button
                     type="button"

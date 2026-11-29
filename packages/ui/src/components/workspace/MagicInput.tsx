@@ -1161,27 +1161,23 @@ export function MagicInput({
                         type='button'
                         onClick={() => applyRecipientSelection([wholeTeamRef])}
                         className='flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs text-slate-300 transition hover:bg-white/[0.06] hover:text-white'
+                        style={
+                          isRecipientSelected(wholeTeamRef)
+                            ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex }
+                            : undefined
+                        }
                       >
-                        <span className='flex min-w-0 items-center gap-2'>
+                        <span className='flex min-w-0 items-center gap-1.5'>
                           <Users size={11} style={{ color: modeTheme.accentHex }} className='shrink-0' />
                           <span className='truncate'>Whole Team (@team)</span>
+                          {isRecipientSelected(wholeTeamRef) && (
+                            <Check size={11} strokeWidth={2.75} className='shrink-0' />
+                          )}
                         </span>
                         <span className='font-mono-axiom ml-2 shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>
                           Team SWM
                         </span>
                       </button>
-
-                      <div className='ml-7 flex flex-wrap gap-1 pb-1'>
-                        {teamPreview.map((actor) => (
-                          <span
-                            key={`team-preview-${actor.actorId}`}
-                            className='inline-flex max-w-full items-center gap-1 rounded-full border border-white/[0.07] bg-white/[0.04] px-1.5 py-0.5 text-[9px] text-slate-300'
-                          >
-                            <span className='max-w-[94px] truncate'>{actor.displayName || actor.handle}</span>
-                            <span className='font-mono-axiom opacity-65'>{actorRoleBadge(actor)}</span>
-                          </span>
-                        ))}
-                      </div>
 
                       <div className='grid grid-cols-2 gap-1'>
                         <button
@@ -1222,19 +1218,43 @@ export function MagicInput({
                                 style={teamSelected ? { borderColor: `${modeTheme.accentHex}55`, background: modeTheme.softTintRgba } : undefined}
                               >
                                 <div className='flex items-center justify-between gap-2'>
-                                  <span className='truncate text-[11px] font-semibold text-white'>{team.name}</span>
+                                  <span className='flex min-w-0 items-center gap-1.5 text-[11px] font-semibold text-white'>
+                                    <span className='truncate'>{team.name}</span>
+                                    {teamSelected && (
+                                      <Check size={11} strokeWidth={2.75} style={{ color: modeTheme.accentHex }} className='shrink-0' />
+                                    )}
+                                  </span>
                                   <span className='font-mono-axiom shrink-0 text-[9px] text-slate-400'>{members.length} members</span>
                                 </div>
                                 <div className='mt-1 flex flex-wrap gap-1'>
-                                  {members.slice(0, 6).map((actor) => (
-                                    <span
-                                      key={`team-member-${team.id}-${actor.actorId}`}
-                                      className='inline-flex max-w-full items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300'
-                                    >
-                                      <span className='max-w-[86px] truncate'>{actor.displayName || actor.handle}</span>
-                                      <span className='font-mono-axiom opacity-65'>{actorRoleBadge(actor)}</span>
-                                    </span>
-                                  ))}
+                                  {members.slice(0, 6).map((actor) => {
+                                    const memberRef = actorToRecipient(actor);
+                                    const memberChecked = isRecipientSelected(memberRef);
+                                    return (
+                                      <button
+                                        key={`team-member-${team.id}-${actor.actorId}`}
+                                        type='button'
+                                        onClick={() => toggleSpecificRecipient(memberRef)}
+                                        className={cn(
+                                          'inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] transition',
+                                          memberChecked
+                                            ? 'font-semibold text-white'
+                                            : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]',
+                                        )}
+                                        style={
+                                          memberChecked
+                                            ? { background: modeTheme.softTintRgba, border: `1px solid ${modeTheme.accentHex}55` }
+                                            : undefined
+                                        }
+                                      >
+                                        <span className='max-w-[86px] truncate'>{actor.displayName || actor.handle}</span>
+                                        {memberChecked && (
+                                          <Check size={9} strokeWidth={3} style={{ color: modeTheme.accentHex }} className='shrink-0' />
+                                        )}
+                                        <span className='font-mono-axiom opacity-65'>{actorRoleBadge(actor)}</span>
+                                      </button>
+                                    );
+                                  })}
                                   {members.length === 0 && (
                                     <span className='text-[9px] text-slate-500'>No resolved members</span>
                                   )}
@@ -1296,17 +1316,9 @@ export function MagicInput({
                               )}
                               style={selected ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex } : undefined}
                             >
-                              <span className='flex min-w-0 items-center gap-2'>
-                                <span
-                                  className='flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border'
-                                  style={{
-                                    borderColor: selected ? modeTheme.accentHex : 'rgba(255,255,255,0.28)',
-                                    backgroundColor: selected ? modeTheme.accentHex : 'transparent',
-                                  }}
-                                >
-                                  {selected && <Check size={9} className='text-slate-950' strokeWidth={3} />}
-                                </span>
+                              <span className='flex min-w-0 items-center gap-1.5'>
                                 <span className='truncate'>{actor.displayName || actor.handle}</span>
+                                {selected && <Check size={10} strokeWidth={3} className='shrink-0' />}
                                 <span className='font-mono-axiom truncate text-[9px] opacity-60'>{actor.handle}</span>
                               </span>
                               <span className='font-mono-axiom shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>
@@ -1331,17 +1343,9 @@ export function MagicInput({
                               )}
                               style={selected ? { background: modeTheme.softTintRgba, color: modeTheme.accentHex } : undefined}
                             >
-                              <span className='flex min-w-0 items-center gap-2'>
-                                <span
-                                  className='flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border'
-                                  style={{
-                                    borderColor: selected ? modeTheme.accentHex : 'rgba(255,255,255,0.28)',
-                                    backgroundColor: selected ? modeTheme.accentHex : 'transparent',
-                                  }}
-                                >
-                                  {selected && <Check size={9} className='text-slate-950' strokeWidth={3} />}
-                                </span>
+                              <span className='flex min-w-0 items-center gap-1.5'>
                                 <span className='truncate'>{actor.displayName || actor.handle}</span>
+                                {selected && <Check size={10} strokeWidth={3} className='shrink-0' />}
                                 <span className='font-mono-axiom truncate text-[9px] opacity-60'>{actor.handle}</span>
                               </span>
                               <span className='font-mono-axiom shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[9px] opacity-85'>

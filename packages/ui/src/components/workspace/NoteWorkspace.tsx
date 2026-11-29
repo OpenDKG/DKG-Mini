@@ -11,10 +11,12 @@ import {
   Minimize2,
   Pencil,
   Search,
+  Send,
   ShieldCheck,
   Sparkles,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import {
   type ActorIdentity,
@@ -115,6 +117,15 @@ export function NoteWorkspace({
       { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
     ],
   });
+  const [pendingAiDraft, setPendingAiDraft] = useState<{ title: string; body: string } | null>(null);
+  const [aiDraftTarget, setAiDraftTarget] = useState<TeamRecipientPickerValue>({
+    visibility: 'private',
+    recipients: [
+      { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
+    ],
+  });
+  const [savingAiDraft, setSavingAiDraft] = useState(false);
+  const [sharingNoteId, setSharingNoteId] = useState<string | null>(null);
 
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -305,12 +316,149 @@ export function NoteWorkspace({
         compact
         triggerLabel="AI Write Note"
         placeholder="Describe a note, meeting summary, or thought to create…"
-        onApply={async (res) => {
-          if (onCreateNote) {
-            await onCreateNote(res.title || res.text.slice(0, 64), res.text, createTarget);
-          }
+        onApply={(res) => {
+          setAiNoteError(null);
+          setAiDraftTarget(createTarget);
+          setPendingAiDraft({
+            title: res.title || res.text.slice(0, 64),
+            body: res.text,
+          });
         }}
       />
+
+      {pendingAiDraft && (
+        <div
+          className="rounded-2xl p-2.5"
+          style={{
+            background: 'var(--surface-card)',
+            border: `1px solid ${theme.accentHex}55`,
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="font-mono-axiom text-[10px] font-bold uppercase tracking-[0.12em]"
+              style={{ color: theme.accentHex }}
+            >
+              AI Note Draft — Keep Private or Send
+            </span>
+            <button
+              type="button"
+              onClick={() => setPendingAiDraft(null)}
+              aria-label="Discard AI note draft"
+              className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <input
+            type="text"
+            value={pendingAiDraft.title}
+            onChange={(e) =>
+              setPendingAiDraft((cur) => (cur ? { ...cur, title: e.target.value } : null))
+            }
+            placeholder="Note title…"
+            className="mt-2 w-full rounded-xl border border-white/[0.08] bg-[var(--surface-input)] px-2.5 py-1.5 text-xs font-semibold text-white placeholder:text-slate-500 focus:outline-none"
+          />
+          <textarea
+            rows={4}
+            value={pendingAiDraft.body}
+            onChange={(e) =>
+              setPendingAiDraft((cur) => (cur ? { ...cur, body: e.target.value } : null))
+            }
+            className="mt-1.5 w-full resize-y rounded-xl border border-white/[0.08] bg-[var(--surface-input)] px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none"
+          />
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <TeamRecipientPicker
+              mode="note"
+              selfIdentity={selfIdentity}
+              contacts={activeContacts}
+              localAgents={activeAgents}
+              teams={teams}
+              value={aiDraftTarget}
+              onChange={setAiDraftTarget}
+              onPopoverOpenChange={onPopoverOpenChange}
+            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!onCreateNote || savingAiDraft || !pendingAiDraft.body.trim()}
+                onClick={async () => {
+                  if (!onCreateNote || !pendingAiDraft) return;
+                  setSavingAiDraft(true);
+                  setAiNoteError(null);
+                  try {
+                    await onCreateNote(
+                      pendingAiDraft.title.trim() || pendingAiDraft.body.trim().slice(0, 64),
+                      pendingAiDraft.body,
+                      {
+                        visibility: 'private',
+                        recipients: [
+                          {
+                            kind: 'self',
+                            actorId: selfIdentity.actorId,
+                            handle: selfIdentity.handle,
+                            displayName: 'Only Me',
+                          },
+                        ],
+                      },
+                    );
+                    setPendingAiDraft(null);
+                  } catch (err) {
+                    setAiNoteError(err instanceof Error ? err.message : 'Failed to save AI note');
+                  } finally {
+                    setSavingAiDraft(false);
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/[0.12] bg-white/[0.06] px-2.5 py-1 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <span>{savingAiDraft ? 'Saving…' : 'Save (Only Me)'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={
+                  !onCreateNote ||
+                  savingAiDraft ||
+                  !pendingAiDraft.body.trim() ||
+                  aiDraftTarget.visibility === 'private'
+                }
+                title={
+                  aiDraftTarget.visibility === 'private'
+                    ? 'Choose a person, team, or agent beside "Only Me" to send'
+                    : `Send note to ${formatRecipientSummary(aiDraftTarget.visibility, aiDraftTarget.recipients)}`
+                }
+                onClick={async () => {
+                  if (!onCreateNote || !pendingAiDraft || aiDraftTarget.visibility === 'private') return;
+                  setSavingAiDraft(true);
+                  setAiNoteError(null);
+                  try {
+                    await onCreateNote(
+                      pendingAiDraft.title.trim() || pendingAiDraft.body.trim().slice(0, 64),
+                      pendingAiDraft.body,
+                      aiDraftTarget,
+                    );
+                    setPendingAiDraft(null);
+                  } catch (err) {
+                    setAiNoteError(err instanceof Error ? err.message : 'Failed to send AI note');
+                  } finally {
+                    setSavingAiDraft(false);
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1 text-[10px] font-bold text-slate-950 transition disabled:cursor-not-allowed disabled:opacity-40"
+                style={{
+                  background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})`,
+                }}
+              >
+                <Send size={10} />
+                <span>
+                  {aiDraftTarget.visibility === 'private'
+                    ? 'Pick recipient to Send'
+                    : `Send to ${formatRecipientSummary(aiDraftTarget.visibility, aiDraftTarget.recipients)}`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {aiNoteError && (
         <p className="rounded-xl border border-rose-400/35 bg-rose-500/12 px-2.5 py-1.5 text-[11px] text-rose-300">
@@ -546,6 +694,20 @@ export function NoteWorkspace({
                             </button>
                           )}
 
+                          {onUpdateNote && !edit && (
+                            <button
+                              type="button"
+                              onPointerDown={() => setDragDisabled(true)}
+                              onClick={() =>
+                                setSharingNoteId((cur) => (cur === item.id ? null : item.id))
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-1 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                            >
+                              <Send size={10} style={{ color: theme.accentHex }} />
+                              <span>Send</span>
+                            </button>
+                          )}
+
                           {!item.dkgUal && (
                             <button
                               type="button"
@@ -572,6 +734,37 @@ export function NoteWorkspace({
                           )}
                         </div>
                       </div>
+
+                      <AnimatePresence>
+                        {sharingNoteId === item.id && onUpdateNote && (
+                          <div
+                            onPointerDown={() => setDragDisabled(true)}
+                            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-black/25 p-2"
+                          >
+                            <span className="font-mono-axiom text-[10px] text-slate-400">
+                              Share note with:
+                            </span>
+                            <TeamRecipientPicker
+                              mode="note"
+                              selfIdentity={selfIdentity}
+                              contacts={activeContacts}
+                              localAgents={activeAgents}
+                              teams={teams}
+                              value={{
+                                visibility: item.visibility,
+                                recipients: item.recipients ?? [],
+                              }}
+                              onChange={async (nextTarget) => {
+                                await onUpdateNote(item.id, {
+                                  visibility: nextTarget.visibility,
+                                  recipients: nextTarget.recipients,
+                                });
+                              }}
+                              onPopoverOpenChange={onPopoverOpenChange}
+                            />
+                          </div>
+                        )}
+                      </AnimatePresence>
 
                       <AnimatePresence>
                         {aiMenuNoteId === item.id && (

@@ -13,7 +13,7 @@ import {
   ExternalLink,
   FolderOpen,
   Monitor,
-  Pin,
+  PictureInPicture2,
   Send,
   Square,
   Video,
@@ -233,7 +233,7 @@ export function CaptureMenuPopover({
             )}
           >
             <span className="flex items-center gap-2">
-              <Pin size={12} style={{ color: theme.accentHex }} />
+              <PictureInPicture2 size={12} style={{ color: theme.accentHex }} />
               <span>Screenshot Pill Mode</span>
             </span>
             {capturePillMode === 'screenshot' && (
@@ -929,7 +929,7 @@ export function CaptureSideRail({
               : undefined
           }
         >
-          <Pin size={13} />
+          <PictureInPicture2 size={13} />
         </button>
 
         <button

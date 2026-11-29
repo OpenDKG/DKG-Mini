@@ -297,7 +297,15 @@ export class OpenCodeExecution implements AgentExecution {
     while (!signal.aborted && !this.aborted) {
       // 1. A permission request blocks the agent: surface it as an approval.
       if (!this.pending) {
-        const perms = await this.getJson<OpenCodePermissionRequest[]>('/permission', signal);
+        let perms: OpenCodePermissionRequest[] = [];
+        try {
+          perms = await this.getJson<OpenCodePermissionRequest[]>('/permission', signal);
+        } catch (permErr) {
+          const msg = permErr instanceof Error ? permErr.message : '';
+          if (!msg.includes('HTTP 404') && !msg.includes('HTTP 405')) {
+            throw permErr;
+          }
+        }
         const next = perms.find((p) => p.sessionID === sessionId && !this.answered.has(p.id));
         if (next) {
           this.pending = next;

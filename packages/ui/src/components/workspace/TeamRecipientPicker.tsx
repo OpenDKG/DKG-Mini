@@ -269,6 +269,16 @@ export function TeamRecipientPicker({
   const isMemberSelected = (ref: RecipientRef) =>
     !isOnlyMe && selectedMembers().some((r) => sameRef(r, ref));
 
+  const isTeamSelected = (team: TeamGroup) => {
+    if (isOnlyMe) return false;
+    const slug = `@${slugifyTeam(team)}`;
+    return value.recipients.some(
+      (r) =>
+        r.kind === 'team' &&
+        (r.actorId === team.id || r.handle.toLowerCase() === slug.toLowerCase()),
+    );
+  };
+
   const selectOnlyMe = () => {
     onChange({ visibility: 'private', recipients: [selfRef] });
   };
@@ -417,8 +427,8 @@ export function TeamRecipientPicker({
                     <span className="flex items-center gap-2">
                       <Lock size={12} />
                       <span>Only Me (Private)</span>
+                      {isOnlyMe && <Check size={12} strokeWidth={2.75} />}
                     </span>
-                    {isOnlyMe && <Check size={12} />}
                   </button>
                 )}
 
@@ -431,41 +441,12 @@ export function TeamRecipientPicker({
                   <span className="flex items-center gap-2">
                     <Users size={12} />
                     <span>Whole Team (@team)</span>
+                    {isAllTeam && <Check size={12} strokeWidth={2.75} />}
                   </span>
-                  <span className="flex items-center gap-1">
-                    <span className="font-mono-axiom rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
-                      {selectableRows.length}
-                    </span>
-                    {isAllTeam && <Check size={12} />}
+                  <span className="font-mono-axiom rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                    {selectableRows.length}
                   </span>
                 </button>
-
-                <div className="mb-1 mt-0.5 flex flex-wrap gap-1 px-2.5">
-                  {selectableRows.slice(0, PREVIEW_LIMIT).map((row) => (
-                    <span
-                      key={row.key}
-                      className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300"
-                    >
-                      <span className="max-w-[84px] truncate">
-                        {row.ref.displayName || row.ref.handle}
-                      </span>
-                      <span
-                        className="text-[8px] uppercase tracking-wide"
-                        style={{ color: theme.accentHex }}
-                      >
-                        {row.role.label}
-                      </span>
-                    </span>
-                  ))}
-                  {selectableRows.length > PREVIEW_LIMIT && (
-                    <span className="text-[9px] text-slate-500">
-                      +{selectableRows.length - PREVIEW_LIMIT} more
-                    </span>
-                  )}
-                  {selectableRows.length === 0 && (
-                    <span className="text-[9px] text-slate-500">No members yet</span>
-                  )}
-                </div>
 
                 <button
                   type="button"
@@ -503,19 +484,28 @@ export function TeamRecipientPicker({
                       const humanCount = roles.filter((r) => r.category === 'human').length;
                       const agentCount = roles.length - humanCount;
 
+                      const teamChecked = isTeamSelected(team);
                       return (
                         <div
                           key={team.id}
                           className="mb-1 rounded-xl border border-white/[0.07] bg-white/[0.02] px-2 py-1.5"
+                          style={
+                            teamChecked
+                              ? { borderColor: `${theme.accentHex}55`, background: theme.softTintRgba }
+                              : undefined
+                          }
                         >
                           <div className="flex items-center justify-between">
-                            <span className="flex min-w-0 items-center gap-2 text-xs font-medium text-slate-200">
+                            <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-slate-200">
                               <Users
                                 size={11}
                                 style={{ color: theme.accentHex }}
                                 className="shrink-0"
                               />
                               <span className="truncate">{team.name}</span>
+                              {teamChecked && (
+                                <Check size={11} strokeWidth={2.75} style={{ color: theme.accentHex }} className="shrink-0" />
+                              )}
                             </span>
                             <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
                               {actors.length}
@@ -526,21 +516,46 @@ export function TeamRecipientPicker({
                             <div className="mt-1 flex flex-wrap gap-1">
                               {actors.slice(0, TEAM_CHIP_LIMIT).map((actor) => {
                                 const role = classifyActorRole(actor, localAgentIds);
+                                const actorRef = refFromActor(actor);
+                                const memberChecked = isMemberSelected(actorRef);
                                 return (
-                                  <span
+                                  <button
                                     key={actor.actorId || actor.handle}
-                                    className="inline-flex items-center gap-1 rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[9px] text-slate-300"
+                                    type="button"
+                                    onClick={() => toggleMember(actorRef)}
+                                    className={cn(
+                                      'inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] transition',
+                                      memberChecked
+                                        ? 'font-semibold text-white'
+                                        : 'bg-white/[0.05] text-slate-300 hover:bg-white/[0.1]',
+                                    )}
+                                    style={
+                                      memberChecked
+                                        ? {
+                                            background: theme.softTintRgba,
+                                            border: `1px solid ${theme.accentHex}55`,
+                                          }
+                                        : undefined
+                                    }
                                   >
                                     <span className="max-w-[92px] truncate">
                                       {actor.displayName || actor.handle}
                                     </span>
+                                    {memberChecked && (
+                                      <Check
+                                        size={9}
+                                        strokeWidth={3}
+                                        style={{ color: theme.accentHex }}
+                                        className="shrink-0"
+                                      />
+                                    )}
                                     <span
                                       className="text-[8px] uppercase tracking-wide"
                                       style={{ color: theme.accentHex }}
                                     >
                                       {role.label}
                                     </span>
-                                  </span>
+                                  </button>
                                 );
                               })}
                               {actors.length > TEAM_CHIP_LIMIT && (
@@ -627,24 +642,16 @@ export function TeamRecipientPicker({
                             : 'text-slate-300 hover:bg-white/[0.05] hover:text-white',
                         )}
                       >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <span
-                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border"
-                            style={{
-                              borderColor: checked ? theme.accentHex : 'rgba(255,255,255,0.28)',
-                              backgroundColor: checked ? theme.accentHex : 'transparent',
-                            }}
-                          >
-                            {checked && (
-                              <Check size={10} className="text-slate-950" strokeWidth={3} />
-                            )}
-                          </span>
+                        <span className="flex min-w-0 items-center gap-1.5">
                           {role.category === 'human' ? (
                             <User size={11} style={{ color: theme.accentHex }} className="shrink-0" />
                           ) : (
                             <Bot size={11} style={{ color: theme.accentHex }} className="shrink-0" />
                           )}
                           <span className="truncate">{ref.displayName || ref.handle}</span>
+                          {checked && (
+                            <Check size={11} strokeWidth={3} style={{ color: theme.accentHex }} className="shrink-0" />
+                          )}
                         </span>
                         <span className="font-mono-axiom ml-2 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
                           {roleBadgeLabel(role)}
