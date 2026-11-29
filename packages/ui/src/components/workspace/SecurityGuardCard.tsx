@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type KeyboardEvent } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Download,
   RefreshCw,
   ScanSearch,
   ShieldAlert,
@@ -14,40 +15,111 @@ import type {
   GuardScanResult,
   GuardVerdictAction,
   SecurityEvent,
-  ServiceHealthEntry,
-  ServiceHealthState,
 } from '@dkg-mini/shared';
-import { daemonApi } from '../../lib/api';
+import * as daemonApiModule from '../../lib/api';
 import { cn } from '../../lib/cn';
+
+const daemonApi = daemonApiModule.daemonApi;
 
 interface SecurityGuardCardProps {
   daemonOnline: boolean;
   accentHex?: string;
   onGuardModeChanged?: (mode: GuardMode) => void;
-  healthEntry?: ServiceHealthEntry | null;
+  healthEntry?: import('@dkg-mini/shared').ServiceHealthEntry | null;
   onRepair?: () => void;
 }
 
-const HEALTH_PILL_STYLES: Record<
-  ServiceHealthState,
-  { label: string; pill: string; dot: string }
-> = {
-  running: {
-    label: 'Running',
-    pill: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300',
-    dot: 'bg-emerald-400',
-  },
-  degraded: {
-    label: 'Degraded',
-    pill: 'border-amber-400/35 bg-amber-500/15 text-amber-300',
-    dot: 'bg-amber-400',
-  },
-  offline: {
-    label: 'Offline',
-    pill: 'border-rose-400/35 bg-rose-500/15 text-rose-300',
-    dot: 'bg-rose-400',
-  },
-};
+/**
+ * Optional Umanitek runtime fields of `BlackboxStatus` (#82). Read through a local
+ * shape so the card stays truthful & compilable even if the shared protocol types
+ * lag behind the daemon payload (the daemon always sends these fields).
+ */
+interface UmanitekRuntimeFields {
+  umanitekRuntimeInstalled?: boolean;
+  umanitekRuntimeReady?: boolean;
+  umanitekVersion?: string;
+  umanitekUpstreamCommit?: string;
+  umanitekInstallState?: 'not_installed' | 'installing' | 'ready' | 'degraded' | 'error';
+  umanitekInstallError?: string;
+  umanitekRulesetSyncedAt?: string;
+  umanitekRulesetCount?: number;
+  activeEngine?: 'umanitek_blackbox' | 'local_heuristic' | 'degraded';
+}
+
+interface GuardScanExtraFields {
+  umanitekCoverage?: string;
+  degradedReason?: string;
+}
+
+interface InstallRuntimeResult {
+  ok?: boolean;
+  error?: string;
+  status?: BlackboxStatus;
+}
+
+interface SyncRulesetResult {
+  ok?: boolean;
+  synced?: boolean;
+  rulesetCount?: number;
+  rulesetSyncedAt?: string;
+  error?: string;
+  status?: BlackboxStatus;
+}
+
+interface RuntimeApiInvoker {
+  installBlackboxRuntime?: () => Promise<InstallRuntimeResult | void>;
+  syncBlackboxRuleset?: () => Promise<SyncRulesetResult | void>;
+  daemonApi?: {
+    installBlackboxRuntime?: () => Promise<InstallRuntimeResult | void>;
+    syncBlackboxRuleset?: () => Promise<SyncRulesetResult | void>;
+  };
+}
+
+const runtimeApi = daemonApiModule as unknown as RuntimeApiInvoker;
+
+async function requestBlackboxInstall(): Promise<InstallRuntimeResult> {
+  const direct = runtimeApi.installBlackboxRuntime;
+  if (typeof direct === 'function') {
+    return (await direct()) ?? { ok: true };
+  }
+  const nested = runtimeApi.daemonApi?.installBlackboxRuntime;
+  if (typeof nested === 'function') {
+    return (await nested()) ?? { ok: true };
+  }
+  throw new Error('Blackbox runtime install is unavailable in this UI build.');
+}
+
+async function requestBlackboxSync(): Promise<SyncRulesetResult> {
+  const direct = runtimeApi.syncBlackboxRuleset;
+  if (typeof direct === 'function') {
+    return (await direct()) ?? { ok: true };
+  }
+  const nested = runtimeApi.daemonApi?.syncBlackboxRuleset;
+  if (typeof nested === 'function') {
+    return (await nested()) ?? { ok: true };
+  }
+  throw new Error('Blackbox threat graph sync is unavailable in this UI build.');
+}
+
+function readUmanitekFields(status: BlackboxStatus | null): UmanitekRuntimeFields {
+  return (status ?? {}) as unknown as UmanitekRuntimeFields;
+}
+
+function readScanExtra(scan: GuardScanResult | null): GuardScanExtraFields | null {
+  if (!scan) return null;
+  return scan as unknown as GuardScanExtraFields;
+}
+
+function formatSyncedAt(value?: string): string | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return null;
+  try {
+    return parsed.toLocaleString();
+  } catch {
+    return parsed.toISOString();
+  }
+}
 
 const GUARD_MODES: Array<{ value: GuardMode; label: string; hint: string }> = [
   {
@@ -97,6 +169,10 @@ const VERDICT_STYLES: Record<
   },
 };
 
+const PILL_EMERALD = 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300';
+const PILL_AMBER = 'border-amber-400/35 bg-amber-500/15 text-amber-300';
+const PILL_ROSE = 'border-rose-400/35 bg-rose-500/15 text-rose-300';
+
 export function SecurityGuardCard({
   daemonOnline,
   accentHex = '#34d399',
@@ -117,6 +193,12 @@ export function SecurityGuardCard({
   const [scanResult, setScanResult] = useState<GuardScanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [repairing, setRepairing] = useState(false);
+
+  const [installing, setInstalling] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const loadStatusOnly = useCallback(async () => {
     if (!daemonOnline) return;
@@ -289,12 +371,115 @@ export function SecurityGuardCard({
     }
   };
 
+  const handleInstallRuntime = async () => {
+    if (!daemonOnline || installing) return;
+    setInstalling(true);
+    setInstallError(null);
+    try {
+      const result = await requestBlackboxInstall();
+      if (result.status) setStatus(result.status);
+      if (result.ok === false || result.error) {
+        setInstallError(result.error ?? 'Umanitek Blackbox install failed');
+        return;
+      }
+      // Let the supervisor / Header immediately re-sync to the real (green) state.
+      onRepair?.();
+      await loadStatusOnly();
+    } catch (err) {
+      setInstallError(
+        err instanceof Error ? err.message : 'Umanitek Blackbox install failed',
+      );
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const handleSyncRuleset = async () => {
+    if (!daemonOnline || syncing) return;
+    setSyncing(true);
+    setSyncError(null);
+    setSyncMessage(null);
+    try {
+      const result = await requestBlackboxSync();
+      if (result.status) setStatus(result.status);
+      if (result.ok === false || result.error || result.synced === false) {
+        setSyncError(
+          result.error ??
+            'Threat graph sync failed — the local DKG node has no published threat graph yet.',
+        );
+        return;
+      }
+      const syncedAt = formatSyncedAt(result.rulesetSyncedAt);
+      const count = result.rulesetCount;
+      setSyncMessage(
+        typeof count === 'number' && count > 0
+          ? `Synced ${count} threat rules${syncedAt ? ` · ${syncedAt}` : ''}`
+          : syncedAt
+            ? `Threat graph synced ${syncedAt}`
+            : 'Threat graph sync complete.',
+      );
+      await loadStatusOnly();
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Threat graph sync failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   const activeModeMeta = GUARD_MODES.find((m) => m.value === mode) ?? GUARD_MODES[0];
   const verdictStyle = scanResult ? VERDICT_STYLES[scanResult.action] : null;
-  const healthState: ServiceHealthState = daemonOnline
-    ? healthEntry?.state ?? 'running'
-    : 'offline';
-  const healthPill = HEALTH_PILL_STYLES[healthState];
+
+  const uma = readUmanitekFields(status);
+  const runtimeInstalled = Boolean(uma.umanitekRuntimeInstalled ?? uma.umanitekRuntimeReady);
+  const runtimeVersion = uma.umanitekVersion ?? '1.7.2';
+  const installInProgress = installing || uma.umanitekInstallState === 'installing';
+  const installErrorText = installError ?? uma.umanitekInstallError ?? null;
+
+  const syncedAtLabel = formatSyncedAt(uma.umanitekRulesetSyncedAt);
+  const rulesetSummary =
+    typeof uma.umanitekRulesetCount === 'number' && uma.umanitekRulesetCount > 0
+      ? `${uma.umanitekRulesetCount} synced rules${syncedAtLabel ? ` · ${syncedAtLabel}` : ''}`
+      : syncedAtLabel
+        ? `Threat graph synced ${syncedAtLabel}`
+        : 'Built-in + local rules (no threat graph synced yet)';
+
+  const scanExtra = readScanExtra(scanResult);
+  const scanDegradedReason = scanExtra?.degradedReason?.trim() || null;
+  const scanCoverage = scanExtra?.umanitekCoverage;
+
+  const runtimeBadge = (() => {
+    const summarySuffix = healthEntry?.summary ? ` — ${healthEntry.summary}` : '';
+    if (!daemonOnline) {
+      return {
+        label: 'Offline',
+        pill: PILL_ROSE,
+        dot: 'bg-rose-400',
+        title: 'Umanitek Blackbox Guard: daemon offline',
+      };
+    }
+    if (uma.umanitekRuntimeReady) {
+      return {
+        label: `Umanitek v${runtimeVersion}`,
+        pill: PILL_EMERALD,
+        dot: 'bg-emerald-400',
+        title: `Umanitek Agent Blackbox v${runtimeVersion} active${summarySuffix}`,
+      };
+    }
+    if (runtimeInstalled) {
+      return {
+        label: 'Umanitek Degraded',
+        pill: PILL_AMBER,
+        dot: 'bg-amber-400',
+        title: `Umanitek Blackbox installed but the live shim health probe is failing${summarySuffix}`,
+      };
+    }
+    return {
+      label: 'Local Rules Only',
+      pill: PILL_AMBER,
+      dot: 'bg-amber-400',
+      title: `Umanitek Blackbox not installed — DKG Mini local rules only${summarySuffix}`,
+    };
+  })();
 
   return (
     <div
@@ -315,31 +500,22 @@ export function SecurityGuardCard({
           <span
             className={cn(
               'font-mono-axiom inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-bold',
-              healthPill.pill,
+              runtimeBadge.pill,
             )}
-            title={
-              !daemonOnline
-                ? 'Blackbox Guard: daemon offline'
-                : `Blackbox Guard: ${healthPill.label}${healthEntry?.summary ? ` — ${healthEntry.summary}` : ''}`
-            }
+            title={runtimeBadge.title}
           >
-            <span className={cn('h-1.5 w-1.5 rounded-full', healthPill.dot)} />
-            <span>{healthPill.label}</span>
+            <span className={cn('h-1.5 w-1.5 rounded-full', runtimeBadge.dot)} />
+            <span>{runtimeBadge.label}</span>
           </span>
-          {daemonOnline && status?.umanitekCliAvailable && (
-            <span className="font-mono-axiom rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[9px] font-bold text-sky-300">
-              CLI Linked
-            </span>
-          )}
           {onRepair && (
             <button
               type="button"
               disabled={!daemonOnline || repairing}
               onClick={() => void handleRepair()}
-              title="Repair Blackbox Guard (rescan CLI & re-run self-test)"
+              title="Repair Umanitek Blackbox Guard (restart shim & re-run self-test)"
               className={cn(
                 'font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold transition disabled:cursor-not-allowed disabled:opacity-45',
-                healthState === 'running'
+                uma.umanitekRuntimeReady
                   ? 'border border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
                   : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25',
               )}
@@ -350,6 +526,102 @@ export function SecurityGuardCard({
           )}
         </div>
       </div>
+
+      {/* Umanitek runtime management bar (truthful install / sync state) */}
+      {daemonOnline && !runtimeInstalled && (
+        <div
+          className="mt-2.5 rounded-xl px-2.5 py-2"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(251, 191, 36, 0.28)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="font-mono-axiom text-[10px] font-bold text-amber-200">
+                Local heuristic rules only
+              </p>
+              <p className="font-mono-axiom mt-0.5 text-[9px] leading-snug text-slate-400">
+                Umanitek Agent Blackbox is not installed — only DKG Mini built-in fast-path rules
+                run. Install it to activate the upstream threat rules, agent hooks and threat-graph
+                sync (requires Python 3.10+).
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={installInProgress}
+              onClick={() => void handleInstallRuntime()}
+              title="Download & install the pinned Umanitek Agent Blackbox runtime"
+              className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-emerald-500 px-2.5 py-1.5 text-[10px] font-bold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {installInProgress ? (
+                <RefreshCw size={11} className="animate-spin" />
+              ) : (
+                <Download size={11} />
+              )}
+              <span>
+                {installInProgress ? 'Installing Umanitek Blackbox…' : 'Install Umanitek Blackbox'}
+              </span>
+            </button>
+          </div>
+          {installErrorText && (
+            <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+              {installErrorText}
+            </p>
+          )}
+        </div>
+      )}
+
+      {daemonOnline && runtimeInstalled && (
+        <div
+          className="mt-2.5 rounded-xl px-2.5 py-2"
+          style={{
+            background: '#111216',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="font-mono-axiom text-[10px] font-bold text-slate-200">
+                Umanitek Agent Blackbox v{runtimeVersion}
+                {uma.umanitekUpstreamCommit ? (
+                  <span className="text-slate-500">
+                    {' '}
+                    · commit {uma.umanitekUpstreamCommit.slice(0, 7)}
+                  </span>
+                ) : null}
+              </p>
+              <p className="font-mono-axiom mt-0.5 text-[9px] text-slate-400">{rulesetSummary}</p>
+              {!uma.umanitekRuntimeReady && (
+                <p className="font-mono-axiom mt-1 text-[9px] leading-snug text-amber-300">
+                  Installed, but the live shim health probe has not succeeded yet — DKG Mini local
+                  rules keep enforcing until it recovers. Try Repair.
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={syncing || !uma.umanitekRuntimeReady}
+              onClick={() => void handleSyncRuleset()}
+              title="Pull the latest threat graph ruleset from the local DKG node into Umanitek Blackbox"
+              className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-[10px] font-bold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
+              <span>{syncing ? 'Syncing…' : 'Sync Threat Graph'}</span>
+            </button>
+          </div>
+          {syncMessage && (
+            <p className="font-mono-axiom mt-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 text-[10px] text-emerald-300">
+              {syncMessage}
+            </p>
+          )}
+          {syncError && (
+            <p className="font-mono-axiom mt-1.5 rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+              {syncError}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Segmented Guard Mode Selector */}
       <div className="mt-2.5">
@@ -497,8 +769,16 @@ export function SecurityGuardCard({
               </div>
               <span className="font-mono-axiom text-[9px] text-slate-400">
                 {scanResult.engineUsed}
+                {scanCoverage && scanCoverage !== 'evaluated' ? ` · ${scanCoverage}` : ''}
               </span>
             </div>
+
+            {scanDegradedReason && (
+              <p className="font-mono-axiom mt-1.5 rounded-lg border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
+                Umanitek Blackbox fallback
+                {scanCoverage ? ` (${scanCoverage})` : ''}: {scanDegradedReason}
+              </p>
+            )}
 
             {scanResult.findings.length === 0 ? (
               <p className="font-mono-axiom mt-1 text-[10px] text-emerald-400">
@@ -604,7 +884,7 @@ export function SecurityGuardCard({
                 const evStyle = VERDICT_STYLES[ev.action];
                 return (
                   <div
-                    key={ev.id ?? `${ev.createdAt}-${idx}`}
+                    key={`${ev.createdAt}-${idx}`}
                     className="rounded-lg border border-white/[0.06] bg-[#17181f] px-2 py-1.5"
                   >
                     <div className="flex items-center justify-between gap-1.5">

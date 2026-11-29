@@ -52,7 +52,8 @@ export interface ServiceHealthSupervisorOptions {
 
 /** Structural view of the (optional) health surface exposed by BlackboxGuard. */
 type GuardWithHealth = {
-  healthCheck?: (mode: GuardMode) => Promise<BlackboxHealthReport>;
+  healthCheck?: (mode: GuardMode) => BlackboxHealthReport | Promise<BlackboxHealthReport>;
+  checkHealthAsync?: (mode: GuardMode) => Promise<BlackboxHealthReport>;
   repair?: (mode: GuardMode) => Promise<BlackboxRepairReport>;
 };
 
@@ -454,6 +455,9 @@ export class ServiceHealthSupervisor {
 
   private async runGuardHealthCheck(mode: GuardMode): Promise<BlackboxHealthReport> {
     const guard = this.guard as unknown as GuardWithHealth;
+    if (typeof guard.checkHealthAsync === 'function') {
+      return await guard.checkHealthAsync(mode);
+    }
     if (typeof guard.healthCheck === 'function') {
       return await guard.healthCheck(mode);
     }

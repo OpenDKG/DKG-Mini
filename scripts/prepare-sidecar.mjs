@@ -3,6 +3,7 @@
 // Stages the bundled daemon for `tauri build` / `tauri dev`:
 //   src-tauri/binaries/dkg-mini-daemon-<target-triple>[.exe]   official Node binary, checksum-pinned
 //   src-tauri/resources/daemon/dist/index.js                     esbuild bundle of packages/daemon
+//   src-tauri/resources/daemon/dist/blackbox_shim.py             Umanitek Blackbox Python shim
 //   src-tauri/resources/daemon/package.json, NODE_LICENSE
 // Downloads are cached in src-tauri/.sidecar-cache. Set DKG_MINI_SIDECAR_NODE=/path/to/node to use a
 // local Node binary instead (offline builds; it must be an official build of Node >= 22.13).
@@ -108,6 +109,19 @@ function stageDaemon() {
   const daemonPkg = JSON.parse(fs.readFileSync(path.join(root, 'packages/daemon/package.json'), 'utf8'));
   fs.mkdirSync(path.join(resDir, 'dist'), { recursive: true });
   fs.copyFileSync(path.join(root, 'packages/daemon/bundle/index.js'), path.join(resDir, 'dist', 'index.js'));
+  // The Umanitek Blackbox Python shim is spawned as a sibling of the bundled entry point
+  // (dist/index.js -> dist/blackbox_shim.py), so stage it next to index.js.
+  const shimSrc = path.join(root, 'packages/daemon/bundle/blackbox_shim.py');
+  if (!fs.existsSync(shimSrc)) {
+    throw new Error(`missing ${path.relative(root, shimSrc)}; run \`pnpm --filter @dkg-mini/daemon run bundle\` first`);
+  }
+  const shimDest = path.join(resDir, 'dist', 'blackbox_shim.py');
+  fs.copyFileSync(shimSrc, shimDest);
+  try {
+    fs.chmodSync(shimDest, 0o755);
+  } catch {
+    fs.chmodSync(shimDest, 0o644);
+  }
   fs.copyFileSync(path.join(tauriDir, 'sidecar', 'exit-with-parent.cjs'), path.join(resDir, 'exit-with-parent.cjs'));
   // server.ts reads the version from ../package.json; "module" makes index.js ESM.
   const pkg = { name: daemonPkg.name, version: daemonPkg.version, private: true, type: 'module', license: daemonPkg.license };

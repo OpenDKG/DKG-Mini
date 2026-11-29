@@ -582,7 +582,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const store = new DaemonStore(dataDir);
   const wsHub = new WsHub(options.wsHub);
   const broadcast = (event: DaemonWsEvent) => wsHub.broadcast(event);
-  const guard = options.guard ?? new BlackboxGuard();
+  const guard = options.guard ?? new BlackboxGuard({ dataDir });
   const antiSpam = options.antiSpam ?? new SwmAntiSpamGuard();
   const startedAtMs = Date.now();
 
@@ -1200,7 +1200,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           ]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n');
-          const scan = guard.scanSync({
+          const scan = await guard.scan({
             text: handoffText,
             source: 'handoff_input',
             mode: settings.guardMode,
@@ -1555,7 +1555,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
               assistReq.mode === 'message' ? 'email_inbound' : 'ai_assist';
             const contextTrust: TrustLevel =
               assistReq.mode === 'message' ? 'external' : 'known';
-            const scan = guard.scanSync({
+            const scan = await guard.scan({
               text: assistReq.context,
               source: contextSource,
               mode: settings.guardMode,
@@ -2165,7 +2165,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
         if (staged.extractedText) {
           const settings = store.getRuntimeSettings(config);
-          const scan = guard.scanSync({
+          const scan = await guard.scan({
             text: staged.extractedText,
             source: 'dropshelf_file',
             mode: settings.guardMode,
@@ -2291,12 +2291,16 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       // -----------------------------------------------------------------------
       if (method === 'GET' && pathname === '/api/security/status') {
         const settings = store.getRuntimeSettings(config);
+        const mode = settings.guardMode;
+        // Probe the live Umanitek runtime so the initial status reflects the installed
+        // version, ruleset and health instead of a stale cached snapshot.
+        await guard.checkHealthAsync(mode);
         const stats = store.getSecurityEventStats();
         sendJson(
           res,
           200,
           guard.getStatusSnapshot({
-            mode: settings.guardMode,
+            mode,
             stats,
           }),
         );
@@ -2329,6 +2333,52 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         sendJson(res, 200, {
           scan,
           sanitizedText: sanitizeUntrustedContext(input.text, scan),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/security/blackbox/install') {
+        const settings = store.getRuntimeSettings(config);
+        const mode = settings.guardMode;
+        const result = await guard.installRuntime();
+        await healthSupervisor.repair('blackbox');
+        sendJson(res, result.ok ? 200 : 502, {
+          ok: result.ok,
+          status: guard.getStatusSnapshot({
+            mode,
+            stats: store.getSecurityEventStats(),
+          }),
+          health: healthSupervisor.getSnapshot(),
+          ...(result.error ? { error: result.error } : {}),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/security/blackbox/sync') {
+        const settings = store.getRuntimeSettings(config);
+        const mode = settings.guardMode;
+        const dkgSettings = settings as unknown as {
+          dkgApiUrl?: string;
+          dkgContextGraphId?: string;
+        };
+        const dkgUrl = dkgSettings.dkgApiUrl?.trim() || resolveManagedNodeApiUrl();
+        const contextGraphId = dkgSettings.dkgContextGraphId?.trim();
+        const dkgToken = (config as unknown as { dkgAuthToken?: string }).dkgAuthToken;
+        const result = await guard.syncRuleset({
+          ...(dkgUrl ? { dkgUrl } : {}),
+          ...(dkgToken ? { dkgToken } : {}),
+          ...(contextGraphId ? { contextGraphId } : {}),
+        });
+        sendJson(res, result.ok ? 200 : 502, {
+          ok: result.ok,
+          synced: result.synced,
+          rulesetCount: result.rulesetCount,
+          rulesetSyncedAt: result.rulesetSyncedAt,
+          status: guard.getStatusSnapshot({
+            mode,
+            stats: store.getSecurityEventStats(),
+          }),
+          ...(result.error ? { error: result.error } : {}),
         });
         return;
       }
@@ -2611,6 +2661,16 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         server.closeAllConnections();
       }
     });
+    // Stop the persistent Umanitek Blackbox shim worker (if one was started) so the
+    // daemon never leaves an orphan Python child behind.
+    try {
+      const maybeDispose = (guard as { dispose?: () => void | Promise<void> }).dispose;
+      if (typeof maybeDispose === 'function') {
+        await maybeDispose.call(guard);
+      }
+    } catch (err) {
+      console.error(`[dkg-mini/daemon] blackbox guard shutdown failed: ${String(err)}`);
+    }
     store.close();
   };
 

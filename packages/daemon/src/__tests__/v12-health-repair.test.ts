@@ -104,7 +104,41 @@ async function startMockDkg(port: number): Promise<http.Server> {
   return node.httpServer!;
 }
 
-async function startTestDaemon(overrides: Partial<DaemonConfig> = {}): Promise<TestDaemon> {
+function createMockBlackboxShim(): { guard: BlackboxGuard; dir: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-blackbox-shim-'));
+  fs.mkdirSync(path.join(dir, 'plugins', 'blackbox', 'guard'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plugins', 'blackbox', 'guard', '__init__.py'), '');
+  const shimPath = path.join(dir, 'blackbox_shim.py');
+  fs.writeFileSync(
+    shimPath,
+    [
+      '#!/usr/bin/env python3',
+      'import json, sys',
+      'for raw in sys.stdin:',
+      '    raw = raw.strip()',
+      '    if not raw:',
+      '        continue',
+      '    req = json.loads(raw)',
+      '    print(json.dumps({',
+      '        "id": req.get("id"),',
+      '        "ok": True,',
+      '        "provider": "umanitek-blackbox",',
+      '        "version": "1.7.2",',
+      '        "upstreamCommit": "4377c90b050f9ab861723ae0a27bfc8e7eb9ac0d",',
+      '        "coverage": "evaluated",',
+      '        "decision": "",',
+      '        "findings": [],',
+      '        "rulesetCount": 0',
+      '    }), flush=True)',
+    ].join('\n') + '\n',
+  );
+  return { guard: new BlackboxGuard({ dataDir: dir, shimPath, upstreamDir: dir }), dir };
+}
+
+async function startTestDaemon(
+  overrides: Partial<DaemonConfig> = {},
+  guard?: BlackboxGuard,
+): Promise<TestDaemon> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-mini-health-'));
   const base = loadConfig();
   const config: DaemonConfig = {
@@ -115,7 +149,12 @@ async function startTestDaemon(overrides: Partial<DaemonConfig> = {}): Promise<T
     deviceBearerToken: '',
     ...overrides,
   };
-  const app = createDaemonApp({ config, dataDir, startSchedulers: false });
+  const app = createDaemonApp({
+    config,
+    dataDir,
+    startSchedulers: false,
+    ...(guard ? { guard } : {}),
+  });
   const { port } = await app.listen();
 
   return {
@@ -179,6 +218,7 @@ const originalBlackboxCliPath = process.env.BLACKBOX_CLI_PATH;
 
 let daemon: TestDaemon | undefined;
 let mockDkg: http.Server | undefined;
+let injectedBlackbox: { guard: BlackboxGuard; dir: string } | undefined;
 
 afterEach(async () => {
   vi.useRealTimers();
@@ -196,6 +236,13 @@ afterEach(async () => {
     await closeServer(activeMock).catch(() => undefined);
   }
 
+  if (injectedBlackbox) {
+    const active = injectedBlackbox;
+    injectedBlackbox = undefined;
+    active.guard.dispose();
+    fs.rmSync(active.dir, { recursive: true, force: true });
+  }
+
   if (originalBlackboxCliPath === undefined) {
     delete process.env.BLACKBOX_CLI_PATH;
   } else {
@@ -204,59 +251,77 @@ afterEach(async () => {
 });
 
 describe('BlackboxGuard strict health and repair', () => {
-  it('reports running by default', () => {
+  it('reports degraded when Blackbox is not installed and uses local rules', async () => {
     delete process.env.BLACKBOX_CLI_PATH;
     const guard = new BlackboxGuard();
-    const health = guard.healthCheck('strict');
-
-    expect(health.state).toBe('running');
-    expect(health.summary).toMatch(/Blackbox/i);
-  });
-
-  it('handles a nonexistent BLACKBOX_CLI_PATH without reporting offline', async () => {
-    process.env.BLACKBOX_CLI_PATH = path.join(
-      os.tmpdir(),
-      `missing-blackbox-${Date.now()}-${Math.random().toString(16).slice(2)}.exe`,
-    );
-
-    const guard = new BlackboxGuard();
-    const health = guard.healthCheck('strict');
-
-    expect(health.state).not.toBe('offline');
-    expect(health.state === 'running' || health.state === 'degraded').toBe(true);
-
-    const repair = await guard.repair('strict');
-    expect(Array.isArray(repair.actions)).toBe(true);
-    expect(repair.state).not.toBe('offline');
-  });
-
-  it('reports degraded after a failing CLI probe and repair resolves cleanly', async () => {
-    const fakeCliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-blackbox-cli-'));
     try {
-      process.env.BLACKBOX_CLI_PATH = fakeCliDir;
-
-      const guard = new BlackboxGuard();
-      const repair = await guard.repair('strict');
-
-      expect(repair.repaired).toBe(false);
-      expect(repair.state).toBe('degraded');
-      expect(Array.isArray(repair.actions)).toBe(true);
-      expect(repair.actions).toContain('cli-probe-failed');
-
       const health = guard.healthCheck('strict');
       expect(health.state).toBe('degraded');
-      expect(health.detail).toBeTruthy();
+      expect(health.summary).toMatch(/not installed|local rules/i);
+
+      const scan = await guard.scan({ text: 'hello world', source: 'manual_scan' });
+      expect(scan.umanitekCoverage).toBe('not_installed');
+      expect(scan.engineUsed).toBe('local_heuristic');
     } finally {
-      fs.rmSync(fakeCliDir, { recursive: true, force: true });
+      guard.dispose();
+    }
+  });
+
+  it('reports running when the Umanitek runtime is explicitly disabled', () => {
+    const guard = new BlackboxGuard({ enableCli: false });
+    try {
+      expect(guard.healthCheck('strict').state).toBe('running');
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  it('reports degraded and shim-probe-failed for a failing shim', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-blackbox-bad-shim-'));
+    fs.mkdirSync(path.join(dir, 'plugins', 'blackbox', 'guard'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'plugins', 'blackbox', 'guard', '__init__.py'), '');
+    const shimPath = path.join(dir, 'blackbox_shim.py');
+    fs.writeFileSync(shimPath, '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n');
+    const guard = new BlackboxGuard({ dataDir: dir, shimPath, upstreamDir: dir });
+    try {
+      const repair = await guard.repair('strict');
+      expect(repair.repaired).toBe(false);
+      expect(repair.state).toBe('degraded');
+      expect(repair.actions).toContain('shim-probe-failed');
+      expect(guard.healthCheck('strict').state).toBe('degraded');
+    } finally {
+      guard.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports running and repairs with a working mock shim', async () => {
+    const { guard, dir } = createMockBlackboxShim();
+    try {
+      const health = await guard.checkHealthAsync('strict');
+      expect(health.state).toBe('running');
+
+      const repair = await guard.repair('strict');
+      expect(repair.repaired).toBe(true);
+      expect(repair.state).toBe('running');
+      expect(repair.actions).toContain('shim-probe-ok');
+    } finally {
+      expect(() => guard.dispose()).not.toThrow();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
 describe('daemon services health and DKG repair', () => {
   it('returns service snapshots and repairs blackbox, dkg and all targets', async () => {
+    const mockBlackbox = createMockBlackboxShim();
+    injectedBlackbox = mockBlackbox;
     const port = await getFreePort();
     mockDkg = await startMockDkg(port);
-    daemon = await startTestDaemon({ dkgApiUrl: `http://127.0.0.1:${port}`, dkgAuthToken: V12_NODE_TOKEN });
+    daemon = await startTestDaemon(
+      { dkgApiUrl: `http://127.0.0.1:${port}`, dkgAuthToken: V12_NODE_TOKEN },
+      mockBlackbox.guard,
+    );
 
     const initial = await getJson<HealthResponse>(`${daemon.baseUrl}/api/services/health`);
     expect(initial.ok).toBe(true);

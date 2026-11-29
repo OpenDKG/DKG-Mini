@@ -570,14 +570,16 @@ export class DkgMiniMcpServer {
     });
   }
 
-  private checkGuard(
+  private async checkGuard(
     text: string,
     source: GuardSource,
     actorHandle?: string,
-  ): { allowed: true } | { allowed: false; result: McpToolCallResult; scan: GuardScanResult } {
+  ): Promise<
+    { allowed: true } | { allowed: false; result: McpToolCallResult; scan: GuardScanResult }
+  > {
     if (!this.guard) return { allowed: true };
     const settings = this.store.getRuntimeSettings(this.config);
-    const scan = this.guard.scanSync({
+    const scan = await this.guard.scan({
       text,
       source,
       mode: settings.guardMode,
@@ -732,7 +734,7 @@ export class DkgMiniMcpServer {
       `thread_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
     const guardSource: GuardSource = mode === 'handoff' ? 'handoff_input' : 'ai_assist';
-    const guardCheck = this.checkGuard(
+    const guardCheck = await this.checkGuard(
       [title, message].join('\n'),
       guardSource,
       senderOverride?.handle ?? fromAgent,
@@ -865,7 +867,7 @@ export class DkgMiniMcpServer {
     });
   }
 
-  private handleAckMessage(args: Record<string, unknown>): McpToolCallResult {
+  private async handleAckMessage(args: Record<string, unknown>): Promise<McpToolCallResult> {
     const itemId = toNonEmptyString(args.itemId);
     const actor = toNonEmptyString(args.actor);
     const statusRaw = toNonEmptyString(args.status);
@@ -887,7 +889,7 @@ export class DkgMiniMcpServer {
     const message = typeof args.message === 'string' ? args.message : undefined;
     const output = typeof args.output === 'string' ? args.output : undefined;
     if (message || output) {
-      const guardCheck = this.checkGuard(
+      const guardCheck = await this.checkGuard(
         [message, output].filter(Boolean).join('\n'),
         'handoff_step',
         actor,
@@ -973,7 +975,7 @@ export class DkgMiniMcpServer {
         : this.store.isSelfOrOwnedActor(resolvedTarget.recipient.handle));
 
     const combinedBody = instructions ? `${goal}\n\n${instructions}` : goal;
-    const guardCheck = this.checkGuard(
+    const guardCheck = await this.checkGuard(
       [title, goal, instructions, ...files].filter(Boolean).join('\n'),
       'handoff_input',
       senderOverride?.handle ?? fromAgent ?? this.store.getSelfIdentity().handle,
@@ -1102,7 +1104,7 @@ export class DkgMiniMcpServer {
       ? args.steps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : [];
 
-    const guardCheck = this.checkGuard(
+    const guardCheck = await this.checkGuard(
       [title, body, ...steps].filter(Boolean).join('\n'),
       'ai_assist',
       this.store.getSelfIdentity().handle,

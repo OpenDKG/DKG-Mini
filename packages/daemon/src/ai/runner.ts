@@ -421,12 +421,16 @@ export class AgentRunner {
     return handoff.targetAgentRuntime === 'ollama' ? 'ollama-text' : 'opencode';
   }
 
-  private createRun(item: WorkspaceItem, options?: { bypassApproval?: boolean }): HandoffRun {
-    const handoff = buildHandoffFromItem(item, this.store);
+  private buildGuardText(item: WorkspaceItem, handoff: AgentHandoffPayload): string {
     const attachmentTexts = (item.attachments ?? [])
       .map((a) => a.extractedText)
       .filter((t): t is string => Boolean(t && t.trim()));
-    const combinedText = [handoff.instructions, ...handoff.contextNotes, ...attachmentTexts].join('\n');
+    return [handoff.instructions, ...handoff.contextNotes, ...attachmentTexts].join('\n');
+  }
+
+  private createRun(item: WorkspaceItem, options?: { bypassApproval?: boolean }): HandoffRun {
+    const handoff = buildHandoffFromItem(item, this.store);
+    const combinedText = this.buildGuardText(item, handoff);
     const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
     const policy = this.store.getHandoffPolicy();
     const { trust, remote, autoAccept } = this.resolveReceiverTrust(item, handoff);
@@ -588,7 +592,7 @@ export class AgentRunner {
     item: WorkspaceItem,
     handoff: AgentHandoffPayload,
     live: LiveRun,
-    loopOptions: { startStep: number; approvedStep?: number },
+    loopOptions: { startStep: number; approvedStep?: number; skipInputScan?: boolean },
   ): void {
     const promise = this.executeLoop(runId, item, handoff, live, loopOptions).catch(async (err) => {
       if (live.stopped) return undefined as unknown as HandoffRun;
@@ -648,6 +652,7 @@ export class AgentRunner {
     const pausedStep = internals?.pausedStep;
     const startStep = pausedStep ?? (run.stepsUsed > 0 ? run.stepsUsed + 1 : 1);
     const approvedStep = pausedStep ?? (run.stepsUsed > 0 ? startStep : undefined);
+    const skipInputScan = run.pendingApproval?.kind === 'start';
 
     const updatedRun = this.store.updateHandoffRun(runId, {
       status: 'running',
@@ -670,7 +675,7 @@ export class AgentRunner {
         resolveHandoffWorkspace({ dataDir: this.dataDir, itemId: item.id, repoPath: handoff.repoPath, workspaceRoots: policy.workspaceRoots }).dir;
       live = this.createLive(updatedRun, updatedItem, handoff, workspaceDir, trust, policy.allowEditsWithoutAsking);
     }
-    this.launch(runId, updatedItem, handoff, live, { startStep, approvedStep });
+    this.launch(runId, updatedItem, handoff, live, { startStep, approvedStep, skipInputScan });
     return updatedRun;
   }
 
@@ -783,7 +788,7 @@ export class AgentRunner {
     item: WorkspaceItem,
     handoff: AgentHandoffPayload,
     live: LiveRun,
-    loopOptions: { startStep: number; approvedStep?: number },
+    loopOptions: { startStep: number; approvedStep?: number; skipInputScan?: boolean },
   ): Promise<HandoffRun> {
     const maxSteps = Math.max(1, Math.min(handoff.maxSteps ?? 15, 50));
     const stepTimeoutMs = Math.max(1000, Math.min(handoff.stepTimeoutMs ?? 60_000, 300_000));
@@ -791,6 +796,85 @@ export class AgentRunner {
     let lastErrorNorm = '';
     let consecutiveSameErrors = 0;
     let run = this.store.getHandoffRun(runId)!;
+
+    // Async Umanitek Blackbox deep scan runs before the first step only when an
+    // external Umanitek runtime is actually installed (local heuristics already ran
+    // synchronously in createRun; skipping this await preserves immediate step start).
+    if (loopOptions.startStep === 1 && !loopOptions.skipInputScan && this.guard.getCliInfo().runtimeInstalled) {
+      const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
+      const trust = this.resolveReceiverTrust(item, handoff).trust;
+      const guardResult = await this.guard.scan({
+        text: this.buildGuardText(item, handoff),
+        source: 'handoff_input',
+        mode: guardMode,
+        trustLevel: trust,
+      });
+
+      if (live.stopped || live.controller.signal.aborted) return run;
+
+      if (
+        guardResult.action === 'block' ||
+        guardResult.action === 'quarantine' ||
+        guardResult.findings.some((f) => f.engine === 'umanitek_blackbox')
+      ) {
+        this.recordAndBroadcastSecurityEvent('handoff_input', item.id, handoff.sourceHandle, guardResult);
+      }
+
+      if (guardResult.action === 'block') {
+        const summary = guardResult.findings.map((f) => f.message).slice(0, 2).join('; ');
+        const errorMsg = `BLACKBOX_BLOCKED: Umanitek Blackbox blocked handoff input${summary ? ` — ${summary}` : ''}`;
+        return this.finish(runId, item, live, {
+          status: 'failed',
+          endReason: 'blocked',
+          error: errorMsg,
+          stepsUsed: 0,
+          abort: true,
+          peekTitle: `Blackbox blocked: ${item.title}`,
+        });
+      }
+
+      if (guardResult.action === 'quarantine') {
+        const summary =
+          guardResult.findings.map((f) => f.message).slice(0, 2).join('; ') || 'Umanitek Blackbox quarantine';
+        const reasons = [`Blackbox Guard flagged potential threat: ${summary}`];
+        const reason = `${reasons.map((r) => r.replace(/\.+$/, '')).join('; ')}. Runs in ${live.workspaceDir} via ${live.execution.executor}.`;
+        this.store.setHandoffRunInternals(runId, { pausedStep: null });
+        run = this.store.updateHandoffRun(runId, {
+          status: 'awaiting_approval',
+          stepsUsed: 0,
+          requiresApprovalReason: reason,
+          pendingApproval: {
+            kind: 'start',
+            risk: 'destructive',
+            reasons,
+            senderTrust: trust,
+            workspaceDir: live.workspaceDir,
+            runtime: live.execution.executor,
+          },
+        })!;
+        this.log(runId, item.id, 'warn', reason);
+        this.broadcast({ type: 'handoff_status', run });
+        this.broadcast({ type: 'bot_mood', mood: 'alert', reason });
+        this.emitPeekNotification({
+          mode: 'handoff',
+          title: `Guard approval needed: ${item.title}`,
+          body: reason,
+          itemId: item.id,
+          actionLabel: 'Approve',
+        });
+        await this.notifyStatusChange(run, item);
+        return run;
+      }
+
+      if (guardResult.action === 'flag' && guardResult.findings.length > 0) {
+        this.log(
+          runId,
+          item.id,
+          'warn',
+          `Blackbox Guard flagged handoff input (${guardMode}): ${guardResult.findings.map((f) => f.message).join('; ')}`,
+        );
+      }
+    }
 
     for (let step = loopOptions.startStep; step <= maxSteps; step++) {
       if (live.stopped) return run;
@@ -851,11 +935,13 @@ export class AgentRunner {
         analysis = analyzeCommand(stepResult.proposedCommand, { workspaceDir: live.workspaceDir, dataDir: this.realDataDir() });
         const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
         const trustLevel = this.resolveReceiverTrust(item, handoff).trust;
-        const stepScan = this.guard.scanSync({
+        const stepScan = await this.guard.scan({
           text: stepResult.proposedCommand,
           source: 'handoff_step',
           mode: guardMode,
           trustLevel,
+          toolName: 'run_command',
+          toolArgs: { command: stepResult.proposedCommand },
         });
         if (stepScan.findings.length > 0) {
           this.recordAndBroadcastSecurityEvent('handoff_step', item.id, handoff.targetHandle, stepScan);

@@ -364,6 +364,16 @@ export const GuardFindingSchema = z.object({
 });
 export type GuardFinding = z.infer<typeof GuardFindingSchema>;
 
+/** How much of a scan was actually evaluated by the pinned Umanitek Agent Blackbox shim. */
+export const UmanitekCoverageSchema = z.enum([
+  'evaluated',
+  'not_installed',
+  'unavailable',
+  'timed_out',
+  'guard_error',
+]);
+export type UmanitekCoverage = z.infer<typeof UmanitekCoverageSchema>;
+
 export const GuardScanResultSchema = z.object({
   safe: z.boolean(),
   action: GuardVerdictActionSchema,
@@ -372,6 +382,10 @@ export const GuardScanResultSchema = z.object({
   engineUsed: z.enum(['local_heuristic', 'umanitek_blackbox', 'hybrid']),
   findings: z.array(GuardFindingSchema),
   checkedAt: z.string(),
+  /** Umanitek coverage for this scan; absent means the caller used the synchronous local fast-path. */
+  umanitekCoverage: UmanitekCoverageSchema.optional(),
+  /** Human-readable reason a scan fell back from Umanitek to the local fast-path rules. */
+  degradedReason: z.string().optional(),
 });
 export type GuardScanResult = z.infer<typeof GuardScanResultSchema>;
 
@@ -390,6 +404,24 @@ export const SecurityEventSchema = z.object({
 });
 export type SecurityEvent = z.infer<typeof SecurityEventSchema>;
 
+/** Lifecycle state of the on-demand, managed Umanitek Agent Blackbox runtime install. */
+export const UmanitekInstallStateSchema = z.enum([
+  'not_installed',
+  'installing',
+  'ready',
+  'degraded',
+  'error',
+]);
+export type UmanitekInstallState = z.infer<typeof UmanitekInstallStateSchema>;
+
+/** Which engine actually produced the guard decisions. */
+export const BlackboxActiveEngineSchema = z.enum([
+  'umanitek_blackbox',
+  'local_heuristic',
+  'degraded',
+]);
+export type BlackboxActiveEngine = z.infer<typeof BlackboxActiveEngineSchema>;
+
 export const BlackboxStatusSchema = z.object({
   mode: GuardModeSchema,
   umanitekCliAvailable: z.boolean(),
@@ -400,6 +432,17 @@ export const BlackboxStatusSchema = z.object({
   flaggedCount: z.number().int().min(0),
   healthState: ServiceHealthStateSchema.optional(),
   lastError: z.string().optional(),
+  /** True once the managed Umanitek runtime files are unpacked on disk. */
+  umanitekRuntimeInstalled: z.boolean().optional(),
+  /** True only when the pinned Umanitek shim answered a live health probe. */
+  umanitekRuntimeReady: z.boolean().optional(),
+  umanitekVersion: z.string().optional(),
+  umanitekUpstreamCommit: z.string().optional(),
+  umanitekInstallState: UmanitekInstallStateSchema.optional(),
+  umanitekInstallError: z.string().optional(),
+  umanitekRulesetSyncedAt: z.string().optional(),
+  umanitekRulesetCount: z.number().int().min(0).optional(),
+  activeEngine: BlackboxActiveEngineSchema.optional(),
 });
 export type BlackboxStatus = z.infer<typeof BlackboxStatusSchema>;
 

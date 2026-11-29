@@ -1063,6 +1063,42 @@ export const daemonApi = {
     }),
 };
 
+export async function installBlackboxRuntime(): Promise<{
+  ok: boolean;
+  status?: BlackboxStatus;
+  health?: ServicesHealthSnapshot;
+  error?: string;
+}> {
+  return apiFetch<{
+    ok: boolean;
+    status?: BlackboxStatus;
+    health?: ServicesHealthSnapshot;
+    error?: string;
+  }>('/api/security/blackbox/install', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function syncBlackboxRuleset(): Promise<{
+  ok: boolean;
+  synced?: boolean;
+  rulesetCount?: number;
+  rulesetSyncedAt?: string;
+  error?: string;
+}> {
+  return apiFetch<{
+    ok: boolean;
+    synced?: boolean;
+    rulesetCount?: number;
+    rulesetSyncedAt?: string;
+    error?: string;
+  }>('/api/security/blackbox/sync', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 export function connectDaemonWs(
   onEvent: (event: DaemonWsEvent) => void,
   onConnectionChange: (connected: boolean) => void,

@@ -1653,7 +1653,7 @@ export class DkgBridge {
             this.handleLegacyV1Rejection(decoded.packetId);
           } else if (decoded.kind === 'v2') {
             this.lastImportDeferredByRateLimit = false;
-            if (this.importPacket(decoded.packet)) imported += 1;
+            if (await this.importPacket(decoded.packet)) imported += 1;
             deferredThisRow = this.lastImportDeferredByRateLimit;
           }
           if (deferredThisRow) {
@@ -1771,7 +1771,7 @@ export class DkgBridge {
   }
 
   /** Applies one authenticated v2 inbound packet; returns true when an item was created or updated. */
-  private importPacket(packet: SwmWirePacket): boolean {
+  private async importPacket(packet: SwmWirePacket): Promise<boolean> {
     this.lastImportDeferredByRateLimit = false;
     if (this.store.hasSeenSwmPacket(packet.packetId)) return false;
 
@@ -2063,7 +2063,7 @@ export class DkgBridge {
       .join('\n');
 
     const guardMode = this.store.getRuntimeSettings(this.config).guardMode;
-    const scan = this.guard.scanSync({
+    const scan = await this.guard.scan({
       text: inboundText,
       source: 'swm_inbound',
       mode: guardMode,
