@@ -127,6 +127,20 @@ export function StickyWorkspace({
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('mouseup', disarm);
+    window.addEventListener('dragend', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('mouseup', disarm);
+      window.removeEventListener('dragend', disarm);
+    };
+  }, [armedDragId]);
 
   const [draftSticky, setDraftSticky] = useState<{ color: StickyColor; text: string } | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -280,6 +294,7 @@ export function StickyWorkspace({
     const sourceId = draggedId || e.dataTransfer.getData('text/plain');
     setDraggedId(null);
     setDragOverId(null);
+    setArmedDragId(null);
     if (!sourceId || sourceId === targetId) return;
     const ids = sorted.map((s) => s.id);
     const fromIdx = ids.indexOf(sourceId);
@@ -486,7 +501,7 @@ export function StickyWorkspace({
               <div
                 key={item.id}
                 data-item-id={item.id}
-                draggable={!dragDisabled}
+                draggable={armedDragId === item.id && !dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -500,6 +515,7 @@ export function StickyWorkspace({
                 onDragEnd={() => {
                   setDraggedId(null);
                   setDragOverId(null);
+                  setArmedDragId(null);
                 }}
                 className={cn(
                   'min-w-0 rounded-2xl transition-opacity',
@@ -526,7 +542,9 @@ export function StickyWorkspace({
                     <div className="flex min-w-0 items-center gap-0.5">
                       <span
                         title="Drag to reorder sticky"
-                        className="cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                        onPointerDown={() => setArmedDragId(item.id)}
+                        onMouseDown={() => setArmedDragId(item.id)}
+                        className="select-none-chrome cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
                       >
                         <GripVertical size={11} />
                       </span>

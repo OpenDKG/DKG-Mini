@@ -2883,7 +2883,7 @@ export function App() {
     );
   }, [daemonOnline, waitingKey, queuedSyncCount, filterOutDeleted]);
 
-  const handleContextMenu = useCallback((e: MouseEvent) => {
+  const handleContextMenu = useCallback((e: MouseEvent | globalThis.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const rawTarget = e.target as HTMLElement | null;
@@ -2918,6 +2918,15 @@ export function App() {
       selectionEnd,
     });
   }, []);
+
+  useEffect(() => {
+    const onGlobalContextMenu = (e: globalThis.MouseEvent) => {
+      if (e.defaultPrevented) return;
+      handleContextMenu(e);
+    };
+    window.addEventListener('contextmenu', onGlobalContextMenu);
+    return () => window.removeEventListener('contextmenu', onGlobalContextMenu);
+  }, [handleContextMenu]);
 
   const handleHeaderDragPointerDown = (e: PointerEvent<HTMLElement>) => {
     if (e.button !== 0 || isFullScreenMobile) return;

@@ -42,6 +42,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
+import { writeTauriClipboardText } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
 import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
@@ -199,6 +200,7 @@ export function HandoffWorkspace({
   const [expandedItemIds, setExpandedItemIds] = useState<Record<string, boolean>>({});
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
   const [copiedOutputId, setCopiedOutputId] = useState<string | null>(null);
+  const [copiedErrorId, setCopiedErrorId] = useState<string | null>(null);
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
   const [retryingItemId, setRetryingItemId] = useState<string | null>(null);
@@ -209,6 +211,7 @@ export function HandoffWorkspace({
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
 
   const theme = useResolvedModeTheme('handoff', customization);
 
@@ -433,6 +436,19 @@ export function HandoffWorkspace({
     return () => window.removeEventListener('pointerup', resetDragLock);
   }, []);
 
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('mouseup', disarm);
+    window.addEventListener('dragend', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('mouseup', disarm);
+      window.removeEventListener('dragend', disarm);
+    };
+  }, [armedDragId]);
+
   const orderedItems = [...items].sort((a, b) => {
     if (a.sortOrder !== undefined || b.sortOrder !== undefined) {
       return (a.sortOrder ?? Number.MAX_SAFE_INTEGER) - (b.sortOrder ?? Number.MAX_SAFE_INTEGER);
@@ -538,6 +554,7 @@ export function HandoffWorkspace({
     const sourceId = draggedId || e.dataTransfer.getData('text/plain');
     setDraggedId(null);
     setDragOverId(null);
+    setArmedDragId(null);
     if (!sourceId || sourceId === targetId) return;
     const ids = orderedItems.map((it) => it.id);
     const fromIdx = ids.indexOf(sourceId);
@@ -889,7 +906,7 @@ export function HandoffWorkspace({
             return (
               <div
                 key={item.id}
-                draggable={!dragDisabled}
+                draggable={armedDragId === item.id && !dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -903,6 +920,7 @@ export function HandoffWorkspace({
                 onDragEnd={() => {
                   setDraggedId(null);
                   setDragOverId(null);
+                  setArmedDragId(null);
                 }}
                 className={cn(
                   'min-w-0 rounded-2xl transition-opacity',
@@ -932,7 +950,9 @@ export function HandoffWorkspace({
                     <div className="flex min-w-0 flex-1 items-start gap-1.5">
                       <span
                         title="Drag to reorder handoffs"
-                        className="mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                        onPointerDown={() => setArmedDragId(item.id)}
+                        onMouseDown={() => setArmedDragId(item.id)}
+                        className="select-none-chrome mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
                       >
                         <GripVertical size={13} />
                       </span>
@@ -1069,7 +1089,7 @@ export function HandoffWorkspace({
                           </div>
                           <div
                             className={cn(
-                              'whitespace-pre-wrap break-words text-[11px] leading-relaxed text-emerald-100/90',
+                              'select-text cursor-text whitespace-pre-wrap break-words text-[11px] leading-relaxed text-emerald-100/90',
                               !outputExpanded && 'cozy-scroll max-h-32 overflow-y-auto',
                             )}
                           >
@@ -1189,7 +1209,7 @@ export function HandoffWorkspace({
                             ) : (
                               <AlertTriangle size={13} className="mt-0.5 shrink-0 text-rose-400" />
                             )}
-                            <div className="min-w-0 flex-1 break-words">
+                            <div className="min-w-0 flex-1 select-text cursor-text break-words">
                               {isBlackboxError && (
                                 <span className="font-mono-axiom mr-1.5 inline-block rounded bg-rose-500/25 px-1.5 py-0.5 text-[9px] font-bold uppercase text-rose-200">
                                   Blackbox Guard
@@ -1208,6 +1228,30 @@ export function HandoffWorkspace({
                                 </p>
                               )}
                             </div>
+                            <button
+                              type="button"
+                              onPointerDown={() => setDragDisabled(true)}
+                              onClick={() => {
+                                const toCopy =
+                                  errText ||
+                                  (isCircuitBroken
+                                    ? 'Handoff auto-stopped by circuit breaker.'
+                                    : 'Handoff run failed.');
+                                void writeTauriClipboardText(toCopy).then(() => {
+                                  setCopiedErrorId(item.id);
+                                  setTimeout(
+                                    () => setCopiedErrorId((cur) => (cur === item.id ? null : cur)),
+                                    1600,
+                                  );
+                                });
+                              }}
+                              title="Copy error message"
+                              aria-label="Copy error message"
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200 transition hover:bg-rose-500/35"
+                            >
+                              {copiedErrorId === item.id ? <Check size={10} /> : <Copy size={10} />}
+                              <span>{copiedErrorId === item.id ? 'Copied' : 'Copy'}</span>
+                            </button>
                           </div>
 
                           {isFailedOrBroken && (
@@ -1313,7 +1357,7 @@ export function HandoffWorkspace({
                   {/* Live streamed logs */}
                   {cardExpanded && run && logsOpen && (
                     <div
-                      className="cozy-scroll mt-2 max-h-56 overflow-y-auto rounded-xl p-2 font-mono-axiom text-[10px] leading-relaxed"
+                      className="cozy-scroll select-text cursor-text mt-2 max-h-56 overflow-y-auto rounded-xl p-2 font-mono-axiom text-[10px] leading-relaxed"
                       style={{
                         background: 'rgba(8, 10, 18, 0.85)',
                         border: '1px solid var(--border-subtle)',

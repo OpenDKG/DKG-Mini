@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Loader2, Sparkles, X } from 'lucide-react';
 import {
@@ -12,6 +12,16 @@ import {
   type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
+import {
+  getAiAssistSnapshot,
+  registerAiAssistApply,
+  setAiAssistError,
+  setAiAssistOpen,
+  setAiAssistPrompt,
+  setAiAssistProvider,
+  startAiAssistJob,
+  subscribeAiAssist,
+} from '../../lib/aiAssistStore';
 import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
 import { useResolvedModeTheme } from '../../lib/customizationContext';
@@ -27,6 +37,7 @@ export interface AiActionChip {
 
 interface AiAssistBarProps {
   mode: WorkspaceMode;
+  persistKey?: string;
   daemonOnline?: boolean;
   customization?: UiCustomization;
   compact?: boolean;
@@ -341,6 +352,7 @@ export async function invokeAiAssist(
 
 export function AiAssistBar({
   mode,
+  persistKey,
   daemonOnline = true,
   compact = true,
   defaultOpen = false,
@@ -360,12 +372,20 @@ export function AiAssistBar({
   onApply,
   className,
 }: AiAssistBarProps) {
-  const [internalOpen, setInternalOpen] = useState(!compact || defaultOpen);
-  const isOpen = controlledOpen ?? internalOpen;
+  const jobKey = persistKey ?? `${mode}:${triggerLabel}`;
+  const snapshot = useSyncExternalStore(
+    useCallback((cb) => subscribeAiAssist(jobKey, cb), [jobKey]),
+    () => getAiAssistSnapshot(jobKey),
+    () => getAiAssistSnapshot(jobKey),
+  );
+  const { prompt, loading, error, providerUsed, appliedFlash } = snapshot;
+  const isOpen = controlledOpen ?? snapshot.open ?? (!compact || defaultOpen);
   const setOpen = (next: boolean) => {
-    setInternalOpen(next);
+    setAiAssistOpen(jobKey, next);
     onOpenChange?.(next);
   };
+  const setPrompt = (next: string) => setAiAssistPrompt(jobKey, next);
+  const setError = (next: string | null) => setAiAssistError(jobKey, next);
 
   const chips = actions ?? DEFAULT_ACTIONS_BY_MODE[mode];
   const initialChip =
@@ -374,19 +394,20 @@ export function AiAssistBar({
   const [selectedAction, setSelectedAction] = useState<AiAssistAction>(
     defaultAction ?? initialChip?.action ?? 'draft',
   );
-  const [prompt, setPrompt] = useState('');
   const [tone, setTone] = useState<AiAssistTone>('concise');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [providerUsed, setProviderUsed] = useState<string | null>(null);
-  const [appliedFlash, setAppliedFlash] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const latestOnApplyRef = useRef(onApply);
+  latestOnApplyRef.current = onApply;
+
+  useEffect(() => {
+    return registerAiAssistApply(jobKey, (res) => latestOnApplyRef.current(res));
+  }, [jobKey]);
 
   useEffect(() => {
     if (externalProviderUsed) {
-      setProviderUsed(externalProviderUsed);
+      setAiAssistProvider(jobKey, externalProviderUsed);
     }
-  }, [externalProviderUsed]);
+  }, [externalProviderUsed, jobKey]);
 
   const theme = useResolvedModeTheme(mode);
   const effectiveLoading = loading || externalLoading;
@@ -409,37 +430,25 @@ export function AiAssistBar({
       return;
     }
 
-    setError(null);
-    setLoading(true);
-    try {
-      const trimmedTitle = currentTitle?.trim().slice(0, 300);
-      const trimmedBody = currentBody?.trim().slice(0, 8000);
-      const trimmedContext = context?.trim().slice(0, 4000);
+    const trimmedTitle = currentTitle?.trim().slice(0, 300);
+    const trimmedBody = currentBody?.trim().slice(0, 8000);
+    const trimmedContext = context?.trim().slice(0, 4000);
 
-      const req: AiAssistRequest = {
-        mode,
-        action: actionToUse,
-        prompt: fallbackPrompt.slice(0, 4000),
-        ...(trimmedTitle ? { currentTitle: trimmedTitle } : {}),
-        ...(trimmedBody ? { currentBody: trimmedBody } : {}),
-        ...(trimmedContext ? { context: trimmedContext } : {}),
-        tone,
-        ...(targetLang ? { targetLanguage: targetLang } : {}),
-      };
+    const req: AiAssistRequest = {
+      mode,
+      action: actionToUse,
+      prompt: fallbackPrompt.slice(0, 4000),
+      ...(trimmedTitle ? { currentTitle: trimmedTitle } : {}),
+      ...(trimmedBody ? { currentBody: trimmedBody } : {}),
+      ...(trimmedContext ? { context: trimmedContext } : {}),
+      tone,
+      ...(targetLang ? { targetLanguage: targetLang } : {}),
+    };
 
-      const result = await invokeAiAssist(req, daemonOnline);
-      setProviderUsed(result.providerUsed);
-      await onApply(result);
-      setAppliedFlash(true);
-      setTimeout(() => setAppliedFlash(false), 1500);
-      if (promptOverride === undefined && prompt.trim()) {
-        setPrompt('');
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'AI assist failed');
-    } finally {
-      setLoading(false);
-    }
+    await startAiAssistJob(jobKey, req, daemonOnline, {
+      clearPromptOnSuccess: promptOverride === undefined && Boolean(prompt.trim()),
+      invokeFn: invokeAiAssist,
+    });
   };
 
   const handleChipClick = (chip: AiActionChip) => {

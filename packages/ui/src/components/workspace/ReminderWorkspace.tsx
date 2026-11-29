@@ -159,6 +159,20 @@ export function ReminderWorkspace({
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('mouseup', disarm);
+    window.addEventListener('dragend', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('mouseup', disarm);
+      window.removeEventListener('dragend', disarm);
+    };
+  }, [armedDragId]);
 
   const theme = useResolvedModeTheme('reminder', customization);
 
@@ -281,6 +295,7 @@ export function ReminderWorkspace({
     const sourceId = draggedId || e.dataTransfer.getData('text/plain');
     setDraggedId(null);
     setDragOverId(null);
+    setArmedDragId(null);
     if (!sourceId || sourceId === targetId) return;
     const ids = sorted.map((it) => it.id);
     const fromIdx = ids.indexOf(sourceId);
@@ -550,7 +565,7 @@ export function ReminderWorkspace({
               <div
                 key={item.id}
                 data-item-id={item.id}
-                draggable={!dragDisabled}
+                draggable={armedDragId === item.id && !dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -564,6 +579,7 @@ export function ReminderWorkspace({
                 onDragEnd={() => {
                   setDraggedId(null);
                   setDragOverId(null);
+                  setArmedDragId(null);
                 }}
                 className={cn(
                   'min-w-0 rounded-2xl transition-opacity',
@@ -592,7 +608,9 @@ export function ReminderWorkspace({
                     <div className="flex min-w-0 flex-1 items-center gap-2">
                       <span
                         title="Drag to reorder reminders"
-                        className="shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                        onPointerDown={() => setArmedDragId(item.id)}
+                        onMouseDown={() => setArmedDragId(item.id)}
+                        className="select-none-chrome shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
                       >
                         <GripVertical size={13} />
                       </span>

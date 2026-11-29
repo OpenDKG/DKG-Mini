@@ -128,19 +128,26 @@ export function ContextMenu({
   const handlePaste = async () => {
     const clip = await readTauriClipboardText();
     const target = menu.targetEl ?? document.activeElement;
-    if (clip && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+    let pasteText = clip;
+    if (!pasteText && navigator.clipboard?.readText) {
+      pasteText = await navigator.clipboard.readText().catch(() => '');
+    }
+    if (pasteText && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
       const start = menu.selectionStart ?? target.selectionStart ?? target.value.length;
       const end = menu.selectionEnd ?? target.selectionEnd ?? target.value.length;
-      const next = target.value.slice(0, start) + clip + target.value.slice(end);
+      const next = target.value.slice(0, start) + pasteText + target.value.slice(end);
       const setter = Object.getOwnPropertyDescriptor(
         Object.getPrototypeOf(target),
         'value',
       )?.set;
       setter?.call(target, next);
       target.dispatchEvent(new Event('input', { bubbles: true }));
-      const caret = start + clip.length;
+      const caret = start + pasteText.length;
       target.focus();
       target.setSelectionRange(caret, caret);
+    } else if (pasteText && target instanceof HTMLElement && target.isContentEditable) {
+      target.focus();
+      document.execCommand?.('insertText', false, pasteText);
     } else {
       document.execCommand?.('paste');
     }
@@ -154,10 +161,11 @@ export function ContextMenu({
       target.select();
     } else {
       const sel = window.getSelection();
-      const mainEl = document.querySelector('main');
-      if (sel && mainEl) {
+      const dialogEl = document.querySelector('[role="dialog"]');
+      const scopeEl = dialogEl ?? document.querySelector('main');
+      if (sel && scopeEl) {
         const range = document.createRange();
-        range.selectNodeContents(mainEl);
+        range.selectNodeContents(scopeEl);
         sel.removeAllRanges();
         sel.addRange(range);
       } else {

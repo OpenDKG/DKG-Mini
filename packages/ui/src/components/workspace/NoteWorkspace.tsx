@@ -117,7 +117,10 @@ export function NoteWorkspace({
       { kind: 'self', actorId: selfIdentity.actorId, handle: selfIdentity.handle, displayName: 'Only Me' },
     ],
   });
-  const [pendingAiDraft, setPendingAiDraft] = useState<{ title: string; body: string } | null>(null);
+  const [pendingAiDraft, setPendingAiDraft] = usePersistedDraft<{ title: string; body: string } | null>(
+    'note:pendingAiDraft',
+    null,
+  );
   const [aiDraftTarget, setAiDraftTarget] = useState<TeamRecipientPickerValue>({
     visibility: 'private',
     recipients: [
@@ -130,6 +133,20 @@ export function NoteWorkspace({
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('mouseup', disarm);
+    window.addEventListener('dragend', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('mouseup', disarm);
+      window.removeEventListener('dragend', disarm);
+    };
+  }, [armedDragId]);
 
   const theme = useResolvedModeTheme('note', customization);
   const ownKeys = ownActorKeys(selfIdentity, localAgents);
@@ -259,6 +276,7 @@ export function NoteWorkspace({
     const sourceId = draggedId || e.dataTransfer.getData('text/plain');
     setDraggedId(null);
     setDragOverId(null);
+    setArmedDragId(null);
     if (!canReorder || !sourceId || sourceId === targetId) return;
     const ids = orderedItems.map((it) => it.id);
     const fromIdx = ids.indexOf(sourceId);
@@ -494,7 +512,7 @@ export function NoteWorkspace({
               <div
                 key={item.id}
                 data-item-id={item.id}
-                draggable={canReorder && !dragDisabled && !edit}
+                draggable={canReorder && armedDragId === item.id && !dragDisabled && !edit}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   if (!canReorder) return;
@@ -509,6 +527,7 @@ export function NoteWorkspace({
                 onDragEnd={() => {
                   setDraggedId(null);
                   setDragOverId(null);
+                  setArmedDragId(null);
                 }}
                 className={cn(
                   'min-w-0 rounded-2xl transition-opacity',
@@ -532,7 +551,9 @@ export function NoteWorkspace({
                       {canReorder && (
                         <span
                           title="Drag to reorder notes"
-                          className="mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                          onPointerDown={() => setArmedDragId(item.id)}
+                          onMouseDown={() => setArmedDragId(item.id)}
+                          className="select-none-chrome mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
                         >
                           <GripVertical size={13} />
                         </span>

@@ -145,6 +145,7 @@ export function PlanWorkspace({
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
+  const [armedDragId, setArmedDragId] = useState<string | null>(null);
 
   const theme = useResolvedModeTheme('plan', customization);
 
@@ -195,6 +196,19 @@ export function PlanWorkspace({
     window.addEventListener('pointerup', resetDragLock);
     return () => window.removeEventListener('pointerup', resetDragLock);
   }, []);
+
+  useEffect(() => {
+    if (!armedDragId) return;
+    const disarm = () => setArmedDragId(null);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('mouseup', disarm);
+    window.addEventListener('dragend', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('mouseup', disarm);
+      window.removeEventListener('dragend', disarm);
+    };
+  }, [armedDragId]);
 
   const orderedItems = [...items].sort((a, b) => {
     if (a.sortOrder !== undefined || b.sortOrder !== undefined) {
@@ -371,6 +385,7 @@ export function PlanWorkspace({
     const sourceId = draggedId || e.dataTransfer.getData('text/plain');
     setDraggedId(null);
     setDragOverId(null);
+    setArmedDragId(null);
     if (!sourceId || sourceId === targetId) return;
     const ids = orderedItems.map((it) => it.id);
     const fromIdx = ids.indexOf(sourceId);
@@ -507,7 +522,7 @@ export function PlanWorkspace({
               <div
                 key={item.id}
                 data-item-id={item.id}
-                draggable={!dragDisabled}
+                draggable={armedDragId === item.id && !dragDisabled}
                 onDragStart={(e) => handleDragStart(e, item.id)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -521,6 +536,7 @@ export function PlanWorkspace({
                 onDragEnd={() => {
                   setDraggedId(null);
                   setDragOverId(null);
+                  setArmedDragId(null);
                 }}
                 className={cn(
                   'min-w-0 rounded-2xl transition-opacity',
@@ -543,7 +559,9 @@ export function PlanWorkspace({
                     <div className="flex min-w-0 flex-1 items-start gap-1.5">
                       <span
                         title="Drag to reorder plans"
-                        className="mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
+                        onPointerDown={() => setArmedDragId(item.id)}
+                        onMouseDown={() => setArmedDragId(item.id)}
+                        className="select-none-chrome mt-0.5 shrink-0 cursor-grab text-[var(--text-muted)] opacity-55 transition hover:opacity-100 group-hover:opacity-100 active:cursor-grabbing"
                       >
                         <GripVertical size={13} />
                       </span>
