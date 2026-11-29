@@ -15,12 +15,13 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type RecipientRef,
+  type UiCustomization,
   type WorkspaceItem,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 import { DeliveryBadge } from './DeliveryBadge';
 import { deliveryState, ownActorKeys } from '../../lib/itemState';
@@ -31,6 +32,7 @@ interface MessageWorkspaceProps {
   selfIdentity: ActorIdentity;
   localAgents?: ActorIdentity[];
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onRetrySync?: (itemId: string) => Promise<void>;
   onAckItem: (itemId: string) => Promise<void>;
   onReplyTo: (recipient: RecipientRef) => void;
@@ -51,6 +53,7 @@ export function MessageWorkspace({
   selfIdentity,
   localAgents = [],
   daemonOnline = false,
+  customization,
   onRetrySync,
   onAckItem,
   onReplyTo,
@@ -62,7 +65,7 @@ export function MessageWorkspace({
   const [aiReplyingId, setAiReplyingId] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
-  const theme = MODE_THEMES.message;
+  const theme = useResolvedModeTheme('message', customization);
   const ownKeys = ownActorKeys(selfIdentity, localAgents);
   // #226 motion polish: keep the feed calm for users who ask for reduced motion.
   const prefersReducedMotion = useReducedMotion();

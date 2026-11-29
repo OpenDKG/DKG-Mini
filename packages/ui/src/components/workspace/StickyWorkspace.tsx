@@ -23,17 +23,18 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   STICKY_COLORS,
   type ActorIdentity,
   type RecipientRef,
   type StickyColor,
   type StickyMeta,
   type TeamGroup,
+  type UiCustomization,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY, STICKY_PALETTE } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 import { DeliveryBadge } from './DeliveryBadge';
 import { deliveryState, ownActorKeys } from '../../lib/itemState';
@@ -51,6 +52,7 @@ interface StickyWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onUpdateSticky: (id: string, sticky: StickyMeta) => Promise<void>;
   onUpdateStickyContent?: (id: string, title: string, body: string) => Promise<void>;
   onQuickCreate: (color: StickyColor, target?: TeamRecipientPickerValue) => Promise<void>;
@@ -85,6 +87,7 @@ export function StickyWorkspace({
   localAgents,
   teams = [],
   daemonOnline = true,
+  customization,
   onUpdateSticky,
   onUpdateStickyContent,
   onQuickCreate,
@@ -125,7 +128,17 @@ export function StickyWorkspace({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
-  const theme = MODE_THEMES.sticky;
+  const [draftSticky, setDraftSticky] = useState<{ color: StickyColor; text: string } | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (draftSticky) {
+      draftTextareaRef.current?.focus();
+    }
+  }, [draftSticky?.color]);
+
+  const theme = useResolvedModeTheme('sticky', customization);
   // #226 motion polish: respect reduced-motion and avoid decorative hover work.
   const prefersReducedMotion = useReducedMotion();
 
@@ -303,9 +316,10 @@ export function StickyWorkspace({
                 <button
                   key={color}
                   type="button"
+                  data-compact-dot="true"
                   aria-label={`New ${palette.label} sticky`}
                   title={`New ${palette.label} sticky`}
-                  onClick={() => void onQuickCreate(color, stickyTarget)}
+                  onClick={() => setDraftSticky({ color, text: '' })}
                   className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-white/30 transition hover:scale-110"
                   style={{ backgroundColor: palette.swatch }}
                 >
@@ -374,7 +388,74 @@ export function StickyWorkspace({
         </div>
       )}
 
-      {sorted.length === 0 ? (
+      {draftSticky && (() => {
+        const draftPalette = STICKY_PALETTE[draftSticky.color];
+        const saveDraft = async () => {
+          const text = draftSticky.text.trim();
+          if (!text || savingDraft) return;
+          setSavingDraft(true);
+          try {
+            const firstLine = text.split(/\r?\n/)[0]?.trim() || text;
+            const title = firstLine.length <= 48 ? firstLine : `${firstLine.slice(0, 45).trim()}...`;
+            if (onCreateAiSticky) {
+              await onCreateAiSticky(title, text, draftSticky.color, stickyTarget);
+            } else {
+              await onQuickCreate(draftSticky.color, stickyTarget);
+            }
+            setDraftSticky(null);
+          } finally {
+            setSavingDraft(false);
+          }
+        };
+        return (
+          <div
+            className="rounded-2xl p-3"
+            style={{
+              background: draftPalette.darkBg,
+              border: `1.5px solid ${draftPalette.accent}`,
+            }}
+          >
+            <textarea
+              ref={draftTextareaRef}
+              rows={3}
+              aria-label="New sticky note"
+              placeholder="Write a sticky note…"
+              value={draftSticky.text}
+              onChange={(e) => setDraftSticky((cur) => (cur ? { ...cur, text: e.target.value } : null))}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setDraftSticky(null);
+                } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  void saveDraft();
+                }
+              }}
+              className="w-full resize-none bg-transparent text-xs text-white placeholder:text-slate-400 focus:outline-none"
+            />
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setDraftSticky(null)}
+                className="cursor-pointer rounded-lg bg-white/10 px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:bg-white/20"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!draftSticky.text.trim() || savingDraft}
+                onClick={() => void saveDraft()}
+                className="cursor-pointer rounded-lg px-2.5 py-1 text-[10px] font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-45"
+                style={{ backgroundColor: draftPalette.swatch }}
+              >
+                {savingDraft ? 'Saving…' : 'Save Sticky'}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {sorted.length === 0 && !draftSticky ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
           <p className="text-xs font-semibold text-[var(--text-primary)]">
             Your pinboard is clean!

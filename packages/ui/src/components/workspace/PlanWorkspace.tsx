@@ -27,16 +27,17 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type ChecklistStep,
   type RecipientRef,
   type TeamGroup,
+  type UiCustomization,
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { playClickTick } from '../../lib/sound';
 import { cn } from '../../lib/cn';
 import { DeliveryBadge } from './DeliveryBadge';
@@ -65,6 +66,7 @@ interface PlanWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onCreatePlan?: (
     title: string,
     body: string,
@@ -97,6 +99,7 @@ export function PlanWorkspace({
   localAgents,
   teams = [],
   daemonOnline = true,
+  customization,
   onCreatePlan,
   onUpdatePlan,
   onUpdateChecklist,
@@ -143,7 +146,7 @@ export function PlanWorkspace({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
-  const theme = MODE_THEMES.plan;
+  const theme = useResolvedModeTheme('plan', customization);
 
   useEffect(() => {
     const isOpen = shareMenuItemId !== null;

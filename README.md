@@ -14,7 +14,7 @@
 ## What's New in `v0.2.0`
 
 - **Windows-First Desktop Ergonomics (`src-tauri` + `EdgePill`):**
-  - **Hover-to-Expand:** Hovering the collapsed `76×128` edge pill (`150 ms` hover-intent) smoothly expands the `450×660` sidecar, collapsing back after `420 ms` leave-intent unless pinned, typing, voice-active, dragging, or viewing a menu/modal.
+  - **Hover-to-Expand:** Hovering the collapsed `76×128` edge pill (`150 ms` hover-intent) smoothly expands the `496×696` sidecar, collapsing back after `420 ms` leave-intent unless pinned, typing, voice-active, dragging, or viewing a menu/modal.
   - **Free Drag & Work-Area Clamping:** Native OS drag (`start_window_drag`) with persistent `custom_pos` clamped safely inside the active monitor's work area across mode transitions.
   - **Micro-Dot (`44×44`) & System Tray:** Shrink PocketBot to an unobtrusive floating micro-dot with a live SVG progress ring when agent handoffs are running, or hide completely to the system tray (`Alt+Space` / `Ctrl+Shift+Space` restores anytime).
   - **OS Abstraction Layer (`src-tauri/src/platform/`):** Windows Explorer launcher (`CREATE_NO_WINDOW`) for `/captures` and Tray *Open Captures Folder*, with macOS (`open`) / Linux (`xdg-open`) fallbacks ready for Phase 2.
@@ -36,7 +36,7 @@
 +-----------------------------------------------------------------------------+
 | FRONTEND CLIENTS (packages/ui — React 19 + TS + Tailwind + Motion + PWA)    |
 |  +-- Desktop Sidecar (src-tauri / Tauri v2): Micro 44x44 / Pill 76x128 <->  |
-|  |   Expanded 450x660 (Free Drag, Hover-to-Expand, DropShelf, PeekToast)    |
+|  |   Expanded 496x696 (Free Drag, Hover-to-Expand, DropShelf, PeekToast)    |
 |  +-- Mobile / Web PWA: HTTPS via Tailscale Serve or Cloudflare Tunnel       |
 +--------------------------------------+--------------------------------------+
                                        | HTTP + WebSocket (127.0.0.1:43110)
@@ -226,7 +226,7 @@ pnpm tauri:build
 ```
 
 **Desktop Controls:**
-- **Window Modes:** `micro` (`44×44` floating dot with live SVG progress ring), `pill` (`76×128` edge pill), `expanded` (`450×660` sidecar panel), and `hidden` (tray-only).
+- **Window Modes:** `micro` (`44×44` floating dot with live SVG progress ring), `pill` (`76×128` edge pill), `expanded` (`496×696` sidecar panel), and `hidden` (tray-only).
 - **Hover & Drag:** Hover the pill to expand (`150 ms` intent); drag freely anywhere on screen (`custom_pos` clamped to monitor work area); drag files directly onto the pill to open `DropShelf`.
 - **Global Shortcut:** `Alt+Space` (automatic fallback `Ctrl+Shift+Space`) shows/toggles Pocket Bot.
 - **System Tray Menu:** *Show / Toggle Pocket Bot*, *Minimize to Micro-Dot*, *Hide to Tray*, *Dock Right*, *Dock Left*, *Open Captures Folder*, *Quit*.

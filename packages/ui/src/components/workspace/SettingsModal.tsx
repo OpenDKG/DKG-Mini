@@ -552,7 +552,7 @@ export function SettingsModal({
               OBSIDIAN WORKSPACE · V1.2.0
             </p>
             <h3 id="settings-modal-title" className="text-sm font-bold text-[var(--text-primary)]">
-              Appearance, Daemon, Sandbox & OpenDKG
+              Settings
             </h3>
           </div>
           <button
@@ -916,7 +916,7 @@ export function SettingsModal({
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
                 <Server size={13} style={{ color: modeTheme.accentHex }} />
-                <span>Sidecar Daemon Endpoint</span>
+                <span>Local Service Connection</span>
               </span>
               <span
                 className="font-mono-axiom text-[10px] font-semibold"
@@ -943,7 +943,7 @@ export function SettingsModal({
             <label className="mt-2 block">
               <span className="font-mono-axiom flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
                 <Shield size={10} />
-                <span>Optional Device Bearer Token (for Mobile PWA)</span>
+                <span>Optional Access Token (for Mobile PWA)</span>
               </span>
               <input
                 type="password"

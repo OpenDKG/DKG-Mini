@@ -28,7 +28,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type AgentRuntime,
   type GuardMode,
@@ -37,12 +36,14 @@ import {
   type HandoffRun,
   type RecipientRef,
   type TeamGroup,
+  type UiCustomization,
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 import { AiAssistBar } from './AiAssistBar';
 import {
@@ -88,6 +89,7 @@ interface HandoffWorkspaceProps {
   teams?: TeamGroup[];
   guardMode?: GuardMode;
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onCreateHandoff: (payload: {
     instructions: string;
     targetHandle: string;
@@ -180,6 +182,7 @@ export function HandoffWorkspace({
   teams,
   guardMode = 'strict',
   daemonOnline = true,
+  customization,
   onCreateHandoff,
   onRunHandoff,
   onApproveRun,
@@ -207,7 +210,7 @@ export function HandoffWorkspace({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
-  const theme = MODE_THEMES.handoff;
+  const theme = useResolvedModeTheme('handoff', customization);
 
   const legacyAgents = agents ?? NO_ACTORS;
   const teamList = teams ?? NO_TEAMS;

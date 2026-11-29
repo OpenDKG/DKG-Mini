@@ -3,17 +3,18 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Loader2, Sparkles, X } from 'lucide-react';
 import {
-  MODE_THEMES,
   type AiAssistAction,
   type AiAssistRequest,
   type AiAssistResponse,
   type AiAssistTone,
   type ChecklistStep,
   type StickyColor,
+  type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { daemonApi } from '../../lib/api';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 
 export interface AiActionChip {
@@ -27,6 +28,7 @@ export interface AiActionChip {
 interface AiAssistBarProps {
   mode: WorkspaceMode;
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   compact?: boolean;
   defaultOpen?: boolean;
   open?: boolean;
@@ -386,7 +388,7 @@ export function AiAssistBar({
     }
   }, [externalProviderUsed]);
 
-  const theme = MODE_THEMES[mode];
+  const theme = useResolvedModeTheme(mode);
   const effectiveLoading = loading || externalLoading;
   const effectiveError = error ?? externalError;
 

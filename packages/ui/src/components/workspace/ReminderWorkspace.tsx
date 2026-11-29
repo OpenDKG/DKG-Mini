@@ -26,13 +26,14 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type RecipientRef,
   type TeamGroup,
+  type UiCustomization,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { SPRING_COZY } from '../../lib/theme';
 import { useMotionPaused } from '../../lib/visibility';
 import { playReminderAlarm } from '../../lib/sound';
@@ -53,6 +54,7 @@ interface ReminderWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onRetrySync?: (itemId: string) => Promise<void>;
   onCreateReminder: (
     title: string,
@@ -112,6 +114,7 @@ export function ReminderWorkspace({
   localAgents,
   teams = [],
   daemonOnline = true,
+  customization,
   onCreateReminder,
   onRetrySync,
   onSendReminder,
@@ -157,7 +160,7 @@ export function ReminderWorkspace({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
-  const theme = MODE_THEMES.reminder;
+  const theme = useResolvedModeTheme('reminder', customization);
 
   // The countdown clock only ticks while someone can see it.
   const clockPaused = useMotionPaused();

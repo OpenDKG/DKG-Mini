@@ -186,6 +186,7 @@ export function IdentityDrawer({
 
   const [copiedCard, setCopiedCard] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
 
   // Auth session state & Ed25519 / Email OTP flags
@@ -1922,15 +1923,37 @@ export function IdentityDrawer({
                   >
                     <Send size={12} />
                   </button>
-                  <button
-                    type="button"
-                    title="Remove contact"
-                    aria-label={`Remove contact ${c.handle}`}
-                    onClick={() => void onDeleteContact(c.actorId)}
-                    className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                  {confirmRemoveId === c.actorId ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmRemoveId(null);
+                          void onDeleteContact(c.actorId);
+                        }}
+                        className="cursor-pointer rounded-lg bg-rose-500 px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-rose-400"
+                      >
+                        Remove
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveId(null)}
+                        className="cursor-pointer rounded-lg bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:bg-white/20"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      title="Remove contact"
+                      aria-label={`Remove contact ${c.handle}`}
+                      onClick={() => setConfirmRemoveId(c.actorId)}
+                      className="cursor-pointer rounded-lg p-1 text-slate-400 hover:text-rose-400"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

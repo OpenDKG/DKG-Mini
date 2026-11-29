@@ -127,9 +127,9 @@ const VISIBILITY_OPTIONS: Array<{
   hint: string;
   icon: typeof Lock;
 }> = [
-  { value: 'private', label: 'Private', hint: 'Local SQLite + WM only', icon: Lock },
-  { value: 'team_swm', label: 'Team SWM', hint: 'Shared through your DKG node', icon: Globe },
-  { value: 'verifiable_vm', label: 'Verifiable VM', hint: 'SWM + On-chain UAL', icon: ShieldCheck },
+  { value: 'private', label: 'Private', hint: 'Only on this device', icon: Lock },
+  { value: 'team_swm', label: 'Team Sync', hint: 'Encrypted team sync', icon: Globe },
+  { value: 'verifiable_vm', label: 'On-Chain Proof', hint: 'Synced + on-chain proof', icon: ShieldCheck },
 ];
 
 interface PortalMenuCoords {

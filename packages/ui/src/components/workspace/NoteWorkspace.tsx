@@ -17,16 +17,17 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type AiAssistAction,
   type RecipientRef,
   type TeamGroup,
+  type UiCustomization,
   type Visibility,
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 import { DeliveryBadge } from './DeliveryBadge';
 import { NoteEditor } from './NoteEditor';
@@ -46,6 +47,7 @@ interface NoteWorkspaceProps {
   localAgents: ActorIdentity[];
   teams?: TeamGroup[];
   daemonOnline?: boolean;
+  customization?: UiCustomization;
   onCreateNote?: (
     title: string,
     body: string,
@@ -86,6 +88,7 @@ export function NoteWorkspace({
   localAgents,
   teams = [],
   daemonOnline = true,
+  customization,
   onCreateNote,
   onUpdateNote,
   onAnchorVm,
@@ -117,7 +120,7 @@ export function NoteWorkspace({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragDisabled, setDragDisabled] = useState(false);
 
-  const theme = MODE_THEMES.note;
+  const theme = useResolvedModeTheme('note', customization);
   const ownKeys = ownActorKeys(selfIdentity, localAgents);
 
   const closeEdit = (id: string) => {
@@ -274,15 +277,15 @@ export function NoteWorkspace({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search Working Memory & notes…"
+          placeholder="Search notes…"
           className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
       </div>
 
-      {/* AI Write Note + Team SWM Target */}
+      {/* AI Write Note + Sharing Target */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono-axiom text-[10px] uppercase tracking-[0.14em] text-[var(--text-muted)]">
-          New Note Target
+          Share with
         </span>
         <TeamRecipientPicker
           mode="note"
@@ -319,7 +322,7 @@ export function NoteWorkspace({
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center">
           <Sparkles size={20} style={{ color: theme.accentHex }} className="mb-2 opacity-80" />
           <p className="text-xs font-semibold text-[var(--text-primary)]">
-            {query ? 'No matching notes' : 'Working Memory is quiet'}
+            {query ? 'No matching notes' : 'No notes yet'}
           </p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">
             Type a note in the box below. It appears here once it is saved on this device.
@@ -564,7 +567,7 @@ export function NoteWorkspace({
                               }}
                             >
                               <ShieldCheck size={11} />
-                              <span>{anchoringId === item.id ? 'Anchoring…' : 'Anchor VM'}</span>
+                              <span>{anchoringId === item.id ? 'Saving…' : 'Save on-chain'}</span>
                             </button>
                           )}
                         </div>

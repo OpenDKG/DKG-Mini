@@ -35,7 +35,6 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
-  Users,
   Video,
   Volume2,
   VolumeX,
@@ -123,6 +122,7 @@ import {
   TAB_ENTER,
   TAB_EXIT,
 } from './lib/theme';
+import { UiCustomizationContext } from './lib/customizationContext';
 import {
   COMPOSER_TEXT_DRAFT,
   SaveFailedError,
@@ -363,6 +363,10 @@ export function App() {
   const skipRecordingRestoreRef = useRef(false);
   const windowMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const windowMenuRef = useRef<HTMLDivElement | null>(null);
+  const pendingDeletesRef = useRef<
+    Map<string, { item: WorkspaceItem; timer: ReturnType<typeof setTimeout> }>
+  >(new Map());
+  const [undoDelete, setUndoDelete] = useState<{ id: string; title: string } | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
   const panelDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
@@ -2246,15 +2250,53 @@ export function App() {
     playChimeIfAllowed(playErrorChime);
   };
 
+  const handleUndoDelete = (id: string) => {
+    const entry = pendingDeletesRef.current.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pendingDeletesRef.current.delete(id);
+    setItems((prev) => [entry.item, ...prev.filter((i) => i.id !== id)]);
+    setUndoDelete((cur) => (cur?.id === id ? null : cur));
+    showBanner(`Restored "${entry.item.title}"`);
+  };
+
   const handleDeleteItem = async (id: string) => {
-    try {
-      await daemonApi.deleteItem(id);
-    } catch (err) {
-      reportFailure('Not deleted', err);
+    const existing = items.find((i) => i.id === id);
+    if (!existing) {
+      try {
+        await daemonApi.deleteItem(id);
+      } catch (err) {
+        reportFailure('Not deleted', err);
+        return;
+      }
+      setItems((prev) => prev.filter((i) => i.id !== id));
+      removeDraftEntry('note:edits', id);
       return;
     }
+
+    const prevPending = pendingDeletesRef.current.get(id);
+    if (prevPending) {
+      clearTimeout(prevPending.timer);
+    }
+
     setItems((prev) => prev.filter((i) => i.id !== id));
-    removeDraftEntry('note:edits', id);
+    setUndoDelete({ id: existing.id, title: existing.title });
+
+    const timer = setTimeout(() => {
+      pendingDeletesRef.current.delete(id);
+      setUndoDelete((cur) => (cur?.id === id ? null : cur));
+      void daemonApi
+        .deleteItem(id)
+        .then(() => {
+          removeDraftEntry('note:edits', id);
+        })
+        .catch((err) => {
+          setItems((prev) => [existing, ...prev.filter((i) => i.id !== id)]);
+          reportFailure('Not deleted', err);
+        });
+    }, 6000);
+
+    pendingDeletesRef.current.set(id, { item: existing, timer });
   };
 
   const handleAnchorVm = async (id: string) => {
@@ -2894,6 +2936,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
     <MotionPausedContext.Provider value={motionPaused}>
+    <UiCustomizationContext.Provider value={customization}>
     <div
       className="theme-dark relative h-full w-full overflow-hidden"
       style={modeCssVars as React.CSSProperties}
@@ -3119,6 +3162,7 @@ export function App() {
                 {/* Vertical Left Capture Rail */}
                 <CaptureSideRail
                   activeMode={activeMode}
+                  customization={customization}
                   capturePillMode={capturePillMode}
                   includeAudio={captureIncludeAudio}
                   recordingDurationSec={recordingDurationSec}
@@ -3250,7 +3294,7 @@ export function App() {
                                 ? `Verified: ${selfIdentity.email ?? selfIdentity.handle}`
                                 : 'Identity, 6-Digit Email OTP & Friends'
                             }
-                            className="font-mono-axiom inline-flex min-w-0 max-w-[126px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
+                            className="font-mono-axiom inline-flex min-w-0 max-w-[96px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/[0.12] hover:text-white"
                           >
                             <span className="truncate">{selfIdentity.handle}</span>
                             {selfIdentity.emailVerified && (
@@ -3298,16 +3342,6 @@ export function App() {
                       }
                     >
                       {pinned ? <Pin size={12} /> : <PinOff size={12} />}
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-label="Identity and friends"
-                      title="Identity & Friends"
-                      onClick={() => setIdentityOpen(true)}
-                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
-                    >
-                      <Users size={12} />
                     </button>
 
                     <button
@@ -3679,6 +3713,23 @@ export function App() {
                   )}
                 </AnimatePresence>
 
+                {undoDelete && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="font-mono-axiom mx-3 mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-white/15 bg-[#17181f] px-2.5 py-1 text-[10px] text-slate-200"
+                  >
+                    <span className="truncate">Deleted &ldquo;{undoDelete.title}&rdquo;</span>
+                    <button
+                      type="button"
+                      onClick={() => handleUndoDelete(undoDelete.id)}
+                      className="shrink-0 cursor-pointer rounded-md bg-white px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-slate-100"
+                    >
+                      Undo
+                    </button>
+                  </div>
+                )}
+
                 {/* Desktop / Tablet Top 6-Mode Bar */}
                 {!isFullScreenMobile && (
                   <div className="relative z-10 shrink-0 px-3 pb-2">
@@ -3734,6 +3785,7 @@ export function App() {
                           localAgents={localAgents}
                           teams={teams}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onCreateNote={handleCreateNote}
                           onUpdateNote={handleUpdateItemText}
                           onReorderItems={handleReorderItems}
@@ -3751,6 +3803,7 @@ export function App() {
                           localAgents={localAgents}
                           teams={teams}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onUpdateSticky={handleUpdateSticky}
                           onUpdateStickyContent={(id, title, body) =>
                             handleUpdateItemText(id, { title, body })
@@ -3772,6 +3825,7 @@ export function App() {
                           localAgents={localAgents}
                           teams={teams}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onCreateReminder={handleCreateReminder}
                           onSendReminder={handleSendReminder}
                           onUpdateDueAt={handleUpdateReminderDueAt}
@@ -3790,6 +3844,7 @@ export function App() {
                           localAgents={localAgents}
                           teams={teams}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onCreatePlan={handleCreateAiPlan}
                           onUpdatePlan={handleUpdatePlan}
                           onUpdateChecklist={handleUpdateChecklist}
@@ -3806,6 +3861,7 @@ export function App() {
                           localAgents={localAgents}
                           onRetrySync={handleRetrySync}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onAckItem={handleAckInbox}
                           onReplyTo={(recipient) => {
                             cancelWaitingSave(CHANGED_HINT);
@@ -3834,6 +3890,7 @@ export function App() {
                           onReorderItems={handleReorderItems}
                           guardMode={guardMode}
                           daemonOnline={daemonOnline}
+                          customization={customization}
                           onCreateHandoff={handleCreateHandoff}
                           onRunHandoff={handleRunHandoff}
                           onApproveRun={handleApproveRun}
@@ -4228,6 +4285,7 @@ export function App() {
         onRequestExpand={handleRequestExpandForRecovery}
       />
     </div>
+    </UiCustomizationContext.Provider>
     </MotionPausedContext.Provider>
     </MotionConfig>
   );

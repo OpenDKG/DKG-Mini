@@ -22,15 +22,16 @@ import {
   X,
 } from 'lucide-react';
 import {
-  MODE_THEMES,
   type DkgWikiStatus,
   type GuardMode,
   type ServiceHealthState,
+  type UiCustomization,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import type { WikiPromoteResponse } from '../../lib/api';
 import { openExternalUrl } from '../../lib/tauri';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 import { normalizeSelection, type CssRect, type NormalizedRegion } from '../../lib/capture';
 import { MiniCalculator } from '../workspace/MiniCalculator';
@@ -41,6 +42,7 @@ interface CaptureMenuPopoverProps {
   open: boolean;
   anchorEl: HTMLButtonElement | null;
   activeMode: WorkspaceMode;
+  customization?: UiCustomization;
   capturePillMode: CapturePillMode;
   includeAudio: boolean;
   onToggleIncludeAudio: () => void;
@@ -57,6 +59,7 @@ export function CaptureMenuPopover({
   open,
   anchorEl,
   activeMode,
+  customization,
   capturePillMode,
   includeAudio,
   onToggleIncludeAudio,
@@ -70,7 +73,7 @@ export function CaptureMenuPopover({
 }: CaptureMenuPopoverProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ top: number; right: number }>({ top: 56, right: 16 });
-  const theme = MODE_THEMES[activeMode];
+  const theme = useResolvedModeTheme(activeMode, customization);
   const isRecording = capturePillMode === 'recording';
 
   useLayoutEffect(() => {
@@ -729,6 +732,7 @@ function DkgWikiPopover({
 
 interface CaptureSideRailProps {
   activeMode: WorkspaceMode;
+  customization?: UiCustomization;
   capturePillMode: CapturePillMode;
   includeAudio: boolean;
   recordingDurationSec?: number;
@@ -762,6 +766,7 @@ interface CaptureSideRailProps {
 
 export function CaptureSideRail({
   activeMode,
+  customization,
   capturePillMode,
   includeAudio,
   recordingDurationSec = 0,
@@ -787,7 +792,7 @@ export function CaptureSideRail({
   onUpdateWikiSettings,
   onPopoverOpenChange,
 }: CaptureSideRailProps) {
-  const theme = MODE_THEMES[activeMode];
+  const theme = useResolvedModeTheme(activeMode, customization);
   const isRecording = capturePillMode === 'recording';
   const isScreenshotPill = capturePillMode === 'screenshot';
 

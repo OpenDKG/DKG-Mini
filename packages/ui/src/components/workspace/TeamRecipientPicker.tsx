@@ -4,7 +4,6 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Bot, Check, ChevronDown, Lock, Plus, Search, User, Users } from 'lucide-react';
 import {
-  MODE_THEMES,
   type ActorIdentity,
   type RecipientRef,
   type TeamGroup,
@@ -12,6 +11,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { SPRING_COZY } from '../../lib/theme';
+import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { cn } from '../../lib/cn';
 
 export interface TeamRecipientPickerValue {
@@ -116,7 +116,7 @@ export function TeamRecipientPicker({
     width: MENU_WIDTH,
   });
 
-  const theme = MODE_THEMES[mode];
+  const theme = useResolvedModeTheme(mode);
 
   useEffect(() => {
     onPopoverOpenChange?.(open);
