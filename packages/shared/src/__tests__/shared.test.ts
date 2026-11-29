@@ -450,5 +450,12 @@ describe('@dkg-mini/shared signed invite cards and login assertions (#40)', () =
       'utf8',
     ).toString('base64url');
     expect(verifyLoginAssertion(`${tamperedPayload}.${sigPart}`, pubHex).valid).toBe(false);
+
+    const invertedWindowPayload = Buffer.from(
+      JSON.stringify({ ...payloadObj, iat: nowSec + 60, exp: nowSec }),
+      'utf8',
+    ).toString('base64url');
+    const invertedSig = nodeCrypto.sign(null, Buffer.from(invertedWindowPayload, 'utf8'), privateKey).toString('base64url');
+    expect(verifyLoginAssertion(`${invertedWindowPayload}.${invertedSig}`, pubHex, { nowSec }).valid).toBe(false);
   });
 });

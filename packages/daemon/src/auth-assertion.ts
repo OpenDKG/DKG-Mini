@@ -99,13 +99,17 @@ export function buildSignedInviteCard(
 
   try {
     const swmKey = store.getActorSwmSigningKey(actor.actorId);
+    if (actor.swmPublicKey && actor.swmPublicKey !== swmKey.publicKeyB64) {
+      throw new Error('Actor SWM public key mismatch');
+    }
     return signInviteCard(
-      { ...actor, swmPublicKey: actor.swmPublicKey ?? swmKey.publicKeyB64 },
+      { ...actor, swmPublicKey: swmKey.publicKeyB64 },
       swmKey.privateKeyPkcs8B64,
       loginAssertion ? { loginAssertion } : undefined,
     );
   } catch {
-    return encodeInviteCard(actor, loginAssertion ? { loginAssertion } : undefined);
+    // Do not attach login assertions onto unsigned fallback invite cards.
+    return encodeInviteCard(actor);
   }
 }
 

@@ -692,6 +692,9 @@ export function verifyLoginAssertion(
   }
 
   const nowSec = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  if (payload.exp <= payload.iat) {
+    return { valid: false, reason: 'Invalid login assertion expiry window' };
+  }
   if (payload.exp <= nowSec - 30) {
     return { valid: false, reason: 'Login assertion expired' };
   }
