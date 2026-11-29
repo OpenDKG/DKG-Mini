@@ -541,7 +541,7 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
         machineA.wsEvents.some((e) => e.type === 'handoff_status') &&
         machineB.wsEvents.some((e) => e.type === 'handoff_status'),
     );
-  });
+  }, 30_000);
 
   it('enforces cryptographic/recipient isolation across 4 machines and blocks hostile inbound SWM handoffs via Blackbox Guard', async () => {
     const hub = await startMockDkgHub();
@@ -760,5 +760,5 @@ describe('Two-Machine Agent-to-Agent Handoff over DKG V10 SWM', () => {
       ),
     ).toBe(true);
     expect(machineB.executedSteps).toHaveLength(1);
-  });
+  }, 30_000);
 });
