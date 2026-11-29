@@ -2005,6 +2005,11 @@ export class DkgBridge {
 
     // 6. Enforce addressing on decrypted routing metadata (#104).
     const existingItem = this.store.getItemById(payload.item.id);
+    if (!existingItem && this.store.isItemDeleted(payload.item.id)) {
+      this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
+      this.store.markSeenSwmPacket(packet.packetId);
+      return false;
+    }
     if (!this.isAddressedToLocalWorkspaceV2(payload, existingItem, packet.senderId)) {
       this.store.recordSwmReplay(packet.senderPublicKey, packet.seq, packet.nonce);
       this.store.markSeenSwmPacket(packet.packetId);

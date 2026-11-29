@@ -16,8 +16,8 @@ export const DKG_NODE_PACKAGE = '@origintrail-official/dkg@10.1.3';
 
 const DEFAULT_BACKOFF_MS: readonly number[] = [15_000, 30_000, 60_000, 120_000];
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
-const PROBE_INTERVAL_MS = 1_000;
-const PROBE_TIMEOUT_MS = 60_000;
+const PROBE_INTERVAL_MS = 400;
+const PROBE_TIMEOUT_MS = 120_000;
 const KILL_GRACE_MS = 10_000;
 const ENABLED_SETTING = 'managedDkgNodeEnabled';
 
@@ -40,6 +40,7 @@ export interface DkgNodeSupervisorOptions {
   /** Overrides the installed node entrypoint (default `<nodeDir>/node_modules/@origintrail-official/dkg/dist/cli.js`). */
   entrypointPath?: string;
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
+  onReady?: () => void;
 }
 
 export interface InstallAndStartOptions {
@@ -65,6 +66,7 @@ export class DkgNodeSupervisor {
   private readonly maxLogBytes: number;
   private readonly entrypoint: string;
   private readonly logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
+  private readonly onReady?: () => void;
 
   private state: ManagedDkgNodeState = 'not_installed';
   private phase: string | undefined;
@@ -86,7 +88,9 @@ export class DkgNodeSupervisor {
   private intentionalStop = false;
   private restartIndex = 0;
   private restartTimer: NodeJS.Timeout | undefined;
+  private lateReadyTimer: NodeJS.Timeout | undefined;
   private installInFlight: Promise<void> | undefined;
+  private launchInFlight: Promise<boolean> | undefined;
 
   constructor(options: DkgNodeSupervisorOptions) {
     // ZERO-NETWORK STANDBY: only record paths. No spawns, no fs probes, no installs, no mkdirs.
@@ -102,6 +106,7 @@ export class DkgNodeSupervisor {
     this.maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
     this.entrypoint = options.entrypointPath ?? this.defaultEntrypoint();
     this.logger = options.logger;
+    this.onReady = options.onReady;
   }
 
   private defaultEntrypoint(): string {
@@ -479,10 +484,18 @@ export class DkgNodeSupervisor {
       this.logger?.warn(`Managed DKG node is not installed at ${this.entrypoint}; start is a no-op`);
       return false;
     }
+    if (this.launchInFlight) {
+      return this.launchInFlight;
+    }
     if (this.child) {
+      if (this.state === 'error' && (await this.probeOnce())) {
+        this.markRunning();
+        return true;
+      }
       this.logger?.info('Managed DKG node is already running');
       return this.state === 'running';
     }
+    this.restartIndex = 0;
     const ok = await this.launchAndProbe();
     if (ok) {
       await this.store.setSetting(ENABLED_SETTING, 'true');
@@ -491,7 +504,66 @@ export class DkgNodeSupervisor {
     return ok;
   }
 
-  private async launchAndProbe(): Promise<boolean> {
+  private clearLateReadyTimer(): void {
+    if (this.lateReadyTimer) {
+      clearInterval(this.lateReadyTimer);
+      this.lateReadyTimer = undefined;
+    }
+  }
+
+  private async probeOnce(): Promise<boolean> {
+    const url = this.resolveApiUrl();
+    try {
+      return this.probeFn ? await this.probeFn(url) : await this.defaultProbe(url);
+    } catch {
+      return false;
+    }
+  }
+
+  private markRunning(): void {
+    this.clearLateReadyTimer();
+    this.state = 'running';
+    this.phase = undefined;
+    this.progressPct = undefined;
+    this.resolvedApiUrl = this.resolveApiUrl();
+    this.lastError = undefined;
+    this.touch();
+    this.logger?.info(`Managed DKG node is running (pid ${this.pid})`);
+    this.onReady?.();
+  }
+
+  private startLateReadyWatcher(child: ChildProcess): void {
+    this.clearLateReadyTimer();
+    this.lateReadyTimer = setInterval(() => {
+      if (this.intentionalStop || this.child !== child || child.exitCode !== null) {
+        this.clearLateReadyTimer();
+        return;
+      }
+      void this.probeOnce()
+        .then((ok) => {
+          if (ok && !this.intentionalStop && this.child === child && child.exitCode === null) {
+            this.markRunning();
+          }
+        })
+        .catch(() => {});
+    }, 2_000);
+    this.lateReadyTimer.unref?.();
+  }
+
+  private launchAndProbe(): Promise<boolean> {
+    if (this.launchInFlight) return this.launchInFlight;
+    this.launchInFlight = this.doLaunchAndProbe().finally(() => {
+      this.launchInFlight = undefined;
+    });
+    return this.launchInFlight;
+  }
+
+  private async doLaunchAndProbe(): Promise<boolean> {
+    this.clearLateReadyTimer();
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
     this.intentionalStop = false;
     this.state = 'starting';
     this.phase = 'starting';
@@ -525,22 +597,17 @@ export class DkgNodeSupervisor {
 
     const ready = await this.waitForReady();
     if (ready) {
-      this.state = 'running';
-      this.phase = undefined;
-      this.progressPct = undefined;
-      this.resolvedApiUrl = this.resolveApiUrl();
-      this.lastError = undefined;
-      this.touch();
-      this.logger?.info(`Managed DKG node is running (pid ${this.pid})`);
+      this.markRunning();
       return true;
     }
     // stop()/close() won the race while the probe was pending: leave the state they set.
     if (this.intentionalStop) return false;
     if (this.child) {
-      // Still alive but not ready within the probe window; the exit handler owns it from here.
+      // Still alive but not ready within the probe window; keep watching in background.
       this.state = 'error';
       this.lastError = `Managed DKG node did not report ready within ${PROBE_TIMEOUT_MS}ms`;
       this.touch();
+      this.startLateReadyWatcher(this.child);
     } else {
       this.state = 'error';
       this.lastError = this.lastError ?? 'Managed DKG node exited before becoming ready';
@@ -636,6 +703,7 @@ export class DkgNodeSupervisor {
   private onChildExit(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     this.appendLog(`[supervisor] node process exited (code=${code ?? 'null'} signal=${signal ?? 'null'})\n`);
     if (this.child === child) {
+      this.clearLateReadyTimer();
       this.child = undefined;
       this.pid = undefined;
     }
@@ -696,6 +764,22 @@ export class DkgNodeSupervisor {
 
   /** Restarts the managed node when it is enabled (or force-enabled on manual repair) and installed; reports whether it reached running. */
   public async repair(options: { forceEnable?: boolean } = {}): Promise<boolean> {
+    if (this.installInFlight || this.state === 'installing') {
+      if (options.forceEnable) {
+        await this.installInFlight?.catch(() => undefined);
+        return this.state === 'running';
+      }
+      return false;
+    }
+    if (
+      this.launchInFlight ||
+      (this.state === 'starting' && this.child && this.child.exitCode === null)
+    ) {
+      if (options.forceEnable) {
+        return (await this.launchInFlight?.catch(() => false)) ?? this.state === 'running';
+      }
+      return false;
+    }
     let enabled = await this.getEnabled();
     if (!enabled) {
       if (options.forceEnable && fs.existsSync(this.entrypoint)) {
@@ -717,6 +801,10 @@ export class DkgNodeSupervisor {
         this.logger?.error(this.lastError);
         return false;
       }
+    }
+    if (this.child && this.child.exitCode === null && (await this.probeOnce())) {
+      this.markRunning();
+      return true;
     }
     this.killChild();
     try {
@@ -744,6 +832,7 @@ export class DkgNodeSupervisor {
    */
   private killChild(): void {
     this.intentionalStop = true;
+    this.clearLateReadyTimer();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = undefined;

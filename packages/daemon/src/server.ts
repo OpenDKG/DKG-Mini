@@ -686,13 +686,20 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   // #219: post-install bootstrapper. Constructing it is side-effect free: nothing is spawned
   // and no network call is made until the owner enabled and installed the node.
   const managedNodeApiUrl = resolveManagedNodeApiUrl();
+  let healthSupervisor!: ServiceHealthSupervisor;
   const managedDkgNode = new DkgNodeSupervisor({
     dataDir,
     store,
     ...(managedNodeApiUrl ? { apiUrl: managedNodeApiUrl } : {}),
+    onReady: () => {
+      void dkg
+        .checkStatus({ force: true })
+        .then(() => healthSupervisor.checkAll())
+        .catch(() => {});
+    },
   });
 
-  const healthSupervisor = new ServiceHealthSupervisor({
+  healthSupervisor = new ServiceHealthSupervisor({
     guard,
     bridge: dkg,
     getGuardMode: () => store.getRuntimeSettings(config).guardMode,
@@ -2125,9 +2132,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
       if (method === 'POST' && pathname === '/api/dkg/node/start') {
         try {
-          await managedDkgNode.start();
+          const startPromise = managedDkgNode.start();
+          startPromise.catch(() => {});
+          await Promise.race([
+            startPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]);
           const status = managedDkgNode.getStatus();
-          sendJson(res, status.state === 'error' ? 502 : 200, nodeStatusBody(status));
+          sendJson(
+            res,
+            status.state === 'error' ? 502 : status.state === 'running' ? 200 : 202,
+            nodeStatusBody(status),
+          );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           sendJson(res, 502, { error: message, ...nodeStatusBody(managedDkgNode.getStatus()) });
@@ -2403,17 +2419,14 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const mode = settings.guardMode;
         const dkgSettings = settings as unknown as {
           dkgApiUrl?: string;
-          dkgContextGraphId?: string;
         };
         const dkgUrl = dkgSettings.dkgApiUrl?.trim() || resolveManagedNodeApiUrl();
-        const contextGraphId = dkgSettings.dkgContextGraphId?.trim();
         const dkgToken =
           (dkgUrl ? dkg.getNodeAuthForUrl(dkgUrl) : undefined) ??
           (config as unknown as { dkgAuthToken?: string }).dkgAuthToken;
         const result = await guard.syncRuleset({
           ...(dkgUrl ? { dkgUrl } : {}),
           ...(dkgToken ? { dkgToken } : {}),
-          ...(contextGraphId ? { contextGraphId } : {}),
         });
         sendJson(res, result.ok ? 200 : 502, {
           ok: result.ok,
@@ -2665,7 +2678,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       dkg.checkStatus().catch((err: unknown) => {
         console.error(`[dkg-mini/daemon] initial DKG status check failed: ${String(err)}`);
       });
-      healthSupervisor.start();
       // #219: boots the node only when the owner enabled it AND it is installed, unless
       // the desktop sidecar explicitly requests automatic first-run bootstrap via env.
       const autoBootstrapUnset =
@@ -2679,6 +2691,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           `[dkg-mini/daemon] managed DKG node auto-start failed: ${String(err)}`,
         );
       });
+      healthSupervisor.start();
     }
 
     const addr = server.address();

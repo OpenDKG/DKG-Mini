@@ -374,6 +374,18 @@ export function App() {
   const pendingDeletesRef = useRef<
     Map<string, { item: WorkspaceItem; timer: ReturnType<typeof setTimeout> }>
   >(new Map());
+  const deletingIdsRef = useRef<Set<string>>(new Set());
+  const isPendingOrDeleting = useCallback(
+    (id: string) => pendingDeletesRef.current.has(id) || deletingIdsRef.current.has(id),
+    [],
+  );
+  const filterOutDeleted = useCallback(
+    (list: WorkspaceItem[]) =>
+      list.filter(
+        (i) => !pendingDeletesRef.current.has(i.id) && !deletingIdsRef.current.has(i.id),
+      ),
+    [],
+  );
   const [undoDelete, setUndoDelete] = useState<{ id: string; title: string } | null>(null);
   const triggeredReminderIdsRef = useRef<Set<string>>(new Set());
   const panelDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
@@ -862,7 +874,9 @@ export function App() {
       ]);
 
       if (health.ok) setDaemonOnline(true);
-      setItems((prev) => mergeItemList(prev, fetchedItems, requestedAt));
+      setItems((prev) =>
+        filterOutDeleted(mergeItemList(prev, filterOutDeleted(fetchedItems), requestedAt)),
+      );
       setSelfIdentity(selfRes.self);
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
@@ -975,9 +989,11 @@ export function App() {
             if (event.mood === 'error') playChimeIfAllowed(playErrorChime);
             break;
           case 'item_created':
+            if (isPendingOrDeleting(event.item.id)) break;
             setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
             break;
           case 'item_updated':
+            if (isPendingOrDeleting(event.item.id)) break;
             setItems((prev) => prev.map((i) => (i.id === event.item.id ? event.item : i)));
             break;
           case 'item_deleted':
@@ -1025,7 +1041,9 @@ export function App() {
             setServicesHealth(event.health);
             break;
           case 'inbox_delivery':
-            setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
+            if (!isPendingOrDeleting(event.item.id)) {
+              setItems((prev) => [event.item, ...prev.filter((i) => i.id !== event.item.id)]);
+            }
             // The daemon also "delivers" what this user just sent: that is not news.
             if (event.item.senderId === selfActorIdRef.current) {
               rememberCapped(ownSentTitlesRef.current, event.item.id, event.item.title);
@@ -2327,19 +2345,37 @@ export function App() {
     const timer = setTimeout(() => {
       pendingDeletesRef.current.delete(id);
       setUndoDelete((cur) => (cur?.id === id ? null : cur));
+      deletingIdsRef.current.add(id);
       void daemonApi
         .deleteItem(id)
         .then(() => {
           removeDraftEntry('note:edits', id);
         })
         .catch((err) => {
+          deletingIdsRef.current.delete(id);
           setItems((prev) => [existing, ...prev.filter((i) => i.id !== id)]);
           reportFailure('Not deleted', err);
+        })
+        .finally(() => {
+          deletingIdsRef.current.delete(id);
         });
     }, 6000);
 
     pendingDeletesRef.current.set(id, { item: existing, timer });
   };
+
+  useEffect(() => {
+    const flushPendingDeletes = () => {
+      for (const [id, entry] of pendingDeletesRef.current.entries()) {
+        clearTimeout(entry.timer);
+        pendingDeletesRef.current.delete(id);
+        deletingIdsRef.current.add(id);
+        void daemonApi.deleteItem(id).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingDeletes);
+    return () => window.removeEventListener('beforeunload', flushPendingDeletes);
+  }, []);
 
   const handleAnchorVm = async (id: string) => {
     if (!daemonOnline) {
@@ -2806,7 +2842,7 @@ export function App() {
   const handleRetrySync = async (itemId: string) => {
     try {
       await daemonApi.syncDkg();
-      const fresh = await daemonApi.getItems();
+      const fresh = filterOutDeleted(await daemonApi.getItems());
       setItems(fresh);
       const item = fresh.find((i) => i.id === itemId);
       if (item && deliveryState(item, ownActorKeys(selfIdentity, localAgents)).kind === 'waiting') {
@@ -2834,11 +2870,18 @@ export function App() {
   const queuedSyncCount = dkgStatus?.queuedSyncCount;
   useEffect(() => {
     if (!daemonOnline || !waitingKey) return;
-    return startBackoffLoop(() => daemonApi.getItems().then(setItems), {
-      baseMs: 1_500,
-      maxMs: 60_000,
-    });
-  }, [daemonOnline, waitingKey, queuedSyncCount]);
+    return startBackoffLoop(
+      () =>
+        daemonApi.getItems().then((fetched) => {
+          const filtered = filterOutDeleted(fetched);
+          setItems((prev) => filterOutDeleted(mergeItemList(prev, filtered, Date.now())));
+        }),
+      {
+        baseMs: 1_500,
+        maxMs: 60_000,
+      },
+    );
+  }, [daemonOnline, waitingKey, queuedSyncCount, filterOutDeleted]);
 
   const handleContextMenu = useCallback((e: MouseEvent) => {
     e.preventDefault();

@@ -535,6 +535,44 @@ describe('DkgNodeSupervisor', () => {
     await sup.stop();
   });
 
+  it('repair() while state === starting does not kill booting child and onReady fires when healthy', async () => {
+    const store = new MemoryStore();
+    store.setSetting(ENABLED_SETTING, 'true');
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn, lastChild } = makeSpawnFn();
+
+    let allowReady = false;
+    const probeFn = vi.fn(async () => allowReady);
+    const onReady = vi.fn();
+
+    const sup = new DkgNodeSupervisor({
+      dataDir,
+      store,
+      spawnFn: spawnFn as any,
+      probeFn,
+      entrypointPath,
+      onReady,
+    });
+
+    const startPromise = sup.start();
+    await delay(25);
+    expect((sup.getStatus() as any).state).toBe('starting');
+    const bootingChild = lastChild();
+
+    // Background health-supervisor repair while booting must be a non-destructive no-op
+    const autoRepaired = await sup.repair();
+    expect(autoRepaired).toBe(false);
+    expect(bootingChild.kill).not.toHaveBeenCalled();
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+
+    allowReady = true;
+    expect(await startPromise).toBe(true);
+    expect((sup.getStatus() as any).state).toBe('running');
+    expect(onReady).toHaveBeenCalledTimes(1);
+
+    await sup.stop();
+  });
+
   it('.runtime-bin shim is created and prepended to PATH for install and node spawns', async () => {
     const store = new MemoryStore();
     const entrypointPath = entrypointPathFor(dataDir);

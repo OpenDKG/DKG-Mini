@@ -591,6 +591,11 @@ export class DaemonStore {
         received_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS deleted_items (
+        item_id TEXT PRIMARY KEY,
+        deleted_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -2228,6 +2233,7 @@ export class DaemonStore {
       updatedAt: now,
     });
 
+    this.clearDeletedItemTombstone(item.id);
     this.insertItemRecord(item);
     return item;
   }
@@ -2605,11 +2611,28 @@ export class DaemonStore {
       .run(synced ? 1 : 0, nowIso(), id);
   }
 
+  public isItemDeleted(id: string): boolean {
+    const row = this.db
+      .prepare(`SELECT item_id FROM deleted_items WHERE item_id = ?`)
+      .get(id) as RawRow | undefined;
+    return Boolean(row);
+  }
+
+  public clearDeletedItemTombstone(id: string): void {
+    this.db.prepare(`DELETE FROM deleted_items WHERE item_id = ?`).run(id);
+  }
+
   public deleteItem(id: string): boolean {
     // A deleted item must not be sent to the DKG node afterwards (#129).
     this.purgeSyncQueueForItem(id);
     const res = this.db.prepare(`DELETE FROM items WHERE id = ?`).run(id);
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.db
+        .prepare(`INSERT OR REPLACE INTO deleted_items (item_id, deleted_at) VALUES (?, ?)`)
+        .run(id, nowIso());
+    }
+    return changed;
   }
 
   public getDueReminders(referenceIso: string = nowIso()): WorkspaceItem[] {
