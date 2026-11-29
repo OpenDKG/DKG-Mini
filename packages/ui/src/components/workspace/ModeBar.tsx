@@ -67,7 +67,7 @@ export function ModeBar({
             onMouseEnter={() => setHoveredMode(mode)}
             onMouseLeave={() => setHoveredMode((cur) => (cur === mode ? null : cur))}
             className={cn(
-              'relative flex min-h-[44px] sm:min-h-[34px] cursor-pointer flex-col items-center justify-center gap-1 py-1.5 px-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2',
+              'relative flex cursor-pointer flex-col items-center justify-center gap-1 py-1.5 px-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2',
               active
                 ? 'text-white'
                 : 'text-slate-400 hover:text-slate-100',

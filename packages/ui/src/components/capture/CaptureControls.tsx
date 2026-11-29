@@ -81,7 +81,7 @@ export function CaptureMenuPopover({
     const rect = anchorEl.getBoundingClientRect();
     setCoords({
       top: Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - 280)),
-      right: Math.max(8, window.innerWidth - rect.right),
+      right: Math.max(8, Math.min(window.innerWidth - rect.right, Math.max(8, window.innerWidth - 246))),
     });
   }, [open, anchorEl]);
 

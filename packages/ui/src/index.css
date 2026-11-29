@@ -63,7 +63,7 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-@media (max-width: 640px), (pointer: coarse) {
+@media (pointer: coarse) {
   button:not([data-compact-dot='true']),
   [role='tab'],
   input:not([type='checkbox']):not([type='radio']),

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { act, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -172,5 +175,12 @@ describe('Wave 6C accessibility (#158, #159, #167)', () => {
     const status = view.container.querySelector('[role="status"][aria-live="polite"]');
     expect(status).toBeTruthy();
     expect(status?.textContent).toContain('Stretch break');
+  });
+
+  it('scopes 44px touch targets strictly to coarse pointers so 496px desktop panels stay compact', () => {
+    const cssPath = resolve(dirname(fileURLToPath(import.meta.url)), '../index.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('@media (pointer: coarse)');
+    expect(css).not.toContain('@media (max-width: 640px)');
   });
 });
