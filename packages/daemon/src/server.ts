@@ -161,7 +161,7 @@ const UpdateSettingsSchema = z.object({
     .max(256)
     .superRefine((value, ctx) => {
       const problem = teamPassphraseProblem(value);
-      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+      if (problem) ctx.addIssue({ code: 'custom', message: problem });
     })
     .optional(),
   dkgApiUrl: serviceUrl('dkgApiUrl').optional(),

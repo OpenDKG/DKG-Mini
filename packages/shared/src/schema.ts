@@ -181,7 +181,7 @@ export type ClipboardEntry = z.infer<typeof ClipboardEntrySchema>;
 
 export const UiCustomizationSchema = z.object({
   iconShape: IconShapeSchema.default('squircle'),
-  customModeAccents: z.record(WorkspaceModeSchema, z.string()).optional(),
+  customModeAccents: z.partialRecord(WorkspaceModeSchema, z.string()).optional(),
   globalAccentOverride: z.string().optional(),
   hoverExpandEnabled: z.boolean().default(true),
   hoverExpandDelayMs: z.number().int().min(40).max(800).default(150),
