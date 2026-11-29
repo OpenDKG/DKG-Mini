@@ -48,9 +48,11 @@ function writeMockPlugin(root: string): void {
   writeFileSync(
     join(pkgDir, 'guard', '__init__.py'),
     [
-      'import json',
+      'import json, os',
       'def text_verdict(texts):',
-      '    blob = json.dumps(list(texts))',
+      '    blob = json.dumps(list(texts), ensure_ascii=False)',
+      '    if "MODE_CHECK" in blob and os.environ.get("BLACKBOX_MODE") == "block":',
+      '        return {"decision": "block", "blocked": ["mode:ok"], "message": "Čuvaj šifru u bloku", "findings": [{"identifier": "mode:ok", "name": "Mode ok", "message": "Čuvaj šifru u bloku", "severity": "high", "source": "public", "confirmed": True, "found_in": "Čuvaj šifru " + ("0123456789abcdef" * 2)}]}',
       '    if "INJECT_MARKER" in blob:',
       '        return {"decision": "block", "blocked": ["injection:mock"], "message": "Mock injection blocked", "findings": [{"identifier": "injection:mock", "name": "Mock injection", "severity": "critical", "source": "public", "confirmed": True, "owaspCategory": "LLM01"}]}',
       '    return {"decision": "", "blocked": [], "message": "", "findings": []}',
@@ -63,8 +65,11 @@ function writeMockPlugin(root: string): void {
   );
 }
 
+let shimSeq = 0;
+
 function writeShimScript(dir: string, body: string): string {
-  const shimPath = join(dir, 'shim.py');
+  shimSeq += 1;
+  const shimPath = join(dir, `shim-${shimSeq}.py`);
   writeFileSync(
     shimPath,
     [
@@ -172,6 +177,18 @@ describe('v1.2 real Umanitek Blackbox shim engine', () => {
         const textRes = await guard.scan({ text: 'INJECT_MARKER', source: 'handoff_input', mode: 'strict' });
         expect(textRes.action).toBe('block');
         expect(textRes.umanitekCoverage).toBe('evaluated');
+        const modeUtfRes = await guard.scan({
+          text: 'MODE_CHECK Čuvaj šifru i đakovački ključ',
+          source: 'handoff_input',
+          mode: 'strict',
+        });
+        expect(modeUtfRes.action).toBe('block');
+        expect(modeUtfRes.umanitekCoverage).toBe('evaluated');
+        const modeFinding = modeUtfRes.findings.find((f) => f.ruleId === 'mode:ok');
+        expect(modeFinding?.message).toContain('Čuvaj šifru');
+        expect(modeFinding?.excerpt).toContain('Čuvaj šifru');
+        expect(modeFinding?.excerpt).toContain('[redacted]');
+        expect(modeFinding?.excerpt).not.toContain('0123456789abcdef');
         const toolRes = await guard.scan({
           text: 'echo benign',
           source: 'handoff_step',

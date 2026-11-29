@@ -141,7 +141,11 @@ def _write_line(stream: Any, obj: Dict[str, Any]) -> bool:
     """Write one compact JSON line to stream. Returns False on failure."""
     try:
         payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        stream.write(payload + "\n")
+        try:
+            stream.write(payload + "\n")
+        except UnicodeEncodeError:
+            ascii_payload = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+            stream.write(ascii_payload + "\n")
         stream.flush()
         return True
     except Exception:
@@ -222,7 +226,7 @@ def _apply_env(req: Dict[str, Any]) -> None:
         os.environ["BLACKBOX_HOME"] = str(blackbox_home)
 
     mode = str(req.get("mode") or "").strip().lower()
-    os.environ["BLACKBOX_MODE"] = "block" if mode in ("strict", "hitl") else "audit"
+    os.environ["BLACKBOX_MODE"] = "block" if mode in ("strict", "hitl", "block") else "audit"
 
     sev = str(req.get("blockSeverity") or "high").strip().lower()
     if sev not in ("high", "critical"):
@@ -454,7 +458,7 @@ def _map_finding(
         "decision": _map_decision_value(decision),
         "sourceTier": str(finding.get("source") or "local"),
         "confirmed": bool(finding.get("confirmed", False)),
-        "foundIn": found_in if isinstance(found_in, str) else None,
+        "foundIn": _redact(found_in) if isinstance(found_in, str) else None,
     }
 
 
@@ -769,6 +773,13 @@ def _single_shot() -> None:
 
 
 def main(argv: List[str]) -> None:
+    for stream in (sys.stdin, _PROTO_OUT):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if "--serve" in argv:
         _serve()
     else:
