@@ -99,7 +99,7 @@ const UpdateSelfSchema = z.object({
   displayName: z.string().min(1).max(64).optional(),
   email: z.string().trim().email().or(z.literal('')).optional(),
   dkgPeerId: z.string().optional(),
-  capabilities: z.array(z.string()).optional(),
+  capabilities: z.array(z.string().max(64)).max(32).optional(),
 });
 
 const ImportCardSchema = z.object({
@@ -398,6 +398,9 @@ const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
 function isInstallOnlyRoute(method: string, pathname: string): boolean {
   return INSTALL_ONLY_ROUTES.some(([m, p]) => m === method && p === pathname);
 }
+
+const SMALL_JSON_BODY_BYTES = 64 * 1024;
+const MEDIUM_JSON_BODY_BYTES = 256 * 1024;
 
 async function readJsonBody(
   req: IncomingMessage,
@@ -958,7 +961,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       // MCP Server & AI Coding Harness Discovery
       // -----------------------------------------------------------------------
       if (method === 'POST' && pathname === '/mcp') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const reply = await mcpServer.handleJsonRpcRequest(rawBody);
         if (reply === null) {
           res.statusCode = 204;
@@ -994,7 +997,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/auth/register') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = RegisterAccountSchema.parse(rawBody);
         const session = store.registerUserAccount({
           handle: input.handle,
@@ -1067,7 +1070,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/auth/key/register') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = KeyRegisterSchema.parse(rawBody);
         const result = await keyAuthService.registerAccount(input);
         sendJson(res, result.registered ? 201 : 200, result);
@@ -1075,7 +1078,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/auth/key/login') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = KeyLoginSchema.parse(rawBody);
         const result = await keyAuthService.loginWithRecoveryPhrase(input);
         sendJson(res, 200, result);
@@ -1111,7 +1114,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/auth/switch') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = SwitchAccountSchema.parse(rawBody);
         const session = store.switchUserAccount(input.userIdOrHandle);
         const self = store.getSelfIdentity();
@@ -1339,7 +1342,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/items/reorder') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = ReorderItemsRequestSchema.parse(rawBody);
         const items = store.reorderItems(input.mode, input.orderedIds);
         sendJson(res, 200, { items });
@@ -1350,7 +1353,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (itemMatch) {
         const id = decodeURIComponent(itemMatch[1]);
         if (method === 'PATCH') {
-          const rawBody = await readJsonBody(req);
+          const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
           const patch = UpdateItemRequestSchema.parse(rawBody);
           const existing = store.getItemById(id);
           if (!existing) throw new HttpError(404, `Item ${id} not found`);
@@ -1428,7 +1431,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       // AI Intent Parser
       // -----------------------------------------------------------------------
       if (method === 'POST' && pathname === '/api/parse') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const parseReq = ParseIntentRequestSchema.parse(rawBody);
         broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Parsing workspace intent' });
 
@@ -1543,7 +1546,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       // AI Writing & Structuring Assist
       // -----------------------------------------------------------------------
       if (method === 'POST' && pathname === '/api/ai/assist') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const assistReq = AiAssistRequestSchema.parse(rawBody);
         broadcast({ type: 'bot_mood', mood: 'thinking', reason: 'Generating AI assist draft' });
         try {
@@ -1611,7 +1614,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'PUT' && pathname === '/api/identity/self') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = UpdateSelfSchema.parse(rawBody);
         assertValidHandle(input.handle);
         const self = store.updateSelfIdentity(input);
@@ -1626,7 +1629,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/identity/agents') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = RegisterAgentRequestSchema.parse(rawBody);
         assertValidHandle(input.handle);
         const duplicate = store
@@ -1675,7 +1678,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/contacts') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = AddContactRequestSchema.parse(rawBody);
         const duplicate = store
           .listContacts()
@@ -1704,7 +1707,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/contacts/import-card') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = ImportCardSchema.parse(rawBody);
         let contact;
         try {
@@ -1725,7 +1728,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const offboardMatch = pathname.match(/^\/api\/contacts\/([^/]+)\/offboard$/);
       if (method === 'POST' && offboardMatch) {
         const actorId = decodeURIComponent(offboardMatch[1]);
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const opts = OffboardContactRequestSchema.parse(rawBody);
         const result = store.offboardContact(actorId, opts);
         if (!result) throw new HttpError(404, `Contact ${actorId} not found`);
@@ -1761,7 +1764,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/teams') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = CreateTeamRequestSchema.parse(rawBody);
         const team = store.createTeam(input);
         sendJson(res, 201, { team });
@@ -1781,7 +1784,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const teamMembersMatch = pathname.match(/^\/api\/teams\/([^/]+)\/members$/);
       if (method === 'POST' && teamMembersMatch) {
         const teamId = decodeURIComponent(teamMembersMatch[1]);
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = AddTeamMemberSchema.parse(rawBody);
         const team = store.addTeamMember(teamId, input.actorId);
         if (!team) throw new HttpError(404, `Team ${teamId} not found`);
@@ -1826,7 +1829,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const ackMatch = pathname.match(/^\/api\/inbox\/([^/]+)\/ack$/);
       if (method === 'POST' && ackMatch) {
         const itemId = decodeURIComponent(ackMatch[1]);
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const ackInput = InboxAckRequestSchema.parse(rawBody);
         const result = store.ackInboxItem(itemId, ackInput);
         if (!result) throw new HttpError(404, `Item ${itemId} not found`);
@@ -1920,7 +1923,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       const rejectMatch = pathname.match(/^\/api\/handoffs\/([^/]+)\/(reject|cancel)$/);
       if (method === 'POST' && rejectMatch) {
         const runId = decodeURIComponent(rejectMatch[1]);
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const parsed = RejectRunSchema.parse(rawBody);
         const defaultReason = rejectMatch[2] === 'cancel' ? 'Cancelled by user' : undefined;
         let run;
@@ -1995,7 +1998,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/dkg/team/rotate-key') {
-        const rawBody = (await readJsonBody(req)) as { revokeOldKeys?: unknown };
+        const rawBody = (await readJsonBody(req, SMALL_JSON_BODY_BYTES)) as { revokeOldKeys?: unknown };
         const result = await dkg.rotateTeamKey({
           revokeOldKeys: rawBody?.revokeOldKeys === true,
         });
@@ -2014,7 +2017,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/dkg/team/join') {
-        const rawBody = (await readJsonBody(req)) as { inviteCode?: unknown };
+        const rawBody = (await readJsonBody(req, SMALL_JSON_BODY_BYTES)) as { inviteCode?: unknown };
         if (typeof rawBody.inviteCode !== 'string' || !rawBody.inviteCode.trim()) {
           throw new HttpError(400, 'inviteCode is required');
         }
@@ -2036,7 +2039,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/dkg/team/approve') {
-        const rawBody = (await readJsonBody(req)) as { agentAddress?: unknown };
+        const rawBody = (await readJsonBody(req, SMALL_JSON_BODY_BYTES)) as { agentAddress?: unknown };
         if (typeof rawBody.agentAddress !== 'string') throw new HttpError(400, 'agentAddress is required');
         try {
           sendJson(res, 200, await dkg.approveJoinRequest(rawBody.agentAddress));
@@ -2110,7 +2113,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/services/repair') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = ServicesRepairSchema.parse(rawBody);
         const target = input.target ?? 'all';
         await healthSupervisor.repair(target);
@@ -2128,7 +2131,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'PUT' && pathname === '/api/settings') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const { aiProviderApiKey, teamSwmPassphrase, ...patch } = UpdateSettingsSchema.parse(rawBody);
         if (aiProviderApiKey !== undefined) {
           const trimmed = aiProviderApiKey.trim();
@@ -2221,7 +2224,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/clipboard/history') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = PushClipboardSchema.parse(rawBody);
         const result = store.pushClipboardEntry(input);
         if (result.skipped) {
@@ -2260,7 +2263,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/tools/open-captures') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = OpenCapturesSchema.parse(rawBody);
         const result = await openCapturesFolder(dataDir, { open: input.open });
         sendJson(res, 200, result);
@@ -2317,7 +2320,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/security/scan') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const input = ManualSecurityScanSchema.parse(rawBody);
         const settings = store.getRuntimeSettings(config);
         const scan = await guard.scan({
@@ -2399,7 +2402,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/updates/check') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = UpdateCheckSchema.parse(rawBody);
         const status = await updateChecker.checkForUpdates(input.force ?? true);
         sendJson(res, 200, formatUpdateStatusResponse(status));
@@ -2407,7 +2410,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/updates/dismiss') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = UpdateDismissSchema.parse(rawBody);
         const targetVersion = input.version ?? updateChecker.getStatus().latestVersion;
         if (!targetVersion) {
@@ -2419,7 +2422,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'PATCH' && pathname === '/api/updates/settings') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = UpdateCheckerSettingsSchema.parse(rawBody);
         const enabled = input.enabled ?? input.checkForUpdates!;
         const status = updateChecker.setEnabled(enabled);
@@ -2437,7 +2440,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'PATCH' && pathname === '/api/wiki/settings') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = UpdateWikiSettingsSchema.parse(rawBody);
         let status: Awaited<ReturnType<DkgWikiBridge['updateSettings']>>;
         try {
@@ -2455,7 +2458,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       if (method === 'POST' && pathname === '/api/wiki/promote') {
-        const rawBody = await readJsonBody(req);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const input = WikiPromoteSchema.parse(rawBody);
         let item: WorkspaceItem;
         if (input.itemId) {

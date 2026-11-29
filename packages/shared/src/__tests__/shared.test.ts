@@ -342,3 +342,38 @@ describe('@dkg-mini/shared deterministic SWM identity key derivation', () => {
     expect(() => unsealTeamKeyFromPeer(grant, peerA.encryption.privateKeyPkcs8B64)).toThrow();
   });
 });
+
+describe('@dkg-mini/shared bounded array caps (#28)', () => {
+  it('rejects oversized user-supplied collections before DoS amplification', async () => {
+    const {
+      CreateItemRequestSchema,
+      ReorderItemsRequestSchema,
+      RegisterAgentRequestSchema,
+    } = await import('../protocol.js');
+
+    const tooManyOrdered = Array.from({ length: 201 }, (_, idx) => `item_${idx}`);
+    expect(ReorderItemsRequestSchema.safeParse({ mode: 'note', orderedIds: tooManyOrdered }).success).toBe(false);
+
+    const tooManyCaps = Array.from({ length: 33 }, (_, idx) => `cap_${idx}`);
+    expect(
+      RegisterAgentRequestSchema.safeParse({
+        handle: 'bot-a',
+        displayName: 'Bot A',
+        capabilities: tooManyCaps,
+      }).success,
+    ).toBe(false);
+
+    const tooManyChecklist = Array.from({ length: 101 }, (_, idx) => ({
+      id: `step_${idx}`,
+      text: 'step',
+      done: false,
+    }));
+    expect(
+      CreateItemRequestSchema.safeParse({
+        mode: 'plan',
+        title: 'Oversized checklist',
+        checklist: tooManyChecklist,
+      }).success,
+    ).toBe(false);
+  });
+});

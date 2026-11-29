@@ -187,27 +187,27 @@ const DueAtSchema = z.string().refine((value) => normalizeDueAt(value) !== null,
 export const CreateItemRequestSchema = z.object({
   mode: WorkspaceModeSchema,
   title: z.string().min(1).max(200),
-  body: z.string().default(''),
+  body: z.string().max(512 * 1024).default(''),
   dueAt: DueAtSchema.optional(),
   recipient: RecipientRefSchema.optional(),
-  recipients: z.array(RecipientRefSchema).optional(),
+  recipients: z.array(RecipientRefSchema).max(64).optional(),
   targetAgent: AgentRuntimeSchema.optional(),
-  checklist: z.array(ChecklistStepSchema).optional(),
+  checklist: z.array(ChecklistStepSchema).max(100).optional(),
   sticky: StickyMetaSchema.optional(),
   handoff: AgentHandoffPayloadSchema.optional(),
-  attachments: z.array(StagedAttachmentSchema).optional(),
+  attachments: z.array(StagedAttachmentSchema).max(20).optional(),
   visibility: VisibilitySchema.default('private'),
 });
 export type CreateItemRequest = z.infer<typeof CreateItemRequestSchema>;
 
 export const UpdateItemRequestSchema = z.object({
   title: z.string().min(1).max(200).optional(),
-  body: z.string().optional(),
+  body: z.string().max(512 * 1024).optional(),
   dueAt: DueAtSchema.nullable().optional(),
   status: ItemStatusSchema.optional(),
   recipient: RecipientRefSchema.optional(),
-  recipients: z.array(RecipientRefSchema).optional(),
-  checklist: z.array(ChecklistStepSchema).optional(),
+  recipients: z.array(RecipientRefSchema).max(64).optional(),
+  checklist: z.array(ChecklistStepSchema).max(100).optional(),
   sticky: StickyMetaSchema.optional(),
   visibility: VisibilitySchema.optional(),
 });
@@ -217,7 +217,7 @@ export const ParseIntentRequestSchema = z.object({
   text: z.string().min(1).max(4000),
   preferredMode: WorkspaceModeSchema.optional(),
   recipient: RecipientRefSchema.optional(),
-  recipients: z.array(RecipientRefSchema).optional(),
+  recipients: z.array(RecipientRefSchema).max(64).optional(),
   visibility: VisibilitySchema.default('private'),
   autoSave: z.boolean().default(true),
   /** The user's UTC offset in minutes, used to read a zone-less reminder time (#113 review). */
@@ -459,7 +459,7 @@ export const RegisterAgentRequestSchema = z.object({
   handle: z.string().min(3),
   displayName: z.string().min(1).max(64),
   agentRuntime: AgentRuntimeSchema.default('opencode'),
-  capabilities: z.array(z.string()).default([]),
+  capabilities: z.array(z.string().max(64)).max(32).default([]),
   autoAcceptHandoffs: z.boolean().default(false),
 });
 export type RegisterAgentRequest = z.infer<typeof RegisterAgentRequestSchema>;
@@ -473,7 +473,7 @@ export const AddContactRequestSchema = z.object({
   dkgPeerId: z.string().optional(),
   swmPublicKey: z.string().min(32).optional(),
   swmEncPublicKey: z.string().min(32).optional(),
-  capabilities: z.array(z.string()).default([]),
+  capabilities: z.array(z.string().max(64)).max(32).default([]),
   trustLevel: z.enum(['trusted', 'known', 'external']).default('known'),
   autoAcceptHandoffs: z.boolean().default(false),
 });
@@ -495,20 +495,20 @@ export type OffboardContactRequest = z.infer<typeof OffboardContactRequestSchema
 export const CreateTeamRequestSchema = z.object({
   name: z.string().min(1).max(80),
   description: z.string().max(240).optional(),
-  memberActorIds: z.array(z.string().min(1)).optional(),
+  memberActorIds: z.array(z.string().min(1)).max(64).optional(),
 });
 export type CreateTeamRequest = z.infer<typeof CreateTeamRequestSchema>;
 
 export const UpdateTeamRequestSchema = z.object({
   name: z.string().min(1).max(80).optional(),
   description: z.string().max(240).optional(),
-  memberActorIds: z.array(z.string().min(1)).optional(),
+  memberActorIds: z.array(z.string().min(1)).max(64).optional(),
 });
 export type UpdateTeamRequest = z.infer<typeof UpdateTeamRequestSchema>;
 
 export const ReorderItemsRequestSchema = z.object({
   mode: WorkspaceModeSchema,
-  orderedIds: z.array(z.string().min(1)).min(1),
+  orderedIds: z.array(z.string().min(1)).min(1).max(200),
 });
 export type ReorderItemsRequest = z.infer<typeof ReorderItemsRequestSchema>;
 
