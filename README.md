@@ -1,6 +1,6 @@
 # DKG Mini — Cozy Sidecar AI Companion & OriginTrail DKG V10 Workspace (`v0.2.0`)
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](#license--opendkg)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](#license--opendkg)
 [![Tauri v2](https://img.shields.io/badge/Desktop-Tauri%20v2%20(Windows--First)-24C8DB?style=flat-square&logo=tauri)](https://v2.tauri.app/)
 [![React 19](https://img.shields.io/badge/UI-React%2019%20%2B%20Motion-61DAFB?style=flat-square&logo=react)](https://react.dev/)
 [![Node.js 22+](https://img.shields.io/badge/Daemon-Node.js%2022%2B%20SQLite-339933?style=flat-square&logo=node.js)](https://nodejs.org/)
@@ -26,7 +26,7 @@
 - **Peek Notifications (`PeekToast`):** Unobtrusive slide-out notifications triggered by `peek_notification` WebSocket events (handoff status, incoming mail/handoffs, reminder alerts) with 1-click focus.
 - **Layered handoff protection, not an OS sandbox (`packages/daemon/src/ai/runner.ts`, `sandbox.ts`):** you approve remote handoffs, the agent works in a folder you chose, every shell/edit/web step of OpenCode asks you, a parsed command check refuses disk wipes and piped downloads, and step limits, timeouts and a circuit breaker stop the agent. A command you approve still runs with your user rights and can reach anything your account can, not only that folder. See [Agent handoff protection](#agent-handoff-protection-what-is-and-is-not-guaranteed).
 - **Dark-Only 2027 Frame-Reactive UI, Icon Shapes & Custom Accents:** Locked to deep **Glass Dark 2027** (`rgba(10, 12, 22, 0.94)`), morphing the outer glowing frame, specular border, top shimmer bar, PocketBot visor/antenna, and focus ring per mode; includes **4 Icon Shapes** (`squircle`, `orb`, `hex`, `pebble`), **Focus / DND Mode** (PocketBot wears glowing headphones), **Custom Accent Overrides**, right-click **Context Menu**, and **Clear History** (`DELETE /api/history/:target`).
-- **GPL-3.0 License & OpenDKG Support:** Licensed under **GPL-3.0** with direct OpenDKG links and donation info in Settings.
+- **GPL-3.0-or-later License & OpenDKG Support:** Licensed under **GPL-3.0-or-later** with direct OpenDKG links and donation info in Settings.
 
 ---
 
@@ -343,7 +343,7 @@ DKG Mini/
 
 ## License & OpenDKG
 
-**DKG Mini** is free software licensed under the **GNU General Public License v3.0 (`GPL-3.0`)**.
+**DKG Mini** is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 
 - **OpenDKG Website:** <https://opendkg.org/>
 - **DKG Mini Repository:** <https://github.com/OpenDKG/DKG-Mini>

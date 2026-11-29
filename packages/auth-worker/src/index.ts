@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * OpenDKG Zero-Telemetry Auth Worker (`auth.opendkg.org`)
  *

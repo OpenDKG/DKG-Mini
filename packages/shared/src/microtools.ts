@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { matchesExtraSecretRules } from './secret-patterns.js';
 
 export type MicroToolKind = 'math' | 'conversion' | 'timezone' | 'command';

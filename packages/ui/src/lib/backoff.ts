@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * A retry or refresh loop that cannot become a storm: one run at a time, the next
  * one scheduled only after the last has finished, and the wait doubling up to a cap.

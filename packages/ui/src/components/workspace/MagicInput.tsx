@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { COMPOSER_TEXT_DRAFT, usePersistedDraft } from '../../lib/drafts';
 import type { ComposerNotice } from '../../lib/saveMessages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';

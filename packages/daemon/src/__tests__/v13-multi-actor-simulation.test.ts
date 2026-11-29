@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HandoffRun, WorkspaceItem } from '@dkg-mini/shared';
 import { decryptPacketForTest } from './helpers/dkg-test-utils.js';

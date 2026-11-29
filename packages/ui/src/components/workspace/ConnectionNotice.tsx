@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 
 /**

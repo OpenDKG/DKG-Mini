@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import type { AiAssistRequest, AiAssistResponse } from '@dkg-mini/shared';
 
 export type ClipboardAiAction = 'summarize' | 'translate';

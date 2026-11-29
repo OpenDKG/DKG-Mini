@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { motion } from 'motion/react';
 
 interface IconProps {

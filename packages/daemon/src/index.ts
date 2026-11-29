@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import {
   DEFAULT_TEAM_SWM_PASSPHRASE,
   EXAMPLE_TEAM_SWM_PASSPHRASE,

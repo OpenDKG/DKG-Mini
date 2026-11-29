@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { Loader2, X } from 'lucide-react';
 import type { ClipboardAiState } from '../../lib/clipboardAi';
 

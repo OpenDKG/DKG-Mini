@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useRef, useState, type DragEvent, type MouseEvent, type PointerEvent } from 'react';
 import { motion } from 'motion/react';
 import { Camera, Crop, Monitor, Pause, Play, Square, X } from 'lucide-react';

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import type { WorkspaceItem } from '@dkg-mini/shared';
 import type { DaemonStore } from './db.js';
 import { isHttpsOrLoopbackUrl } from './access-control.js';

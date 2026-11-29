@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * D1 stand-in backed by real SQLite (`node:sqlite`) and the repo's own SQL files,
  * so constraints, upserts, RETURNING and triggers behave as SQLite does.

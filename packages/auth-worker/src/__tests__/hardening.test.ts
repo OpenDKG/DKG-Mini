@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker, { handleRequest, type AuthWorkerEnv } from '../index.js';
 import { SqliteD1, migrationFiles, readWorkerSql } from './helpers/sqlite-d1.js';

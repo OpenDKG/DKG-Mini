@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import type { WindowDisplayMode } from '@dkg-mini/shared';
 
 export type DockSide = 'right' | 'left';

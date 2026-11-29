@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 const MUTE_STORAGE_KEY = 'dkg-mini-muted';
 
 let audioCtx: AudioContext | null = null;

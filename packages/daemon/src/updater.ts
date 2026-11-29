@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import type { DaemonStore } from './db.js';
 
 export const DEFAULT_GITHUB_RELEASE_ENDPOINT =

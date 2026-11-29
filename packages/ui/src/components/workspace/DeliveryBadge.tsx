@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { useState } from 'react';
 import { Clock, HardDrive, Inbox, RefreshCw, Send, ShieldCheck } from 'lucide-react';
 import { cn } from '../../lib/cn';

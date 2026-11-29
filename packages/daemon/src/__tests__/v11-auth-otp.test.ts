@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';

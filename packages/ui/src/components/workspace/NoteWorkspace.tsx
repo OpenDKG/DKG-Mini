@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import { usePersistedDraft } from '../../lib/drafts';
 import { useEffect, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';

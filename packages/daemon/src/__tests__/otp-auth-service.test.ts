@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * Contract tests: the daemon's auth client against the real handler of
  * `packages/auth-worker`, running on SQLite. No network and no mail.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import fs from 'node:fs';
 import { startFakeDkgHub, type FakeDkgHub } from './dkg-test-utils.js';
 import http from 'node:http';

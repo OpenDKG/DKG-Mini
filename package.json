@@ -1,7 +1,7 @@
 {
   "name": "dkg-mini",
   "version": "1.2.0",
-  "license": "GPL-3.0",
+  "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.21.0",

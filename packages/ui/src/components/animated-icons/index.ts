@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 import type { WorkspaceMode } from '@dkg-mini/shared';
 import { NoteIcon } from './NoteIcon';
 import { StickyIcon } from './StickyIcon';

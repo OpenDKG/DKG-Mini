@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /** A hand edit in progress (#185). `fromTitle`/`fromBody` are what the note held when it began. */
 export interface NoteEdit {
   title: string;
