@@ -12,7 +12,10 @@ const FOCUSABLE_SELECTOR = [
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+    (el) =>
+      !el.hasAttribute('disabled') &&
+      el.getAttribute('aria-hidden') !== 'true' &&
+      !el.closest('[aria-hidden="true"]'),
   );
 }
 
@@ -40,7 +43,11 @@ export function useDialogFocusTrap(
       if (!dialog) return;
       if (dialog.contains(document.activeElement)) return;
       const focusables = getFocusableElements(dialog);
-      (focusables[0] ?? dialog).focus({ preventScroll: true });
+      const target = focusables[0] ?? dialog;
+      if (target === dialog && !dialog.hasAttribute('tabindex')) {
+        dialog.tabIndex = -1;
+      }
+      target.focus({ preventScroll: true });
     };
 
     focusInside();
@@ -63,6 +70,9 @@ export function useDialogFocusTrap(
       const focusables = getFocusableElements(dialog);
       if (focusables.length === 0) {
         e.preventDefault();
+        if (!dialog.hasAttribute('tabindex')) {
+          dialog.tabIndex = -1;
+        }
         dialog.focus({ preventScroll: true });
         return;
       }

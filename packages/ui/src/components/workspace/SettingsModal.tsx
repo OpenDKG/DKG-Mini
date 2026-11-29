@@ -185,11 +185,13 @@ export function SettingsModal({
   const [selectedKeyHint, setSelectedKeyHint] = useState<string | null>(null);
   const [bodyReady, setBodyReady] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useDialogFocusTrap(true, dialogRef, onClose);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   useEffect(() => {
-    setActiveSection(initialSection);
-  }, [initialSection]);
+    if (open) {
+      setActiveSection(initialSection);
+    }
+  }, [open, initialSection]);
   // Fallback in case the entrance never reports completion (for example, a hidden window).
   useEffect(() => {
     const timer = setTimeout(() => setBodyReady(true), 260);
@@ -371,7 +373,17 @@ export function SettingsModal({
         setDaemonSaveError(`Service check failed (HTTP ${res.status}) — previous connection kept.`);
         return;
       }
-      setConfiguredDaemonConfig(trimmed, bearerToken);
+      const bodyText = await res.text();
+      try {
+        const payload = JSON.parse(bodyText) as unknown;
+        if (!payload || typeof payload !== 'object') {
+          throw new Error('non-object');
+        }
+      } catch {
+        setDaemonSaveError('Service endpoint did not return JSON health status — previous connection kept.');
+        return;
+      }
+      setConfiguredDaemonConfig(trimmed, tok);
       setSaved(true);
       onReconnectDaemon();
       scheduleTimeout(() => setSaved(false), 1600);
@@ -449,14 +461,26 @@ export function SettingsModal({
     scheduleTimeout(() => setCopiedEth(false), 1800);
   };
 
-  const historyTargets = useMemo<Array<{ value: string; label: string }>>(
-    () => [
+  const historyTargets = useMemo<Array<{ value: string; label: string }>>(() => {
+    const seen = new Set<string>();
+    const rows: Array<{ value: string; label: string }> = [
       { value: 'all', label: 'All Chats & Handoffs' },
-      ...localAgents.map((a) => ({ value: a.handle, label: `${a.displayName} (${a.handle})` })),
-      ...contacts.map((c) => ({ value: c.handle, label: `${c.displayName} (${c.handle})` })),
-    ],
-    [localAgents, contacts],
-  );
+    ];
+    seen.add('all');
+    for (const a of localAgents) {
+      if (!seen.has(a.handle)) {
+        seen.add(a.handle);
+        rows.push({ value: a.handle, label: `${a.displayName} (${a.handle})` });
+      }
+    }
+    for (const c of contacts) {
+      if (!seen.has(c.handle)) {
+        seen.add(c.handle);
+        rows.push({ value: c.handle, label: `${c.displayName} (${c.handle})` });
+      }
+    }
+    return rows;
+  }, [localAgents, contacts]);
 
   const handleSelectDirectApiProvider = (provider: DetectedApiKeyProvider) => {
     const supportedDirect = ['openrouter', 'anthropic', 'gemini', 'ollama'] as const;

@@ -191,6 +191,20 @@ describe('Wave 6C UX & Settings (#150, #163, #169, #174, #179)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(onReconnectDaemon).not.toHaveBeenCalled();
     expect(view.container.textContent).toContain('previous connection kept');
+
+    // HTTP 200 HTML SPA fallback must also be rejected cleanly as non-JSON.
+    fetchMock.mockResolvedValueOnce(
+      new Response('<!doctype html><html><body>SPA</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onReconnectDaemon).not.toHaveBeenCalled();
+    expect(view.container.textContent).toContain('did not return JSON health status');
   });
 
   it('#150 requires confirmation before removing a contact', async () => {

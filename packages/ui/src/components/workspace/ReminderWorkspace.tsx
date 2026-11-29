@@ -178,12 +178,25 @@ export function ReminderWorkspace({
   }, [items.length]);
 
   useEffect(() => {
-    const isOpen = sendMenuItemId !== null;
+    const isOpen = Boolean(sendMenuItemId && items.some((r) => r.id === sendMenuItemId));
+    if (sendMenuItemId && !isOpen) {
+      setSendMenuItemId(null);
+    }
     if (prevSendOpenRef.current !== isOpen) {
       prevSendOpenRef.current = isOpen;
       onPopoverOpenChange?.(isOpen);
     }
-  }, [sendMenuItemId, onPopoverOpenChange]);
+  }, [sendMenuItemId, items, onPopoverOpenChange]);
+
+  useEffect(
+    () => () => {
+      if (prevSendOpenRef.current) {
+        prevSendOpenRef.current = false;
+        onPopoverOpenChange?.(false);
+      }
+    },
+    [onPopoverOpenChange],
+  );
 
   useLayoutEffect(() => {
     if (!sendMenuItemId || !sendAnchorRef.current || typeof window === 'undefined') return;
@@ -764,6 +777,10 @@ export function ReminderWorkspace({
                           try {
                             await onUpdateDueAt(item.id, parsed.toISOString());
                             setEditingDueId(null);
+                          } catch (err) {
+                            setScheduleError(
+                              err instanceof Error ? err.message : 'Failed to update reminder time.',
+                            );
                           } finally {
                             setSavingDueId(null);
                           }
