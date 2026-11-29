@@ -57,8 +57,26 @@ import { HarnessesMcpSection } from './HarnessesMcpSection';
 import { SecurityGuardCard } from './SecurityGuardCard';
 import { TeamsAndMembersSection } from './TeamsAndMembersSection';
 
+export type SettingsSectionId =
+  | 'general'
+  | 'people'
+  | 'ai'
+  | 'connections'
+  | 'security'
+  | 'advanced';
+
+const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string }> = [
+  { id: 'general', label: 'General' },
+  { id: 'people', label: 'People' },
+  { id: 'ai', label: 'AI' },
+  { id: 'connections', label: 'Connections' },
+  { id: 'security', label: 'Security' },
+  { id: 'advanced', label: 'Advanced' },
+];
+
 interface SettingsModalProps {
   open: boolean;
+  initialSection?: SettingsSectionId;
   activeMode: WorkspaceMode;
   dockSide: DockSide;
   dkgStatus: DkgStatus | null;
@@ -111,6 +129,7 @@ const SERVICE_HEALTH_PILL: Record<
 
 export function SettingsModal({
   open,
+  initialSection = 'general',
   activeMode,
   dockSide,
   dkgStatus,
@@ -145,6 +164,9 @@ export function SettingsModal({
   const [savingAi, setSavingAi] = useState<boolean>(false);
   const [savedAi, setSavedAi] = useState<boolean>(false);
   const [aiSaveError, setAiSaveError] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
+  const [savingDaemon, setSavingDaemon] = useState(false);
+  const [daemonSaveError, setDaemonSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [repairingAll, setRepairingAll] = useState(false);
@@ -164,6 +186,10 @@ export function SettingsModal({
   const [bodyReady, setBodyReady] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(true, dialogRef, onClose);
+
+  useEffect(() => {
+    setActiveSection(initialSection);
+  }, [initialSection]);
   // Fallback in case the entrance never reports completion (for example, a hidden window).
   useEffect(() => {
     const timer = setTimeout(() => setBodyReady(true), 260);
@@ -309,8 +335,62 @@ export function SettingsModal({
 
   const modeTheme = resolveModeTheme(activeMode, customization);
 
-  const handleSave = () => {
-    setConfiguredDaemonConfig(daemonUrl, bearerToken);
+  const handleSave = async () => {
+    setDaemonSaveError(null);
+    const trimmed = daemonUrl.trim();
+    let probeUrl: string;
+    if (!trimmed) {
+      probeUrl = '/api/health';
+    } else {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        setDaemonSaveError('Enter a valid http:// or https:// URL.');
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        setDaemonSaveError('URL must start with http:// or https://.');
+        return;
+      }
+      probeUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/api/health`;
+    }
+
+    setSavingDaemon(true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 4000) : 0;
+    try {
+      const headers: Record<string, string> = {};
+      const tok = bearerToken.trim();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      const res = await fetch(probeUrl, {
+        headers,
+        signal: controller?.signal,
+      });
+      if (!res.ok) {
+        setDaemonSaveError(`Service check failed (HTTP ${res.status}) — previous connection kept.`);
+        return;
+      }
+      setConfiguredDaemonConfig(trimmed, bearerToken);
+      setSaved(true);
+      onReconnectDaemon();
+      scheduleTimeout(() => setSaved(false), 1600);
+    } catch {
+      setDaemonSaveError(
+        `Could not reach ${trimmed || 'local proxy'} — previous connection kept.`,
+      );
+    } finally {
+      if (timer) window.clearTimeout(timer);
+      setSavingDaemon(false);
+    }
+  };
+
+  const handleResetDaemon = () => {
+    const defaultUrl = 'http://127.0.0.1:43110';
+    setDaemonUrl(defaultUrl);
+    setBearerToken('');
+    setDaemonSaveError(null);
+    setConfiguredDaemonConfig(defaultUrl, '');
     setSaved(true);
     onReconnectDaemon();
     scheduleTimeout(() => setSaved(false), 1600);
@@ -566,9 +646,46 @@ export function SettingsModal({
           </button>
         </div>
 
+        {/* Section navigation tabs (#169) */}
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          className="mt-2.5 flex flex-wrap gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-input)] p-1"
+        >
+          {SETTINGS_SECTIONS.map((sec) => {
+            const active = activeSection === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveSection(sec.id)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-[10px] font-semibold transition"
+                style={
+                  active
+                    ? {
+                        background: modeTheme.softTintRgba,
+                        color: modeTheme.accentHex,
+                        border: `1px solid ${modeTheme.accentHex}55`,
+                      }
+                    : {
+                        color: 'var(--text-muted)',
+                        border: '1px solid transparent',
+                      }
+                }
+              >
+                {sec.label}
+              </button>
+            );
+          })}
+        </div>
+
         {/* The long body mounts once the card has arrived, so the entrance stays smooth. */}
         {bodyReady && (
         <div className="dkg-settings-body mt-3 space-y-3">
+          {activeSection === 'general' && (
+          <>
           {/* Appearance & Ergonomics */}
           <div
             className="rounded-2xl p-3"
@@ -720,7 +837,11 @@ export function SettingsModal({
               />
             </label>
           </div>
+          </>
+          )}
 
+          {activeSection === 'people' && (
+          <>
           {/* Teams, Members & Offboarding */}
           <TeamsAndMembersSection
             daemonOnline={daemonOnline}
@@ -731,7 +852,11 @@ export function SettingsModal({
             teams={teams}
             onChanged={onTeamsAndContactsChanged}
           />
+          </>
+          )}
 
+          {activeSection === 'advanced' && (
+          <>
           {/* Clear Chat History */}
           <div
             className="rounded-2xl p-3"
@@ -855,7 +980,11 @@ export function SettingsModal({
               </p>
             )}
           </div>
+          </>
+          )}
 
+          {activeSection === 'security' && (
+          <>
           {/* Umanitek Blackbox Guard + Sandbox Policy Summary */}
           <SecurityGuardCard
             daemonOnline={daemonOnline}
@@ -904,7 +1033,11 @@ export function SettingsModal({
               )}
             </div>
           </div>
+          </>
+          )}
 
+          {activeSection === 'connections' && (
+          <>
           {/* Remote / Local Daemon Connection */}
           <div
             className="rounded-2xl p-3"
@@ -955,17 +1088,36 @@ export function SettingsModal({
               />
             </label>
 
-            <button
-              type="button"
-              onClick={handleSave}
-              className="mt-2.5 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold text-slate-950 transition"
-              style={{
-                background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
-              }}
-            >
-              {saved ? <Check size={13} /> : null}
-              <span>{saved ? 'Saved & Reconnecting!' : 'Save & Reconnect'}</span>
-            </button>
+            {daemonSaveError && (
+              <p role="alert" className="mt-2 rounded-lg bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+                {daemonSaveError}
+              </p>
+            )}
+
+            <div className="mt-2.5 flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={savingDaemon}
+                onClick={() => void handleSave()}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-bold text-slate-950 transition disabled:opacity-50"
+                style={{
+                  background: `linear-gradient(135deg, ${modeTheme.accentHex}, ${modeTheme.secondaryHex})`,
+                }}
+              >
+                {saved ? <Check size={13} /> : null}
+                <span>
+                  {savingDaemon ? 'Checking…' : saved ? 'Saved & Reconnecting!' : 'Save & Reconnect'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={savingDaemon}
+                onClick={handleResetDaemon}
+                className="cursor-pointer rounded-xl bg-[var(--surface-chip)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Reset Default
+              </button>
+            </div>
           </div>
 
           {/* DKG V10 Bridge Status */}
@@ -1120,7 +1272,11 @@ export function SettingsModal({
               )}
             </div>
           </div>
+          </>
+          )}
 
+          {activeSection === 'ai' && (
+          <>
           {/* AI Harnesses Auto-Detect, ToS-Safe MCP & Direct API Key Setup */}
           <HarnessesMcpSection
             daemonOnline={daemonOnline}
@@ -1277,7 +1433,11 @@ export function SettingsModal({
               </div>
             </div>
           )}
+          </>
+          )}
 
+          {activeSection === 'general' && (
+          <>
           {/* Dock Side & Mobile PWA */}
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -1342,7 +1502,11 @@ export function SettingsModal({
               )}
             </div>
           </div>
+          </>
+          )}
 
+          {activeSection === 'advanced' && (
+          <>
           {/* Discreet OpenDKG / Donate / GPL-3.0 Footer */}
           <div
             className="rounded-2xl p-3"
@@ -1408,6 +1572,8 @@ export function SettingsModal({
               </button>
             </div>
           </div>
+          </>
+          )}
         </div>
         )}
       </motion.div>

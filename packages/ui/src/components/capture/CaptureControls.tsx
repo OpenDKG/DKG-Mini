@@ -754,6 +754,8 @@ interface CaptureSideRailProps {
   onToggleScreenshotPill: () => void;
   onOpenCapturesFolder: () => void;
   onOpenSettings?: () => void;
+  onOpenSecuritySettings?: () => void;
+  onOpenDkgSettings?: () => void;
   onOpenAbout?: () => void;
   onPromoteToWiki?: () => Promise<WikiPromoteResponse | null>;
   onUpdateWikiSettings?: (payload: {
@@ -787,6 +789,8 @@ export function CaptureSideRail({
   onToggleScreenshotPill,
   onOpenCapturesFolder,
   onOpenSettings,
+  onOpenSecuritySettings,
+  onOpenDkgSettings,
   onOpenAbout,
   onPromoteToWiki,
   onUpdateWikiSettings,
@@ -1001,9 +1005,9 @@ export function CaptureSideRail({
       <div className="flex w-full flex-col items-center gap-1 px-1 pt-2">
         <button
           type="button"
-          onClick={onOpenSettings}
-          title={`Blackbox Guard: ${guardMode} · ${blackboxStateLabel}`}
-          aria-label={`Blackbox Guard status: ${guardMode} · ${blackboxStateLabel}`}
+          onClick={onOpenSecuritySettings ?? onOpenSettings}
+          title={`Blackbox Security Guard (${guardMode}, ${blackboxStateLabel}) — open Security settings`}
+          aria-label={`Blackbox Security Guard: ${guardMode}, ${blackboxStateLabel} — open Security settings`}
           className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <span
@@ -1015,9 +1019,9 @@ export function CaptureSideRail({
 
         <button
           type="button"
-          onClick={onOpenSettings}
-          title={`DKG Node: ${dkgStatusLabel} · ${dkgStateLabel}`}
-          aria-label={`DKG Node status: ${dkgStatusLabel} · ${dkgStateLabel}`}
+          onClick={onOpenDkgSettings ?? onOpenSettings}
+          title={`DKG Sync Node (${dkgStatusLabel}, ${dkgStateLabel}) — open Connections settings`}
+          aria-label={`DKG Sync Node: ${dkgStatusLabel}, ${dkgStateLabel} — open Connections settings`}
           className="font-mono-axiom flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 text-[7px] font-bold tracking-tight text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
         >
           <span

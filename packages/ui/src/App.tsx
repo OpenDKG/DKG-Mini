@@ -203,6 +203,7 @@ const IdentityDrawer = lazy(() =>
 const CommandPalette = lazy(() =>
   import('./components/workspace/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 );
+import type { SettingsSectionId } from './components/workspace/SettingsModal';
 const SettingsModal = lazy(() =>
   import('./components/workspace/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -326,6 +327,11 @@ export function App() {
   const [recoveryBackupOpen, setRecoveryBackupOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
+  const openSettingsAt = useCallback((section: SettingsSectionId = 'general') => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
   const [captureMenuOpen, setCaptureMenuOpen] = useState(false);
@@ -3197,7 +3203,9 @@ export function App() {
                     }
                   }}
                   onOpenCapturesFolder={() => void handleOpenCaptures()}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenSettings={() => openSettingsAt('general')}
+                  onOpenSecuritySettings={() => openSettingsAt('security')}
+                  onOpenDkgSettings={() => openSettingsAt('connections')}
                   onOpenAbout={() => setAboutOpen(true)}
                   onPopoverOpenChange={setAnyPopoverOpen}
                   onPromoteToWiki={async (): Promise<WikiPromoteResponse | null> => {
@@ -3348,7 +3356,7 @@ export function App() {
                       type="button"
                       aria-label="Open settings"
                       title="Settings"
-                      onClick={() => setSettingsOpen(true)}
+                      onClick={() => openSettingsAt('general')}
                       className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-slate-300 transition hover:bg-white/[0.1] hover:text-white"
                     >
                       <Settings size={12} />
@@ -4194,7 +4202,7 @@ export function App() {
                         }
                         flashMood('happy', 1500);
                       }}
-                      onOpenSettings={() => setSettingsOpen(true)}
+                      onOpenSettings={() => openSettingsAt('general')}
                       onOpenIdentity={() => setIdentityOpen(true)}
                     />
                   )}
@@ -4204,6 +4212,7 @@ export function App() {
                   {settingsOpen && (
                     <SettingsModal
                       open={settingsOpen}
+                      initialSection={settingsSection}
                       activeMode={activeMode}
                       dockSide={dockSide}
                       dkgStatus={dkgStatus}
