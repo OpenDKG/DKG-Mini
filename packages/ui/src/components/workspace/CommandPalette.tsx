@@ -30,6 +30,7 @@ import {
   type WorkspaceMode,
 } from '@dkg-mini/shared';
 import { OVERLAY_ENTER, OVERLAY_EXIT, resolveModeTheme } from '../../lib/theme';
+import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap';
 import { MODE_ICON_MAP } from '../animated-icons';
 
 interface CommandPaletteProps {
@@ -79,8 +80,10 @@ export function CommandPalette({
   const [highlight, setHighlight] = useState<number | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const baseId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const modeTheme = resolveModeTheme(activeMode, customization);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   useEffect(() => {
     if (open) {
@@ -269,6 +272,11 @@ export function CommandPalette({
       className="absolute inset-0 z-50 flex items-start justify-center bg-black/75 p-3 pt-12"
     >
       <motion.div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+        tabIndex={-1}
         initial={{ opacity: 0, y: 8, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1, transition: OVERLAY_ENTER }}
         exit={{ opacity: 0, y: 6, scale: 0.98, transition: OVERLAY_EXIT }}

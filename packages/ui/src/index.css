@@ -20,7 +20,7 @@
   --border-strong: rgba(255, 255, 255, 0.16);
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
+  --text-muted: #a8b6c8;
   --axiom-grid: rgba(255, 255, 255, 0.025);
   --pill-bg: rgba(17, 18, 22, 0.96);
 }
@@ -44,6 +44,34 @@ body,
 input,
 textarea {
   user-select: text;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: #a1b0c4 !important;
+  opacity: 1;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[role='tab']:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--mode-accent, #38bdf8) !important;
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  button:not([data-compact-dot='true']),
+  [role='tab'],
+  input:not([type='checkbox']):not([type='radio']),
+  select {
+    min-height: 44px;
+    min-width: 44px;
+    touch-action: manipulation;
+  }
 }
 
 .select-none-chrome,

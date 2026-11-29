@@ -18,6 +18,7 @@ import { OPENDKG_LINKS, type UiCustomization, type WorkspaceMode } from '@dkg-mi
 import { daemonApi, type UpdateStatusResponse } from '../../lib/api';
 import { openExternalUrl } from '../../lib/tauri';
 import { resolveModeTheme, OVERLAY_ENTER, OVERLAY_EXIT } from '../../lib/theme';
+import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap';
 
 interface AboutModalProps {
   open: boolean;
@@ -79,20 +80,10 @@ export function AboutModal({
   const [dismissing, setDismissing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const backdropMouseDownRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const modeTheme = resolveModeTheme(activeMode, customization);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   useEffect(() => {
     if (!open || !daemonOnline) return;
@@ -197,9 +188,11 @@ export function AboutModal({
           className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 p-3"
         >
           <motion.div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
-            aria-label="About DKG-Mini"
+            aria-labelledby="about-modal-title"
+            tabIndex={-1}
             initial={{ opacity: 0, scale: 0.98, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0, transition: OVERLAY_ENTER }}
             exit={{ opacity: 0, scale: 0.98, y: 6, transition: OVERLAY_EXIT }}
@@ -215,7 +208,7 @@ export function AboutModal({
             <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="text-base font-extrabold tracking-tight text-white">DKG-Mini</h2>
+                  <h2 id="about-modal-title" className="text-base font-extrabold tracking-tight text-white">DKG-Mini</h2>
                   <span
                     className="font-mono-axiom rounded-full border px-2 py-0.5 text-[10px] font-bold"
                     style={{

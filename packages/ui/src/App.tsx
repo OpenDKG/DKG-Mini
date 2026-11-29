@@ -3577,6 +3577,8 @@ export function App() {
                 <AnimatePresence>
                   {activeAlerts.length > 0 && (
                     <motion.div
+                      role="alert"
+                      aria-live="assertive"
                       initial={{ opacity: 0, y: -8, scale: 0.97 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, y: -8, scale: 0.97 }}
@@ -3646,9 +3648,14 @@ export function App() {
                 </AnimatePresence>
 
                 {/* Status Banner */}
+                <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                  {toastBanner?.text ?? ''}
+                </div>
                 <AnimatePresence>
                   {toastBanner && (
                     <motion.div
+                      role="status"
+                      aria-live="polite"
                       initial={{ opacity: 0, y: -6 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -6 }}

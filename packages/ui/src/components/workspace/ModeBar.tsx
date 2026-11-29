@@ -32,7 +32,9 @@ export function ModeBar({
 
   return (
     <nav
+      role="tablist"
       aria-label="Workspace modes"
+      aria-orientation="horizontal"
       className={cn(
         'grid grid-cols-6 gap-1 rounded-[18px] p-1 cozy-morph',
         variant === 'mobile-bottom' ? 'w-full' : '',
@@ -53,7 +55,11 @@ export function ModeBar({
         return (
           <button
             key={mode}
+            id={`mode-tab-${mode}`}
             type="button"
+            role="tab"
+            aria-selected={active}
+            aria-current={active ? 'page' : undefined}
             onClick={() => {
               playClickTick();
               onSelectMode(mode);
@@ -61,7 +67,7 @@ export function ModeBar({
             onMouseEnter={() => setHoveredMode(mode)}
             onMouseLeave={() => setHoveredMode((cur) => (cur === mode ? null : cur))}
             className={cn(
-              'relative flex cursor-pointer flex-col items-center justify-center gap-1 py-1.5 px-1 transition-colors focus:outline-none',
+              'relative flex min-h-[44px] sm:min-h-[34px] cursor-pointer flex-col items-center justify-center gap-1 py-1.5 px-1 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2',
               active
                 ? 'text-white'
                 : 'text-slate-400 hover:text-slate-100',

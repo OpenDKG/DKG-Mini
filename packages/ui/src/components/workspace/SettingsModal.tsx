@@ -52,6 +52,7 @@ import {
   OVERLAY_ENTER,
   OVERLAY_EXIT,
 } from '../../lib/theme';
+import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap';
 import { HarnessesMcpSection } from './HarnessesMcpSection';
 import { SecurityGuardCard } from './SecurityGuardCard';
 import { TeamsAndMembersSection } from './TeamsAndMembersSection';
@@ -161,6 +162,8 @@ export function SettingsModal({
   const [copiedEth, setCopiedEth] = useState(false);
   const [selectedKeyHint, setSelectedKeyHint] = useState<string | null>(null);
   const [bodyReady, setBodyReady] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(true, dialogRef, onClose);
   // Fallback in case the entrance never reports completion (for example, a hidden window).
   useEffect(() => {
     const timer = setTimeout(() => setBodyReady(true), 260);
@@ -522,6 +525,11 @@ export function SettingsModal({
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/75 p-3"
     >
       <motion.div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        tabIndex={-1}
         initial={{ opacity: 0, scale: 0.98, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0, transition: OVERLAY_ENTER }}
         exit={{ opacity: 0, scale: 0.98, y: 6, transition: OVERLAY_EXIT }}
@@ -543,7 +551,7 @@ export function SettingsModal({
             >
               OBSIDIAN WORKSPACE · V1.2.0
             </p>
-            <h3 className="text-sm font-bold text-[var(--text-primary)]">
+            <h3 id="settings-modal-title" className="text-sm font-bold text-[var(--text-primary)]">
               Appearance, Daemon, Sandbox & OpenDKG
             </h3>
           </div>

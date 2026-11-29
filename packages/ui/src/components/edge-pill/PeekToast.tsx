@@ -59,6 +59,7 @@ export function PeekToast({
   }, [hovered, notification.id]);
 
   return (
+    <div role="status" aria-live="polite" aria-atomic="true">
     <motion.div
       initial={{ opacity: 0, y: -10 }}
       animate={{ opacity: 1, y: 0, transition: TOAST_ENTER }}
@@ -141,5 +142,6 @@ export function PeekToast({
         </span>
       </div>
     </motion.div>
+    </div>
   );
 }

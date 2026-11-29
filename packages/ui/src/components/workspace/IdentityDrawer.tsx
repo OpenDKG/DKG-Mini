@@ -51,6 +51,7 @@ import { ApiError, daemonApi, type HandleCheckResult, type RecoveryPhraseStatus 
 import { RECOVERY_BACKUP_EVENT, type RecoveryBackupEventDetail } from './RecoveryBackupGate';
 import { usePersistedDraft } from '../../lib/drafts';
 import { resolveModeTheme } from '../../lib/theme';
+import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap';
 import { cn } from '../../lib/cn';
 
 interface IdentityDrawerProps {
@@ -149,6 +150,7 @@ function useHandleAvailability(rawHandle: string, daemonOnline: boolean): Handle
 }
 
 export function IdentityDrawer({
+  open,
   activeMode,
   daemonOnline,
   customization,
@@ -171,6 +173,8 @@ export function IdentityDrawer({
   const [selfDraft, setSelfDraft, clearSelfDraft] = usePersistedDraft<SelfDraft>('identity:self', {
     dirty: false,
   });
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(open, dialogRef, onClose);
   const selfHandle =
     selfDraft.dirty && selfDraft.handle !== undefined ? selfDraft.handle : selfIdentity.handle;
   const selfName =
@@ -803,6 +807,11 @@ export function IdentityDrawer({
 
   return (
     <motion.div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="identity-drawer-title"
+      tabIndex={-1}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
@@ -820,7 +829,7 @@ export function IdentityDrawer({
           >
             PERMANENT DKG IDENTITY
           </p>
-          <h2 className="text-sm font-bold text-white">Identity, Recovery Key &amp; Friends</h2>
+          <h2 id="identity-drawer-title" className="text-sm font-bold text-white">Identity, Recovery Key &amp; Friends</h2>
         </div>
         <button
           type="button"
