@@ -58,7 +58,12 @@ import {
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { DkgNodeSupervisor } from './dkg/node-supervisor.js';
-import { detectHarnesses } from './harnesses.js';
+import {
+  connectHarness,
+  detectHarnesses,
+  disconnectHarness,
+  type HarnessId,
+} from './harnesses.js';
 import { ServiceHealthSupervisor } from './health-supervisor.js';
 import { DkgMiniMcpServer } from './mcp/server.js';
 import { LocalSecretVault, vaultKeyHealth } from './vault.js';
@@ -985,6 +990,33 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           ...(principal.kind === 'install' ? { bearerToken: installToken } : {}),
         });
         sendJson(res, 200, report);
+        return;
+      }
+
+      const harnessConnectMatch = /^\/api\/harnesses\/([a-z0-9-]+)\/(connect|disconnect)$/.exec(
+        pathname,
+      );
+      if (method === 'POST' && harnessConnectMatch) {
+        if (principal.kind !== 'install') {
+          sendJson(res, 403, { error: 'Only the desktop app owner can modify local harness configs.' });
+          return;
+        }
+        const harnessId = harnessConnectMatch[1] as HarnessId;
+        const action = harnessConnectMatch[2];
+        const detectOpts = {
+          baseUrl: resolveLoopbackBaseUrl(req),
+          fetchFn: options.fetchFn as typeof fetch | undefined,
+          bearerToken: installToken,
+        };
+        try {
+          const result =
+            action === 'connect'
+              ? await connectHarness(harnessId, detectOpts)
+              : await disconnectHarness(harnessId, detectOpts);
+          sendJson(res, 200, result);
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
         return;
       }
 

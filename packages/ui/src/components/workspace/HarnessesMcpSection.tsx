@@ -50,6 +50,12 @@ export function HarnessesMcpSection({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedHarnessId, setExpandedHarnessId] = useState<string | null>(null);
+  const [mutatingHarnessId, setMutatingHarnessId] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    harnessId: string;
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   const scanHarnesses = useCallback(async () => {
     if (!daemonOnline) return;
@@ -80,6 +86,31 @@ export function HarnessesMcpSection({
     setTimeout(() => {
       setCopiedKey((cur) => (cur === key ? null : cur));
     }, 1500);
+  };
+
+  const handleToggleHarnessConnect = async (harness: DetectedHarness) => {
+    if (!daemonOnline || mutatingHarnessId) return;
+    setMutatingHarnessId(harness.id);
+    setActionFeedback(null);
+    try {
+      const res = harness.connected
+        ? await daemonApi.disconnectHarness(harness.id)
+        : await daemonApi.connectHarness(harness.id);
+      setActionFeedback({
+        harnessId: harness.id,
+        ok: true,
+        text: res.message,
+      });
+      await scanHarnesses();
+    } catch (err) {
+      setActionFeedback({
+        harnessId: harness.id,
+        ok: false,
+        text: err instanceof Error ? err.message : `Failed to update ${harness.name} MCP config`,
+      });
+    } finally {
+      setMutatingHarnessId(null);
+    }
   };
 
   const mcpHttpUrl =
@@ -233,7 +264,7 @@ export function HarnessesMcpSection({
                   className="rounded-xl border border-white/[0.07] bg-[var(--surface-input)] px-2.5 py-2"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="truncate text-[11px] font-semibold text-white">
                         {h.name}
                       </span>
@@ -245,8 +276,62 @@ export function HarnessesMcpSection({
                       >
                         {statusBadge.label}
                       </span>
+                      {h.connected && (
+                        <span className="font-mono-axiom shrink-0 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-200">
+                          Connected
+                        </span>
+                      )}
+                      {h.tosPolicy && (
+                        <span
+                          title={h.tosNote}
+                          className={cn(
+                            'font-mono-axiom shrink-0 rounded-full border px-1.5 py-0.5 text-[8px] font-semibold',
+                            h.tosPolicy === 'official-mcp-auto'
+                              ? 'border-sky-400/25 bg-sky-500/10 text-sky-300'
+                              : h.tosPolicy === 'manual-snippet'
+                                ? 'border-amber-400/25 bg-amber-500/10 text-amber-200'
+                                : 'border-white/10 bg-white/5 text-slate-400',
+                          )}
+                        >
+                          {h.tosPolicy === 'official-mcp-auto'
+                            ? 'ToS-Safe MCP'
+                            : h.tosPolicy === 'manual-snippet'
+                              ? 'Manual Snippet'
+                              : 'Local API'}
+                        </span>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      {h.canAutoConnect && (
+                        <button
+                          type="button"
+                          disabled={!daemonOnline || mutatingHarnessId === h.id}
+                          onClick={() => void handleToggleHarnessConnect(h)}
+                          title={
+                            h.tosNote ??
+                            (h.connected
+                              ? `Remove DKG Mini from ${h.name} official MCP config`
+                              : `Add DKG Mini to ${h.name} official MCP config`)
+                          }
+                          className={cn(
+                            'inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold transition disabled:cursor-not-allowed disabled:opacity-45',
+                            h.connected
+                              ? 'border border-rose-400/30 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                              : 'bg-emerald-500/90 text-slate-950 hover:bg-emerald-400',
+                          )}
+                        >
+                          <Plug size={10} />
+                          <span>
+                            {mutatingHarnessId === h.id
+                              ? h.connected
+                                ? 'Removing…'
+                                : 'Connecting…'
+                              : h.connected
+                                ? 'Disconnect'
+                                : 'Connect'}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void copyText(`harness:${h.id}`, h.mcpSnippet)}
@@ -273,14 +358,32 @@ export function HarnessesMcpSection({
                     </div>
                   </div>
 
+                  {actionFeedback && actionFeedback.harnessId === h.id && (
+                    <p
+                      className={cn(
+                        'font-mono-axiom mt-1.5 min-w-0 break-words rounded-lg border px-2 py-1 text-[9px]',
+                        actionFeedback.ok
+                          ? 'border-emerald-400/30 bg-emerald-500/12 text-emerald-200'
+                          : 'border-rose-400/30 bg-rose-500/12 text-rose-200',
+                      )}
+                    >
+                      {actionFeedback.text}
+                    </p>
+                  )}
+
                   {isExpanded && (
                     <div className="mt-2 space-y-1.5 border-t border-white/[0.07] pt-2">
                       {configPath && (
-                        <p className="font-mono-axiom truncate text-[9px] text-slate-400">
+                        <p className="font-mono-axiom min-w-0 break-all text-[9px] text-slate-400">
                           Config: {configPath}
                         </p>
                       )}
-                      {notes && <p className="text-[10px] text-slate-300">{notes}</p>}
+                      {h.tosNote && (
+                        <p className="min-w-0 break-words text-[9px] text-sky-300/90">
+                          {h.tosNote}
+                        </p>
+                      )}
+                      {notes && <p className="min-w-0 break-words text-[10px] text-slate-300">{notes}</p>}
                       <pre className="cozy-scroll max-h-32 overflow-auto rounded-lg border border-white/[0.06] bg-[#07080d] p-2 font-mono-axiom text-[9px] leading-relaxed text-slate-200">
                         {h.mcpSnippet}
                       </pre>

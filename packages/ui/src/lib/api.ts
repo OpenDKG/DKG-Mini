@@ -108,6 +108,10 @@ export interface DetectedHarness {
   name: string;
   detected: boolean;
   running: boolean;
+  connected?: boolean;
+  canAutoConnect?: boolean;
+  tosPolicy?: 'official-mcp-auto' | 'manual-snippet' | 'local-api-only';
+  tosNote?: string;
   detectionSource?: string[];
   configPath?: string;
   configPathHint?: string;
@@ -894,6 +898,18 @@ export const daemonApi = {
   getMcpInfo: () => apiFetch<McpInfoResponse>('/api/mcp/info'),
 
   getHarnesses: () => apiFetch<HarnessesReportResponse>('/api/harnesses'),
+
+  connectHarness: (id: string) =>
+    apiFetch<{ ok: boolean; harnessId: string; connected: boolean; configPath: string; message: string }>(
+      `/api/harnesses/${encodeURIComponent(id)}/connect`,
+      { method: 'POST', body: '{}' },
+    ),
+
+  disconnectHarness: (id: string) =>
+    apiFetch<{ ok: boolean; harnessId: string; connected: boolean; configPath: string; message: string }>(
+      `/api/harnesses/${encodeURIComponent(id)}/disconnect`,
+      { method: 'POST', body: '{}' },
+    ),
 
   getAuthSession: () => apiFetch<AuthSessionState>('/api/auth/session'),
 

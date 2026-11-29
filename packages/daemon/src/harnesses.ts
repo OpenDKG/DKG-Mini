@@ -15,17 +15,31 @@ export type HarnessId =
   | 'vscode-copilot'
   | 'ollama';
 
+export type HarnessTosPolicy = 'official-mcp-auto' | 'manual-snippet' | 'local-api-only';
+
 export interface HarnessStatus {
   id: HarnessId;
   name: string;
   detected: boolean;
   running: boolean;
+  connected: boolean;
+  canAutoConnect: boolean;
+  tosPolicy: HarnessTosPolicy;
+  tosNote: string;
   detectionSource: string[];
   configPath: string;
   mcpSupported: boolean;
   mcpTransport: 'http' | 'stdio' | 'none';
   mcpSnippet: string;
   notes: string;
+}
+
+export interface HarnessMutationResult {
+  ok: boolean;
+  harnessId: HarnessId;
+  connected: boolean;
+  configPath: string;
+  message: string;
 }
 
 export type ApiKeyProviderId =
@@ -109,6 +123,92 @@ async function probeHttpService(
   }
 }
 
+interface HarnessConfigSpec {
+  topKey: string;
+  tosPolicy: HarnessTosPolicy;
+  tosNote: string;
+  canAutoConnect: boolean;
+}
+
+function harnessPolicySpec(id: HarnessId): HarnessConfigSpec {
+  switch (id) {
+    case 'opencode':
+      return {
+        topKey: 'mcp',
+        tosPolicy: 'official-mcp-auto',
+        tosNote: 'ToS-safe: writes official user MCP config (~/.config/opencode/opencode.json).',
+        canAutoConnect: true,
+      };
+    case 'claude-code':
+      return {
+        topKey: 'mcpServers',
+        tosPolicy: 'official-mcp-auto',
+        tosNote: 'ToS-safe: registers standard user MCP server entry (~/.claude.json).',
+        canAutoConnect: true,
+      };
+    case 'cursor':
+    case 'windsurf':
+    case 'antigravity':
+    case 'gemini-cli':
+      return {
+        topKey: 'mcpServers',
+        tosPolicy: 'official-mcp-auto',
+        tosNote: 'ToS-safe: updates official user MCP config JSON only (no private APIs or auth hacks).',
+        canAutoConnect: true,
+      };
+    case 'codex':
+    case 'vscode-copilot':
+      return {
+        topKey: id === 'vscode-copilot' ? 'servers' : 'mcp_servers',
+        tosPolicy: 'manual-snippet',
+        tosNote:
+          id === 'codex'
+            ? 'Copy TOML snippet into ~/.codex/config.toml (manual paste preserves TOML comments).'
+            : 'Copy JSON snippet into your project .vscode/mcp.json.',
+        canAutoConnect: false,
+      };
+    case 'ollama':
+    default:
+      return {
+        topKey: '',
+        tosPolicy: 'local-api-only',
+        tosNote: 'Local LLM HTTP endpoint — pair via an MCP harness or AI settings.',
+        canAutoConnect: false,
+      };
+  }
+}
+
+function isHarnessConnectedInConfig(configPath: string, topKey: string): boolean {
+  if (!topKey || !configPath || !path.isAbsolute(configPath)) return false;
+  try {
+    if (!fs.existsSync(configPath)) return false;
+    const raw = fs.readFileSync(configPath, 'utf8').trim();
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const section = parsed[topKey];
+    if (!section || typeof section !== 'object' || Array.isArray(section)) return false;
+    return Object.prototype.hasOwnProperty.call(section, 'dkg-mini');
+  } catch {
+    return false;
+  }
+}
+
+function atomicWriteJsonWithBackup(filePath: string, data: Record<string, unknown>): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.copyFileSync(filePath, `${filePath}.dkg-mini.bak`);
+    } catch {
+      // non-fatal backup failure
+    }
+  }
+  const tmp = `${filePath}.${process.pid}.dkg-mini-tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
 export async function detectHarnesses(
   options: DetectHarnessesOptions = {},
 ): Promise<DetectHarnessesResult> {
@@ -159,11 +259,19 @@ export async function detectHarnesses(
     if (params.running && params.httpSource) {
       sources.push(`http:${params.httpSource}`);
     }
+    const spec = harnessPolicySpec(params.id);
+    const connected = spec.canAutoConnect
+      ? isHarnessConnectedInConfig(params.configPath, spec.topKey)
+      : false;
     return {
       id: params.id,
       name: params.name,
       detected: sources.length > 0,
       running: Boolean(params.running),
+      connected,
+      canAutoConnect: spec.canAutoConnect,
+      tosPolicy: spec.tosPolicy,
+      tosNote: spec.tosNote,
       detectionSource: sources,
       configPath: params.configPath,
       mcpSupported: params.mcpSupported,
@@ -435,5 +543,124 @@ export async function detectHarnesses(
     mcpStdioCommand,
     harnesses,
     apiKeyProviders,
+  };
+}
+
+function readExistingJsonObject(filePath: string): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf8').trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Existing config at ${filePath} is not valid JSON (${err instanceof Error ? err.message : String(err)}). Fix syntax or copy the snippet manually.`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Existing config at ${filePath} is not a JSON object.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Seamlessly registers DKG Mini's ToS-safe official MCP entry into a supported JSON harness config,
+ * preserving sibling MCP servers and keeping a `.dkg-mini.bak` backup.
+ */
+export async function connectHarness(
+  harnessId: HarnessId,
+  options: DetectHarnessesOptions = {},
+): Promise<HarnessMutationResult> {
+  const report = await detectHarnesses(options);
+  const target = report.harnesses.find((h) => h.id === harnessId);
+  if (!target) {
+    throw new Error(`Unknown harness: ${harnessId}`);
+  }
+  const spec = harnessPolicySpec(target.id);
+  if (!spec.canAutoConnect || !spec.topKey || !path.isAbsolute(target.configPath)) {
+    throw new Error(`${target.name} uses manual configuration: ${spec.tosNote}`);
+  }
+
+  let snippetParsed: Record<string, unknown>;
+  try {
+    snippetParsed = JSON.parse(target.mcpSnippet) as Record<string, unknown>;
+  } catch {
+    throw new Error(`Unable to parse generated MCP snippet for ${target.name}.`);
+  }
+  const snippetSection = snippetParsed[spec.topKey] as Record<string, unknown> | undefined;
+  const entry = snippetSection?.['dkg-mini'];
+  if (!entry) {
+    throw new Error(`Missing dkg-mini entry for ${target.name}.`);
+  }
+
+  const doc = readExistingJsonObject(target.configPath);
+  const existingSection = doc[spec.topKey];
+  if (existingSection !== undefined && (typeof existingSection !== 'object' || existingSection === null || Array.isArray(existingSection))) {
+    throw new Error(`Unexpected "${spec.topKey}" structure in ${target.configPath}.`);
+  }
+
+  const nextSection: Record<string, unknown> = {
+    ...((existingSection as Record<string, unknown> | undefined) ?? {}),
+    'dkg-mini': entry,
+  };
+  const nextDoc: Record<string, unknown> = {
+    ...doc,
+    [spec.topKey]: nextSection,
+  };
+
+  atomicWriteJsonWithBackup(target.configPath, nextDoc);
+  return {
+    ok: true,
+    harnessId: target.id,
+    connected: true,
+    configPath: target.configPath,
+    message: `Connected ${target.name} via official MCP config (${target.configPath}). Restart or reload ${target.name} if it does not hot-reload MCP.`,
+  };
+}
+
+/**
+ * Cleanly removes only the `dkg-mini` MCP entry from a supported JSON harness config,
+ * leaving all other servers and settings intact.
+ */
+export async function disconnectHarness(
+  harnessId: HarnessId,
+  options: DetectHarnessesOptions = {},
+): Promise<HarnessMutationResult> {
+  const report = await detectHarnesses(options);
+  const target = report.harnesses.find((h) => h.id === harnessId);
+  if (!target) {
+    throw new Error(`Unknown harness: ${harnessId}`);
+  }
+  const spec = harnessPolicySpec(target.id);
+  if (!spec.canAutoConnect || !spec.topKey || !path.isAbsolute(target.configPath)) {
+    throw new Error(`${target.name} uses manual configuration: ${spec.tosNote}`);
+  }
+
+  if (!fs.existsSync(target.configPath)) {
+    return {
+      ok: true,
+      harnessId: target.id,
+      connected: false,
+      configPath: target.configPath,
+      message: `${target.name} is already disconnected.`,
+    };
+  }
+
+  const doc = readExistingJsonObject(target.configPath);
+  const section = doc[spec.topKey];
+  if (section && typeof section === 'object' && !Array.isArray(section)) {
+    const rest = { ...(section as Record<string, unknown>) };
+    delete rest['dkg-mini'];
+    doc[spec.topKey] = rest;
+    atomicWriteJsonWithBackup(target.configPath, doc);
+  }
+
+  return {
+    ok: true,
+    harnessId: target.id,
+    connected: false,
+    configPath: target.configPath,
+    message: `Disconnected DKG Mini from ${target.name} (${target.configPath}).`,
   };
 }
