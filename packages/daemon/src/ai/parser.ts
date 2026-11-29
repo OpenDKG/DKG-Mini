@@ -638,8 +638,17 @@ async function parseIntentWithProvider(
 
   const attempts: Array<() => Promise<ParseIntentResult>> = [];
 
+  const callOpenCodeWithDiscovery = async () => {
+    const { discoverLocalOpenCodeUrl } = await import('./opencode-discovery.js');
+    const resolvedUrl = await discoverLocalOpenCodeUrl(opencodeUrl, {
+      fetchFn,
+      allowProcessScan: !options.fetchFn,
+    });
+    return callOpenCodeParser(request, resolvedUrl, fetchFn);
+  };
+
   if (provider === 'opencode') {
-    attempts.push(() => callOpenCodeParser(request, opencodeUrl, fetchFn));
+    attempts.push(callOpenCodeWithDiscovery);
   } else if (provider === 'openrouter') {
     if (apiKey) attempts.push(() => callOpenRouterParser(request, apiKey, fetchFn));
   } else if (provider === 'anthropic') {
@@ -650,7 +659,7 @@ async function parseIntentWithProvider(
     attempts.push(() => callOllamaParser(request, ollamaHost, ollamaModel, fetchFn));
   } else {
     // 'auto': ban-safe order -> opencode serve -> configured API key -> local ollama -> heuristic
-    attempts.push(() => callOpenCodeParser(request, opencodeUrl, fetchFn));
+    attempts.push(callOpenCodeWithDiscovery);
     const inferred = inferApiProviderFromKey(apiKey);
     if (inferred === 'openrouter') {
       attempts.push(() => callOpenRouterParser(request, apiKey, fetchFn));

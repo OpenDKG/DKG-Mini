@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { discoverLocalOpenCodeUrl } from './ai/opencode-discovery.js';
 
 export type HarnessId =
   | 'claude-code'
@@ -227,10 +228,22 @@ export async function detectHarnesses(
   const opencodeBase = (env.OPENCODE_URL?.trim() || 'http://127.0.0.1:4096').replace(/\/+$/, '');
   const ollamaBase = (env.OLLAMA_HOST?.trim() || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 
-  const [opencodeRunning, ollamaRunning] = await Promise.all([
+  const [initialOpencodeRunning, ollamaRunning] = await Promise.all([
     probeHttpService(`${opencodeBase}/global/health`, fetchFn, 380),
     probeHttpService(`${ollamaBase}/api/tags`, fetchFn, 380),
   ]);
+  let opencodeRunning = initialOpencodeRunning;
+  let effectiveOpencodeBase = opencodeBase;
+  if (!opencodeRunning && !options.fetchFn) {
+    const discovered = await discoverLocalOpenCodeUrl(opencodeBase, {
+      fetchFn,
+      allowProcessScan: true,
+    });
+    if (discovered !== opencodeBase) {
+      opencodeRunning = true;
+      effectiveOpencodeBase = discovered;
+    }
+  }
 
   const checkHarness = (params: {
     id: HarnessId;
@@ -312,7 +325,7 @@ export async function detectHarnesses(
       commands: ['opencode'],
       dirs: [path.join(home, '.config', 'opencode'), path.join(home, '.opencode')],
       running: opencodeRunning,
-      httpSource: opencodeBase,
+      httpSource: effectiveOpencodeBase,
       configPath: path.join(home, '.config', 'opencode', 'opencode.json'),
       mcpSupported: true,
       mcpTransport: 'http',

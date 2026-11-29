@@ -28,6 +28,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FetchLike } from './parser.js';
+import { discoverLocalOpenCodeUrl } from './opencode-discovery.js';
 import type { AgentExecution, AgentStepInput, AgentStepResult } from './runner.js';
 
 export interface OpenCodePermissionRule {
@@ -106,6 +107,7 @@ export interface OpenCodeExecutionOptions {
   pollMs?: number;
   /** Timeout for each control request (not for the agent's work). */
   requestTimeoutMs?: number;
+  allowProcessScan?: boolean;
   onSessionCreated?: (sessionId: string) => void;
 }
 
@@ -163,6 +165,7 @@ export class OpenCodeExecution implements AgentExecution {
     this.opts = {
       pollMs: 500,
       requestTimeoutMs: 10_000,
+      allowProcessScan: false,
       ...options,
       baseUrl: options.baseUrl.replace(/\/+$/, ''),
     };
@@ -199,6 +202,14 @@ export class OpenCodeExecution implements AgentExecution {
   }
 
   private async start(signal: AbortSignal): Promise<AgentStepResult | undefined> {
+    if (this.opts.allowProcessScan) {
+      this.opts.baseUrl = (
+        await discoverLocalOpenCodeUrl(this.opts.baseUrl, {
+          fetchFn: this.opts.fetchFn,
+          allowProcessScan: true,
+        })
+      ).replace(/\/+$/, '');
+    }
     let res: Response;
     try {
       res = await this.request('POST', '/session', signal, {

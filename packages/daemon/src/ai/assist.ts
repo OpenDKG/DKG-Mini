@@ -16,6 +16,7 @@ import {
   parseRelativeDueAt,
   type FetchLike,
 } from './parser.js';
+import { discoverLocalOpenCodeUrl } from './opencode-discovery.js';
 
 export interface AiAssistOptions {
   config: DaemonConfig;
@@ -635,7 +636,7 @@ async function callOpenCodeAssist(
   now: Date,
 ): Promise<AiAssistResponse> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const sessionRes = await fetchFn(`${opencodeUrl}/session`, {
       method: 'POST',
@@ -667,7 +668,14 @@ async function callOpenCodeAssist(
     };
     const rawText =
       msgData.parts?.map((p) => p.text ?? '').join('\n').trim() || msgData.content || '';
-    const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = extractJsonObject(rawText) as Record<string, unknown>;
+    } catch (err) {
+      const plain = rawText.trim();
+      if (!plain) throw err;
+      parsed = { text: plain };
+    }
     return normalizeProviderResponse(parsed, 'opencode', request);
   } finally {
     clearTimeout(timer);
@@ -855,8 +863,16 @@ export async function runAiAssist(
 
   const attempts: Array<() => Promise<AiAssistResponse>> = [];
 
+  const callOpenCodeWithDiscovery = async () => {
+    const resolvedUrl = await discoverLocalOpenCodeUrl(opencodeUrl, {
+      fetchFn,
+      allowProcessScan: !options.fetchFn,
+    });
+    return callOpenCodeAssist(request, resolvedUrl, fetchFn, now);
+  };
+
   if (provider === 'opencode') {
-    attempts.push(() => callOpenCodeAssist(request, opencodeUrl, fetchFn, now));
+    attempts.push(callOpenCodeWithDiscovery);
   } else if (provider === 'openrouter') {
     if (apiKey) attempts.push(() => callOpenRouterAssist(request, apiKey, fetchFn, now));
   } else if (provider === 'anthropic') {
@@ -866,7 +882,7 @@ export async function runAiAssist(
   } else if (provider === 'ollama') {
     attempts.push(() => callOllamaAssist(request, ollamaHost, ollamaModel, fetchFn, now));
   } else {
-    attempts.push(() => callOpenCodeAssist(request, opencodeUrl, fetchFn, now));
+    attempts.push(callOpenCodeWithDiscovery);
     const inferred = inferApiProviderFromKey(apiKey);
     if (inferred === 'openrouter') {
       attempts.push(() => callOpenRouterAssist(request, apiKey, fetchFn, now));

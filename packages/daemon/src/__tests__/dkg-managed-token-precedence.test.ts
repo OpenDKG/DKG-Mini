@@ -3,9 +3,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { runAiAssist } from '../ai/assist.js';
+import { parseOpenCodeServePorts } from '../ai/opencode-discovery.js';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge } from '../dkg/client.js';
+import { encryptSwmPacketV2, deriveTeamKeyScrypt, generateSwmSalt, computeKeyId } from '@dkg-mini/shared/crypto';
 
 describe('managed DKG node auth token precedence over global DKG_HOME', () => {
   it('prefers <dataDir>/dkg-node-home/auth.token over a stale global DKG_HOME token', async () => {
@@ -144,5 +147,143 @@ describe('managed DKG node auth token precedence over global DKG_HOME', () => {
         // ignore transient Windows SQLite WAL handle delay in temp cleanup
       }
     }
+  });
+
+  it('records delete tombstone on deleteItem() so SWM sync never resurrects deleted plans', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-tombstone-'));
+    try {
+      const store = new DaemonStore(dataDir);
+      const created = store.createItem({
+        mode: 'plan',
+        title: 'Temporary Plan',
+        body: 'Should stay deleted',
+        visibility: 'team_swm',
+      });
+      const deleted = store.deleteItem(created.id);
+      expect(deleted).toBe(true);
+      expect(store.getItemById(created.id)).toBeUndefined();
+      expect(store.isItemDeleted(created.id)).toBe(true);
+
+      const salt = generateSwmSalt();
+      const key = deriveTeamKeyScrypt('test-passphrase-1234', salt);
+      const kid = computeKeyId(key);
+      const peerKeys = store.getActorSwmSigningKey('temp_remote_signer');
+      const peer = store.addContact({
+        kind: 'human',
+        handle: '@remote',
+        displayName: 'Remote',
+        trustLevel: 'trusted',
+        swmPublicKey: peerKeys.publicKeyB64,
+        capabilities: [],
+        autoAcceptHandoffs: false,
+      });
+
+      const remoteItem = {
+        ...created,
+        senderId: peer.actorId,
+        senderHandle: peer.handle,
+        senderKind: peer.kind,
+        visibility: 'team_swm' as const,
+        swmSynced: true,
+      };
+      const packet = encryptSwmPacketV2({
+        payload: {
+          kind: 'item',
+          mode: 'plan',
+          subGraph: 'tasks',
+          senderHandle: peer.handle,
+          senderKind: 'human',
+          isBroadcast: true,
+          item: remoteItem,
+        },
+        key,
+        kid,
+        kdfSalt: salt.toString('base64url'),
+        senderId: peer.actorId,
+        senderSigningKey: peerKeys,
+        seq: 1,
+      });
+      const envelope = Buffer.from(JSON.stringify(packet), 'utf8').toString('base64url');
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        teamSwmPassphrase: 'test-passphrase-1234',
+        dkgApiUrl: 'http://127.0.0.1:9200',
+      };
+      const fetchFn = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith('/api/query')) {
+          return new Response(
+            JSON.stringify({
+              result: {
+                bindings: [
+                  { env: JSON.stringify(envelope), ts: JSON.stringify(new Date().toISOString()) },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({ store, config, broadcast: () => {}, fetchFn });
+      try {
+        const imported = await bridge.pollSwm();
+        expect(imported).toBe(0);
+        expect(store.getItemById(created.id)).toBeUndefined();
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+    }
+  });
+
+  it('parses dynamic OpenCode serve ports and accepts plain-text summary replies from OpenCode', async () => {
+    expect(
+      parseOpenCodeServePorts([
+        '"C:\\Apps\\opencode.exe" serve --stdio --hostname 127.0.0.1 --port 55553',
+        'opencode serve --port=4097',
+        'python script.py --port 9999',
+      ]),
+    ).toEqual([55553, 4097]);
+
+    const config = {
+      ...loadConfig({}),
+      aiProvider: 'opencode' as const,
+      opencodeUrl: 'http://127.0.0.1:55553',
+    };
+    const fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/session')) {
+        return new Response(JSON.stringify({ id: 'sess-1' }), { status: 200 });
+      }
+      if (url.endsWith('/session/sess-1/message')) {
+        return new Response(
+          JSON.stringify({ parts: [{ type: 'text', text: 'Concise plain-text summary.' }] }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await runAiAssist(
+      {
+        mode: 'note',
+        action: 'custom',
+        prompt: 'Summarize',
+        currentBody: 'Long input text',
+        tone: 'concise',
+      },
+      { config, fetchFn },
+    );
+    expect(result.providerUsed).toBe('opencode');
+    expect(result.text).toBe('Concise plain-text summary.');
   });
 });

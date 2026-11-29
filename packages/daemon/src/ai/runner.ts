@@ -256,6 +256,7 @@ export class AgentRunner {
   private readonly guard: BlackboxGuard;
   private readonly customExecutor?: AgentStepExecutor;
   private readonly fetchFn: FetchLike;
+  private readonly discoverOpenCode: boolean;
   private readonly onRunStatusChange?: (run: HandoffRun, item: WorkspaceItem) => Promise<void> | void;
   private readonly dataDir: string;
   private readonly pollMs: number;
@@ -267,6 +268,7 @@ export class AgentRunner {
     this.broadcast = options.broadcast;
     this.guard = options.guard ?? new BlackboxGuard();
     this.fetchFn = options.fetchFn ?? fetch;
+    this.discoverOpenCode = !options.fetchFn;
     this.onRunStatusChange = options.onRunStatusChange;
     this.customExecutor = options.executor;
     this.dataDir = options.dataDir ?? options.config.dataDir;
@@ -569,6 +571,7 @@ export class AgentRunner {
     } else {
       execution = new OpenCodeExecution({
         baseUrl: settings.opencodeUrl,
+        allowProcessScan: this.discoverOpenCode,
         directory: workspaceDir,
         prompt: buildPrompt(handoff),
         title: `dkg-mini handoff ${handoff.taskId}`,
