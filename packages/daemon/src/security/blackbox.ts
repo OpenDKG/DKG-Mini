@@ -804,6 +804,16 @@ export class BlackboxGuard {
     if (this.disposed) {
       return { ok: false, synced: false, rulesetCount: this.rulesetCount, error: 'Blackbox guard disposed' };
     }
+    if (this.shimDisabled()) {
+      return {
+        ok: false,
+        synced: false,
+        rulesetCount: this.rulesetCount,
+        ...(this.rulesetSyncedAt ? { rulesetSyncedAt: this.rulesetSyncedAt } : {}),
+        error: 'Umanitek runtime disabled by configuration',
+      };
+    }
+    this.runtimeInstalled = this.safeRuntimeInstalled();
     const target = await this.resolveWorkerTarget();
     if (!target) {
       return {
@@ -811,21 +821,23 @@ export class BlackboxGuard {
         synced: false,
         rulesetCount: this.rulesetCount,
         ...(this.rulesetSyncedAt ? { rulesetSyncedAt: this.rulesetSyncedAt } : {}),
-        error: this.shimDisabled()
-          ? 'Umanitek runtime disabled by configuration'
-          : 'Umanitek Blackbox runtime is not installed',
+        error: 'Umanitek Blackbox runtime is not installed',
       };
     }
 
-    const res = await this.shimClient.call(target, {
-      op: 'sync',
-      upstreamDir: target.upstreamDir,
-      hermesHome: target.hermesHome,
-      blackboxHome: target.blackboxHome,
-      ...(params.dkgUrl ? { dkgUrl: params.dkgUrl } : {}),
-      ...(params.dkgToken ? { dkgToken: params.dkgToken } : {}),
-      ...(params.contextGraphId ? { contextGraphId: params.contextGraphId } : {}),
-    });
+    const res = await this.shimClient.call(
+      target,
+      {
+        op: 'sync',
+        upstreamDir: target.upstreamDir,
+        hermesHome: target.hermesHome,
+        blackboxHome: target.blackboxHome,
+        ...(params.dkgUrl ? { dkgUrl: params.dkgUrl } : {}),
+        ...(params.dkgToken ? { dkgToken: params.dkgToken } : {}),
+        ...(params.contextGraphId ? { threatGraphId: params.contextGraphId } : {}),
+      },
+      60_000,
+    );
 
     if (!res.ok) {
       this.lastError = res.error;

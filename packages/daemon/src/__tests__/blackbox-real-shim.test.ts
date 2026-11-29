@@ -322,4 +322,70 @@ describe('v1.2 real Umanitek Blackbox shim engine', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('syncs ruleset with BlackboxConfig object and preserves custom DKG URL (never passing raw str)', async () => {
+    if (!PY) return;
+    const dataDir = tmpDir('bb-sync-data');
+    const upstream = tmpDir('bb-sync-up');
+    try {
+      writeMockPlugin(upstream);
+      const pkgDir = join(upstream, 'plugins', 'blackbox');
+      writeFileSync(
+        join(pkgDir, 'kernel', 'config.py'),
+        [
+          'from dataclasses import dataclass',
+          '@dataclass(frozen=True)',
+          'class BlackboxConfig:',
+          '    context_graph_id: str = "umanitek-verified-threats"',
+          '    dkg_url: str = "http://127.0.0.1:9320"',
+          'def load_blackbox_config():',
+          '    return BlackboxConfig()',
+        ].join('\n') + '\n',
+      );
+      writeFileSync(
+        join(pkgDir, 'kernel', 'dkg_client.py'),
+        [
+          'class DkgClient:',
+          '    def __init__(self, url=None, token=None, dkg_home=None, config=None):',
+          '        self.url = url',
+          '        self.token = token',
+          '        self.config = config',
+        ].join('\n') + '\n',
+      );
+      writeFileSync(
+        join(pkgDir, 'ruleset.py'),
+        [
+          'class _RulesetObj:',
+          '    def __init__(self):',
+          '        self.injection = [{"id": "r1"}]',
+          '        self.ioc = {"evil.test": {"id": "r2"}}',
+          '        self.synced_at = 1796000000.0',
+          'def refresh(cfg, client):',
+          '    assert hasattr(cfg, "context_graph_id"), f"expected config, got {type(cfg)}"',
+          '    assert cfg.context_graph_id == "umanitek-verified-threats"',
+          '    assert cfg.dkg_url == "http://127.0.0.1:9200"',
+          '    assert client.url == "http://127.0.0.1:9200"',
+          '    assert client.token == "node-secret-9200"',
+          '    return _RulesetObj()',
+        ].join('\n') + '\n',
+      );
+
+      const guard = new BlackboxGuard({ dataDir, upstreamDir: upstream, pythonBin: PY.cmd });
+      try {
+        const res = await guard.syncRuleset({
+          dkgUrl: 'http://127.0.0.1:9200',
+          dkgToken: 'node-secret-9200',
+        });
+        expect(res.ok).toBe(true);
+        expect(res.synced).toBe(true);
+        expect(res.rulesetCount).toBe(2);
+        expect(res.rulesetSyncedAt).toBeTruthy();
+      } finally {
+        guard.dispose();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(upstream, { recursive: true, force: true });
+    }
+  });
 });

@@ -48,6 +48,7 @@ export class BlackboxShimClient {
   public async call(
     target: ShimWorkerTarget,
     payload: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<ShimCallResult> {
     const key = this.targetKey(target);
     let worker = this.worker;
@@ -78,11 +79,12 @@ export class BlackboxShimClient {
 
     const current = worker;
     const id = this.nextId++;
-    const timeoutMs = current.calls === 0 ? this.handshakeTimeoutMs : this.requestTimeoutMs;
+    const effectiveTimeoutMs =
+      timeoutMs ?? (current.calls === 0 ? this.handshakeTimeoutMs : this.requestTimeoutMs);
     current.calls += 1;
 
     return new Promise<ShimCallResult>((resolve) => {
-      const timer = setTimeout(() => this.onTimeout(current, id), timeoutMs);
+      const timer = setTimeout(() => this.onTimeout(current, id), effectiveTimeoutMs);
       current.pending.set(id, { resolve, timer });
       try {
         current.child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);

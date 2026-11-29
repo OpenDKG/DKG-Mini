@@ -618,11 +618,78 @@ def _op_evaluate(req: Dict[str, Any], req_id: Any) -> Dict[str, Any]:
     }
 
 
+def _count_ruleset_obj(rs: Any) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"rulesetCount": 0, "rulesetSyncedAt": None}
+    if rs is None:
+        return info
+    if isinstance(rs, dict):
+        total = 0
+        for key in (
+            "injection",
+            "escalation",
+            "dependency",
+            "fileaccess",
+            "file_access",
+            "skill",
+            "ioc",
+            "entries",
+            "rules",
+        ):
+            if key in rs:
+                total += _count_entries(rs.get(key))
+        info["rulesetCount"] = int(total)
+        for key in ("synced_at", "syncedAt", "updated_at", "updatedAt"):
+            if key in rs:
+                iso = _iso_or_none(rs.get(key))
+                if iso:
+                    info["rulesetSyncedAt"] = iso
+                break
+        return info
+
+    total = 0
+    for attr in (
+        "injection",
+        "escalation",
+        "dependency",
+        "fileaccess",
+        "skill",
+        "ioc",
+        "graph_threats",
+    ):
+        total += _count_entries(getattr(rs, attr, None))
+    info["rulesetCount"] = int(total)
+    iso = _iso_or_none(
+        getattr(rs, "synced_at", None) or getattr(rs, "syncedAt", None)
+    )
+    if iso:
+        info["rulesetSyncedAt"] = iso
+    return info
+
+
 def _op_sync(req: Dict[str, Any], req_id: Any) -> Dict[str, Any]:
     blackbox_home = req.get("blackboxHome") or os.environ.get("BLACKBOX_HOME")
-    context_graph_id = req.get("contextGraphId")
+    dkg_url_raw = req.get("dkgUrl")
+    dkg_url = (
+        dkg_url_raw.strip().rstrip("/")
+        if isinstance(dkg_url_raw, str)
+        and dkg_url_raw.strip().lower().startswith(("http://", "https://"))
+        else None
+    )
+    dkg_token_raw = req.get("dkgToken")
+    dkg_token = (
+        dkg_token_raw.strip()
+        if isinstance(dkg_token_raw, str) and dkg_token_raw.strip()
+        else None
+    )
+    threat_graph_raw = req.get("threatGraphId")
+    threat_graph_id = (
+        threat_graph_raw.strip()
+        if isinstance(threat_graph_raw, str) and threat_graph_raw.strip()
+        else None
+    )
     error: Optional[str] = None
     synced = False
+    rs_result: Any = None
 
     try:
         import plugins.blackbox.ruleset as ruleset  # type: ignore
@@ -631,48 +698,83 @@ def _op_sync(req: Dict[str, Any], req_id: Any) -> Dict[str, Any]:
         error = f"failed to import plugins.blackbox.ruleset: {exc}"
 
     if ruleset is not None:
-        entrypoint = None
-        for name in ("refresh_cycle", "refresh", "sync", "sync_ruleset", "update_ruleset"):
-            fn = getattr(ruleset, name, None)
-            if callable(fn):
-                entrypoint = fn
-                break
+        refresh_fn = getattr(ruleset, "refresh", None)
+        load_cfg_fn = None
+        dkg_client_cls = None
+        try:
+            from plugins.blackbox.kernel.config import load_blackbox_config  # type: ignore
+            from plugins.blackbox.kernel.dkg_client import DkgClient  # type: ignore
 
-        if entrypoint is None:
+            load_cfg_fn = load_blackbox_config
+            dkg_client_cls = DkgClient
+        except Exception:
+            load_cfg_fn = None
+            dkg_client_cls = None
+
+        if callable(refresh_fn) and callable(load_cfg_fn) and dkg_client_cls is not None:
             try:
-                from plugins.blackbox import fetching  # type: ignore
+                import dataclasses
 
-                for name in ("refresh_cycle", "sync_ruleset", "fetch_ruleset", "refresh"):
-                    fn = getattr(fetching, name, None)
-                    if callable(fn):
-                        entrypoint = fn
-                        break
-            except Exception:
-                entrypoint = None
-
-        if entrypoint is None:
-            error = "upstream ruleset module exposes no sync entrypoint"
-        else:
-            try:
-                try:
-                    entrypoint(context_graph_id=context_graph_id)
-                except TypeError:
-                    try:
-                        entrypoint(context_graph_id)
-                    except TypeError:
-                        entrypoint()
+                cfg = load_cfg_fn()
+                updates: Dict[str, Any] = {}
+                if dkg_url:
+                    updates["dkg_url"] = dkg_url
+                if threat_graph_id and hasattr(cfg, "context_graph_id"):
+                    updates["context_graph_id"] = threat_graph_id
+                if updates and dataclasses.is_dataclass(cfg):
+                    cfg = dataclasses.replace(cfg, **updates)
+                client = dkg_client_cls(
+                    url=getattr(cfg, "dkg_url", dkg_url),
+                    token=dkg_token,
+                    config=cfg,
+                )
+                rs_result = refresh_fn(cfg, client)
                 synced = True
             except Exception as exc:
                 synced = False
                 error = str(exc) or exc.__class__.__name__
+        else:
+            entrypoint = None
+            for name in ("refresh_cycle", "refresh", "sync", "sync_ruleset", "update_ruleset"):
+                fn = getattr(ruleset, name, None)
+                if callable(fn):
+                    entrypoint = fn
+                    break
 
-    ruleset_info = _read_ruleset(blackbox_home)
+            if entrypoint is None:
+                try:
+                    from plugins.blackbox import fetching  # type: ignore
+
+                    for name in ("refresh_cycle", "sync_ruleset", "fetch_ruleset", "refresh"):
+                        fn = getattr(fetching, name, None)
+                        if callable(fn):
+                            entrypoint = fn
+                            break
+                except Exception:
+                    entrypoint = None
+
+            if entrypoint is None:
+                error = "upstream ruleset module exposes no sync entrypoint"
+            else:
+                try:
+                    rs_result = entrypoint()
+                    synced = True
+                except Exception as exc:
+                    synced = False
+                    error = str(exc) or exc.__class__.__name__
+
+    disk_info = _read_ruleset(blackbox_home)
+    obj_info = _count_ruleset_obj(rs_result)
+    ruleset_count = max(int(disk_info["rulesetCount"]), int(obj_info["rulesetCount"]))
+    ruleset_synced_at = obj_info["rulesetSyncedAt"] or disk_info["rulesetSyncedAt"]
+    if synced and not ruleset_synced_at:
+        ruleset_synced_at = _iso_from_ts(time.time())
     return {
         "id": req_id,
         "ok": error is None,
         "synced": bool(synced and error is None),
-        "rulesetCount": ruleset_info["rulesetCount"],
-        "rulesetSyncedAt": ruleset_info["rulesetSyncedAt"],
+        "rulesetCount": ruleset_count,
+        "rulesetSyncedAt": ruleset_synced_at,
         "error": error,
     }
 
