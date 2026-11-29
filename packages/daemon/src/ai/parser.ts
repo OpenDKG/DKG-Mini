@@ -242,6 +242,43 @@ function deriveTitle(text: string): string {
   return `${cleaned.slice(0, 93).trim()}...`;
 }
 
+export function deriveReminderTitle(text: string): string {
+  const firstLine = text.split(/\r?\n/)[0]?.trim() || text.trim();
+  let cleaned = firstLine
+    .replace(/^\/(?:remind|reminder)\s+/i, '')
+    .replace(
+      /^(?:please\s+)?(?:remind\s+me|set\s+a?\s*reminder|reminder\s+for|reminder|podseti\s+me|podsetnik\s+za|podsetnik)\b[\s:,-]*/i,
+      '',
+    )
+    .trim();
+
+  const timePatterns: RegExp[] = [
+    /\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi,
+    /\b(?:in|za)\s+\d+\s*(?:s|sec|secs|sek|sekundi|sekunde|second|seconds|m|min|mins|minut|minuta|minute|minutes|h|hr|hrs|sat|sata|sati|hour|hours)\b/gi,
+    /\b(?:tomorrow|sutra)(?:\s+(?:at|u)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|h)?)?\b/gi,
+    /\b(?:at|u)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|h)\b/gi,
+    /\b(?:at|u)\s+\d{1,2}:\d{2}\b/gi,
+  ];
+  for (const re of timePatterns) {
+    cleaned = cleaned.replace(re, ' ');
+  }
+
+  cleaned = cleaned
+    .trim()
+    .replace(/^(?:to|that|about|da|za)\b[\s:,-]*/i, '')
+    .replace(/[\s:,-]+(?:to|about|at|in|za|u)$/i, '')
+    .replace(/^[\s:,-]+|[\s:,-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) {
+    return deriveTitle(text);
+  }
+  const capitalized = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  if (capitalized.length <= 96) return capitalized;
+  return `${capitalized.slice(0, 93).trim()}...`;
+}
+
 export function parseIntentHeuristic(
   request: ParseIntentRequest,
   now: Date = new Date(),
@@ -329,7 +366,9 @@ export function parseIntentHeuristic(
 
   return ParseIntentResultSchema.parse({
     mode,
-    title: (mode === 'plan' ? extracted?.title : undefined) ?? deriveTitle(text),
+    title:
+      (mode === 'plan' ? extracted?.title : undefined) ??
+      (mode === 'reminder' ? deriveReminderTitle(text) : deriveTitle(text)),
     body: text,
     ...(dueAt ? { dueAt } : {}),
     ...(recipientHandle ? { recipientHandle } : {}),

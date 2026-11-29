@@ -24,6 +24,7 @@ describe('Ban-safe AI Intent Parser', () => {
     );
 
     expect(result.mode).toBe('reminder');
+    expect(result.title).toBe('Review DKG bridge PR');
     expect(result.dueAt).toBe('2026-11-26T12:30:00.000Z');
     expect(result.providerUsed).toBe('heuristic');
   });
@@ -190,5 +191,35 @@ describe('#143 one-line checklists', () => {
     const result = parse('Launch\n1. Write copy\n2. Publish', 'plan');
     expect(steps(result)).toEqual(['Write copy', 'Publish']);
     expect(result.title).toBe('Launch');
+  });
+});
+
+describe('#173 reminder title cleanup', () => {
+  it('strips trigger and time phrases from reminder titles', () => {
+    const fixedNow = new Date('2026-11-26T12:00:00.000Z');
+    const r1 = parseIntentHeuristic(
+      { text: 'remind me in 1m to stretch', visibility: 'private', autoSave: false },
+      fixedNow,
+    );
+    expect(r1.mode).toBe('reminder');
+    expect(r1.title).toBe('Stretch');
+
+    const r2 = parseIntentHeuristic(
+      { text: 'Remind me tomorrow at 9am to call Ana', visibility: 'private', autoSave: false },
+      fixedNow,
+    );
+    expect(r2.title).toBe('Call Ana');
+
+    const r3 = parseIntentHeuristic(
+      { text: 'Podseti me za 10 min da posaljem izvestaj', visibility: 'private', autoSave: false },
+      fixedNow,
+    );
+    expect(r3.title).toBe('Posaljem izvestaj');
+
+    const r4 = parseIntentHeuristic(
+      { text: 'remind me in 5m', visibility: 'private', autoSave: false },
+      fixedNow,
+    );
+    expect(r4.title).toBe('remind me in 5m');
   });
 });
