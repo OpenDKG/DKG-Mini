@@ -1506,6 +1506,14 @@ export function App() {
     void setTauriDockSide(side);
   };
 
+  const revealCaptureInFolder = useCallback((fileName?: string) => {
+    if (!isTauriRuntime()) return;
+    // Wait briefly for capture overlay/pill resize to settle so Explorer opens cleanly.
+    window.setTimeout(() => {
+      void openTauriCapturesFolder(fileName);
+    }, 180);
+  }, []);
+
   const handleOpenCaptures = useCallback(async () => {
     const p = await openTauriCapturesFolder();
     if (p) {
@@ -1537,7 +1545,7 @@ export function App() {
           setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
         }
         showBanner(`Screenshot saved to Captures: ${res.fileName}`);
-        if (isTauriRuntime()) void openTauriCapturesFolder(res.fileName);
+        revealCaptureInFolder(res.fileName);
         return;
       }
       downloadBlob(blob, name);
@@ -1573,7 +1581,7 @@ export function App() {
           flashMood('happy', 1500);
           playChimeIfAllowed(playSuccessChime);
           showBanner(`Screenshot saved to Captures: ${native.fileName}`);
-          void openTauriCapturesFolder(native.fileName);
+          revealCaptureInFolder(native.fileName);
           return;
         }
       }
@@ -1681,7 +1689,7 @@ export function App() {
             flashMood('happy', 1500);
             playChimeIfAllowed(playSuccessChime);
             showBanner(`Area screenshot saved to Captures: ${native.fileName}`);
-            void openTauriCapturesFolder(native.fileName);
+            revealCaptureInFolder(native.fileName);
             return;
           }
         }
@@ -1902,6 +1910,7 @@ export function App() {
               flashMood('happy', 1600);
               playChimeIfAllowed(playSuccessChime);
             }
+            revealCaptureInFolder(result.capture.fileName);
             return;
           }
           case 'partial-local':
@@ -1909,6 +1918,9 @@ export function App() {
               `${result.capture ? `Recording partly saved to Captures: ${result.capture.fileName}.` : 'Recording partly saved by the daemon.'} The unsaved end was downloaded as ${result.localFileName}.`,
               'warning',
             );
+            if (result.capture?.fileName) {
+              revealCaptureInFolder(result.capture.fileName);
+            }
             return;
           case 'downloaded':
             showBanner(`Recording downloaded as ${result.localFileName}.`);
