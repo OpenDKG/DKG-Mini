@@ -16,6 +16,7 @@ import path from 'node:path';
 import { Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
+import { patchWebmDurationFile } from './webm-duration.js';
 
 /** Largest body accepted by one chunk `PUT`. The recorder sends ~1 s chunks (~320 KiB at 2.5 Mbps). */
 export const MAX_CAPTURE_CHUNK_BYTES = 16 * 1024 * 1024;
@@ -457,8 +458,20 @@ export class CaptureStore {
       this.discardEmpty(session);
       throw new CaptureError(422, 'Capture is empty');
     }
-    const sha256 = session.hash ? session.hash.digest('hex') : null;
-    session.hash = null;
+    const { ext } = sanitizeCaptureName(session.meta.name, session.meta.kind);
+    let sha256: string | null = null;
+    if (session.meta.kind === 'recording' && ext === '.webm') {
+      const patched = await patchWebmDurationFile(session.partPath);
+      if (patched) {
+        session.sizeBytes = fs.statSync(session.partPath).size;
+        sha256 = await hashFile(session.partPath);
+        session.hash = null;
+      }
+    }
+    if (sha256 === null) {
+      sha256 = session.hash ? session.hash.digest('hex') : null;
+      session.hash = null;
+    }
     const finalized = this.finalizeSession(session, options.partial ? 'partial' : null);
     return { ...finalized, sha256 };
   }

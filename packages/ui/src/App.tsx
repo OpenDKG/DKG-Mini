@@ -1789,14 +1789,20 @@ export function App() {
 
       if (!stream) throw new Error('Screen recording stream unavailable.');
       const activeStream: MediaStream = stream;
-      const preferredTypes = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp9',
-        'video/webm;codecs=vp8',
-        'video/webm',
-        '',
-      ];
+      const hasAudio = activeStream.getAudioTracks().length > 0;
+      const preferredTypes = hasAudio
+        ? [
+            'video/webm;codecs=vp8,opus',
+            'video/webm;codecs=vp9,opus',
+            'video/webm',
+            '',
+          ]
+        : [
+            'video/webm;codecs=vp8',
+            'video/webm;codecs=vp9',
+            'video/webm',
+            '',
+          ];
       const chosenMimeType =
         preferredTypes.find((t) => t === '' || MediaRecorder.isTypeSupported(t)) ?? '';
       const recorderOptions: MediaRecorderOptions = chosenMimeType
