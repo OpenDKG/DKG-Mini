@@ -248,7 +248,11 @@ async function execOpenCodeCliOnce(
   args: string[],
   cwd: string,
   timeoutMs: number,
-): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  signal?: AbortSignal,
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; aborted: boolean }> {
+  if (signal?.aborted) {
+    throw new Error('aborted');
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       cwd,
@@ -259,7 +263,28 @@ async function execOpenCodeCliOnce(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let abortedBySignal = false;
     let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onSignalAbort) {
+        signal.removeEventListener('abort', onSignalAbort);
+      }
+    };
+
+    const onSignalAbort = () => {
+      abortedBySignal = true;
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    };
+    if (signal) {
+      signal.addEventListener('abort', onSignalAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -281,14 +306,18 @@ async function execOpenCodeCliOnce(
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      reject(err);
+      cleanup();
+      reject(abortedBySignal ? new Error('aborted') : err);
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut });
+      cleanup();
+      if (abortedBySignal || signal?.aborted) {
+        reject(new Error('aborted'));
+        return;
+      }
+      resolve({ code, stdout, stderr, timedOut, aborted: abortedBySignal });
     });
   });
 }
@@ -296,8 +325,11 @@ async function execOpenCodeCliOnce(
 /** Executes a single prompt via the official `opencode run --format json` CLI (v2 fallback). */
 export async function runOpenCodeCliPrompt(
   prompt: string,
-  options?: { timeoutMs?: number; binaryPath?: string; cwd?: string },
+  options?: { timeoutMs?: number; binaryPath?: string; cwd?: string; signal?: AbortSignal },
 ): Promise<string> {
+  if (options?.signal?.aborted) {
+    throw new Error('aborted');
+  }
   const binary = options?.binaryPath ?? (await discoverLocalOpenCodeBinary());
   if (!binary) {
     throw new Error('OpenCode CLI binary not found');
@@ -335,6 +367,7 @@ export async function runOpenCodeCliPrompt(
     ['run', '--format', 'json', safePrompt],
     cwd,
     totalTimeoutMs,
+    options?.signal,
   );
   const firstParsed = tryResult(first);
   if (firstParsed.text !== undefined) {
@@ -344,6 +377,7 @@ export async function runOpenCodeCliPrompt(
   const elapsed = Date.now() - startedAt;
   const remaining = totalTimeoutMs - elapsed;
   if (
+    !options?.signal?.aborted &&
     !first.timedOut &&
     remaining > 15_000 &&
     !/Failed to execute statement|SQLITE_BUSY/i.test(firstParsed.error.message)
@@ -353,6 +387,7 @@ export async function runOpenCodeCliPrompt(
       ['run', '--standalone', '--format', 'json', safePrompt],
       cwd,
       remaining,
+      options?.signal,
     );
     const secondParsed = tryResult(second);
     if (secondParsed.text !== undefined) {

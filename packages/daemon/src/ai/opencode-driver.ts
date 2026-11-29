@@ -28,7 +28,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FetchLike } from './parser.js';
-import { discoverLocalOpenCodeUrl } from './opencode-discovery.js';
+import {
+  discoverLocalOpenCodeBinary,
+  discoverLocalOpenCodeUrl,
+  runOpenCodeCliPrompt,
+} from './opencode-discovery.js';
 import type { AgentExecution, AgentStepInput, AgentStepResult } from './runner.js';
 
 export interface OpenCodePermissionRule {
@@ -108,6 +112,11 @@ export interface OpenCodeExecutionOptions {
   /** Timeout for each control request (not for the agent's work). */
   requestTimeoutMs?: number;
   allowProcessScan?: boolean;
+  cliRunner?: (opts: {
+    prompt: string;
+    directory: string;
+    signal: AbortSignal;
+  }) => Promise<string>;
   onSessionCreated?: (sessionId: string) => void;
 }
 
@@ -152,10 +161,14 @@ function describePermission(req: OpenCodePermissionRequest): { command?: string;
 
 export class OpenCodeExecution implements AgentExecution {
   public readonly executor = 'opencode';
-  private readonly opts: Required<Omit<OpenCodeExecutionOptions, 'onSessionCreated'>> &
-    Pick<OpenCodeExecutionOptions, 'onSessionCreated'>;
+  private readonly opts: Required<
+    Omit<OpenCodeExecutionOptions, 'onSessionCreated' | 'cliRunner'>
+  > &
+    Pick<OpenCodeExecutionOptions, 'onSessionCreated' | 'cliRunner'>;
   private sessionId?: string;
   private submitted = false;
+  private cliMode = false;
+  private cliController?: AbortController;
   private pending?: OpenCodePermissionRequest;
   private readonly answered = new Set<string>();
   private readonly reportedCalls = new Set<string>();
@@ -201,6 +214,58 @@ export class OpenCodeExecution implements AgentExecution {
     return (await res.json()) as T;
   }
 
+  private async canUseCliFallback(): Promise<boolean> {
+    if (this.opts.cliRunner) return true;
+    if (!this.opts.allowProcessScan) return false;
+    return Boolean(await discoverLocalOpenCodeBinary());
+  }
+
+  private async runViaCli(signal: AbortSignal): Promise<AgentStepResult> {
+    const controller = new AbortController();
+    this.cliController = controller;
+    const combined = AbortSignal.any([signal, controller.signal]);
+    try {
+      const text = this.opts.cliRunner
+        ? await this.opts.cliRunner({
+            prompt: this.opts.prompt,
+            directory: this.opts.directory,
+            signal: combined,
+          })
+        : await runOpenCodeCliPrompt(this.opts.prompt, {
+            cwd: this.opts.directory,
+            timeoutMs: 240_000,
+            signal: combined,
+          });
+      if (signal.aborted || this.aborted || controller.signal.aborted) {
+        throw new Error('aborted');
+      }
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return {
+          done: false,
+          fatal: true,
+          endReason: 'executor_error',
+          error: 'OpenCode CLI finished without a text answer.',
+        };
+      }
+      return { done: true, output: trimmed };
+    } catch (err) {
+      if (signal.aborted || this.aborted || controller.signal.aborted) {
+        throw new Error('aborted');
+      }
+      return {
+        done: false,
+        fatal: true,
+        endReason: 'executor_error',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (this.cliController === controller) {
+        this.cliController = undefined;
+      }
+    }
+  }
+
   private async start(signal: AbortSignal): Promise<AgentStepResult | undefined> {
     if (this.opts.allowProcessScan) {
       this.opts.baseUrl = (
@@ -218,6 +283,10 @@ export class OpenCodeExecution implements AgentExecution {
       });
     } catch (err) {
       if (signal.aborted) throw err;
+      if (await this.canUseCliFallback()) {
+        this.cliMode = true;
+        return this.runViaCli(signal);
+      }
       return {
         done: false,
         fatal: true,
@@ -226,6 +295,10 @@ export class OpenCodeExecution implements AgentExecution {
       };
     }
     if (res.status === 404 || res.status === 405 || (res.headers?.get('content-type') ?? '').toLowerCase().includes('text/html')) {
+      if (await this.canUseCliFallback()) {
+        this.cliMode = true;
+        return this.runViaCli(signal);
+      }
       return {
         done: false,
         fatal: true,
@@ -431,6 +504,7 @@ export class OpenCodeExecution implements AgentExecution {
   public async abort(reason: string): Promise<void> {
     if (this.aborted) return;
     this.aborted = true;
+    this.cliController?.abort(reason);
     await this.rejectPending(reason);
     if (!this.sessionId) return;
     const signal = AbortSignal.timeout(this.opts.requestTimeoutMs);

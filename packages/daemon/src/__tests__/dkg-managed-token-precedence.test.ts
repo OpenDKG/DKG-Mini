@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runAiAssist } from '../ai/assist.js';
+import { OpenCodeExecution } from '../ai/opencode-driver.js';
 import {
   discoverLocalOpenCodeUrl,
   parseOpenCodeCliJsonOutput,
@@ -488,5 +489,59 @@ describe('managed DKG node auth token precedence over global DKG_HOME', () => {
         // ignore transient Windows SQLite WAL handle delay in temp cleanup
       }
     }
+  });
+
+  it('OpenCodeExecution falls back to cliRunner on HTTP 405 or connection failure and aborts cleanly', async () => {
+    const cliCalls: Array<{ prompt: string; directory: string }> = [];
+    const execOk = new OpenCodeExecution({
+      baseUrl: 'http://127.0.0.1:55553',
+      directory: 'D:\\Work\\Demo',
+      prompt: 'Summarize recent commits',
+      title: 'handoff test',
+      rules: [],
+      fetchFn: (async () => new Response('Method Not Allowed', { status: 405 })) as unknown as typeof fetch,
+      cliRunner: async ({ prompt, directory }) => {
+        cliCalls.push({ prompt, directory });
+        return 'Completed via OpenCode v2 CLI';
+      },
+    });
+
+    const stepResult = await execOk.step({
+      step: 1,
+      signal: new AbortController().signal,
+    } as Parameters<OpenCodeExecution['step']>[0]);
+    expect(stepResult).toEqual({
+      done: true,
+      output: 'Completed via OpenCode v2 CLI',
+    });
+    expect(cliCalls).toEqual([{ prompt: 'Summarize recent commits', directory: 'D:\\Work\\Demo' }]);
+
+    let abortedObserved = false;
+    const execAbort = new OpenCodeExecution({
+      baseUrl: 'http://127.0.0.1:9',
+      directory: 'D:\\Work\\Demo',
+      prompt: 'Long running task',
+      title: 'abort test',
+      rules: [],
+      fetchFn: (async () => {
+        throw new TypeError('connect ECONNREFUSED');
+      }) as unknown as typeof fetch,
+      cliRunner: ({ signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            abortedObserved = true;
+            reject(new Error('aborted'));
+          });
+        }),
+    });
+
+    const pending = execAbort.step({
+      step: 1,
+      signal: new AbortController().signal,
+    } as Parameters<OpenCodeExecution['step']>[0]);
+    await new Promise((r) => setTimeout(r, 20));
+    await execAbort.abort('cancelled by user');
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(abortedObserved).toBe(true);
   });
 });
