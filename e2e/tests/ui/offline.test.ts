@@ -102,7 +102,7 @@ describe('ui offline', () => {
       await daemon.ok('POST', '/api/items', { mode: 'note', title: 'note to anchor' });
       const page = await ui.open();
       await gotoMode(page, 'Note');
-      const anchor = page.getByRole('button', { name: 'Anchor VM' }).first();
+      const anchor = page.getByRole('button', { name: /^(?:Anchor VM|Save on-chain)$/ }).first();
       if (!(await anchor.isVisible())) await page.getByRole('button', { name: 'Expand note' }).first().click();
       await anchor.waitFor();
       await daemon.stop();

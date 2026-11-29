@@ -53,17 +53,17 @@ export function defineJourneys(name: ViewportProfile['name']): void {
 
   describe(`ui ${name}: first run`, () => {
     journey('first-run', 'a new user sees a working empty workspace with no page errors', async (r, page) => {
-      const text = await see(page, /Working Memory is quiet[\s\S]*@owner|@owner[\s\S]*Working Memory is quiet/);
+      const text = await see(page, /No notes yet[\s\S]*@owner|@owner[\s\S]*No notes yet/);
       await ui.shot(page, 'first-screen');
       await r.expect('empty notes workspace as @owner', () => {
-        expect(text).toContain('Working Memory is quiet');
+        expect(text).toContain('No notes yet');
         expect(text).toContain('@owner');
         expect(ui.pageErrors).toEqual([]);
       });
     });
 
     journey('first-run.no-failure-state', 'with no DKG node set up, the app shows no degraded or offline warning', async (r, page) => {
-      const control = page.getByRole('button', { name: /^DKG Node status/ });
+      const control = page.getByRole('button', { name: /^DKG (?:Node status|Sync Node)/ });
       const read = async () => (await control.getAttribute('aria-label')) ?? (await control.getAttribute('title')) ?? '';
       expect(await read(), 'set-up: the status control is labelled').toMatch(/DKG/);
       // Watch for a while: the warning appears only once the daemon's probe has answered.
@@ -164,6 +164,7 @@ export function defineJourneys(name: ViewportProfile['name']): void {
 
     journey('create-team', 'create a team with a member', async (r, page) => {
       await page.getByRole('button', { name: 'Open settings' }).click();
+      await page.getByRole('tab', { name: 'People', exact: true }).click();
       await page.getByRole('button', { name: 'Teams', exact: true }).click();
       await page.getByPlaceholder(/Team name/).fill('Core UI');
       const member = page.locator('label', { hasText: 'Teammate' }).locator('input[type=checkbox]').first();
@@ -227,6 +228,7 @@ export function defineJourneys(name: ViewportProfile['name']): void {
 
     journey('settings', 'open settings and change the guard mode', async (r, page) => {
       await page.getByRole('button', { name: 'Open settings' }).click();
+      await page.getByRole('tab', { name: 'Security', exact: true }).click();
       await page.getByRole('button', { name: 'HITL', exact: true }).click();
       await r.expect('saved', async () =>
         expect((await until(() => daemon.ok('GET', '/api/settings'), (x) => x.settings.guardMode === 'hitl')).settings.guardMode).toBe('hitl'));

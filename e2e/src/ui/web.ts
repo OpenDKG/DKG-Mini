@@ -136,7 +136,7 @@ export class UiSession {
 export type ModeName = 'Note' | 'Sticky' | 'Remind' | 'Plan' | 'Chat' | 'Handoff';
 
 export async function gotoMode(page: Page, mode: ModeName): Promise<void> {
-  await page.getByRole('button', { name: new RegExp(`^(\\d+ )?${mode}$`) }).last().click();
+  await page.getByRole('tab', { name: new RegExp(`^(\\d+ )?${mode}$`) }).last().click();
   await sleep(500);
 }
 
