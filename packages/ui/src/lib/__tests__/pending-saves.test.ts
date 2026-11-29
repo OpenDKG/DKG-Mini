@@ -237,17 +237,21 @@ describe('a save that cannot reach the daemon (#99)', () => {
   });
 
   it('keeps the save in memory, and says so, when the browser refuses to store it', async () => {
-    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+    const setItemSpy = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('full', 'QuotaExceededError');
     });
-    const daemon = new FakeDaemon();
-    daemon.behaviour = 'down';
-    const record = pressEnter('big one');
-    await expect(commitPendingSave(record.id, daemon)).rejects.toBeInstanceOf(SaveFailedError);
+    try {
+      const daemon = new FakeDaemon();
+      daemon.behaviour = 'down';
+      const record = pressEnter('big one');
+      await expect(commitPendingSave(record.id, daemon)).rejects.toBeInstanceOf(SaveFailedError);
 
-    expect(pendingSavesAreDurable()).toBe(false);
-    expect(findPendingSave(record.id)).toMatchObject({ text: 'big one' });
-    expect(readTextDraft(COMPOSER_TEXT_DRAFT)).toBe('big one');
+      expect(pendingSavesAreDurable()).toBe(false);
+      expect(findPendingSave(record.id)).toMatchObject({ text: 'big one' });
+      expect(readTextDraft(COMPOSER_TEXT_DRAFT)).toBe('big one');
+    } finally {
+      setItemSpy.mockRestore();
+    }
   });
 });
 
