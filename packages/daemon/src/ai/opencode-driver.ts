@@ -225,7 +225,7 @@ export class OpenCodeExecution implements AgentExecution {
         error: `No agent runtime is reachable: OpenCode is not running at ${this.opts.baseUrl} (${err instanceof Error ? err.message : String(err)}). Start \`opencode serve\` (or set OPENCODE_URL / the OpenCode URL in Settings), or pick the Ollama runtime for a text-only answer. Nothing was run.`,
       };
     }
-    if (res.status === 404) {
+    if (res.status === 404 || res.status === 405 || (res.headers?.get('content-type') ?? '').toLowerCase().includes('text/html')) {
       return {
         done: false,
         fatal: true,

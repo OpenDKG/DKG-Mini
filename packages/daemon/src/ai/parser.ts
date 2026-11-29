@@ -23,6 +23,7 @@ export interface ParseIntentOptions {
   ollamaHostOverride?: string;
   ollamaModelOverride?: string;
   fetchFn?: FetchLike;
+  opencodeCliRunner?: (prompt: string, timeoutMs: number) => Promise<string>;
   now?: Date;
 }
 
@@ -639,12 +640,29 @@ async function parseIntentWithProvider(
   const attempts: Array<() => Promise<ParseIntentResult>> = [];
 
   const callOpenCodeWithDiscovery = async () => {
-    const { discoverLocalOpenCodeUrl } = await import('./opencode-discovery.js');
+    const { discoverLocalOpenCodeUrl, runOpenCodeCliPrompt } = await import(
+      './opencode-discovery.js'
+    );
     const resolvedUrl = await discoverLocalOpenCodeUrl(opencodeUrl, {
       fetchFn,
       allowProcessScan: !options.fetchFn,
     });
-    return callOpenCodeParser(request, resolvedUrl, fetchFn);
+    try {
+      return await callOpenCodeParser(request, resolvedUrl, fetchFn);
+    } catch (err) {
+      if (!options.opencodeCliRunner && options.fetchFn) {
+        throw err;
+      }
+      const prompt = `${SYSTEM_PROMPT}\n\nPreferred mode: ${request.preferredMode ?? 'auto'}\nInput: ${request.text}`;
+      const rawText = options.opencodeCliRunner
+        ? await options.opencodeCliRunner(prompt, 35_000)
+        : await runOpenCodeCliPrompt(prompt, { timeoutMs: 35_000 });
+      const parsed = extractJsonObject(rawText) as Record<string, unknown>;
+      return ParseIntentResultSchema.parse({
+        ...parsed,
+        providerUsed: 'opencode',
+      });
+    }
   };
 
   if (provider === 'opencode') {

@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runAiAssist } from '../ai/assist.js';
-import { parseOpenCodeServePorts } from '../ai/opencode-discovery.js';
+import {
+  discoverLocalOpenCodeUrl,
+  parseOpenCodeCliJsonOutput,
+  parseOpenCodeServePorts,
+} from '../ai/opencode-discovery.js';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
 import { DkgBridge } from '../dkg/client.js';
@@ -285,5 +289,95 @@ describe('managed DKG node auth token precedence over global DKG_HOME', () => {
     );
     expect(result.providerUsed).toBe('opencode');
     expect(result.text).toBe('Concise plain-text summary.');
+  });
+
+  it('parses OpenCode v2 CLI NDJSON events and throws on error-only stream', () => {
+    const ndjson = [
+      JSON.stringify({ type: 'step_start', sessionID: 'ses_1' }),
+      JSON.stringify({
+        type: 'text',
+        sessionID: 'ses_1',
+        part: { type: 'text', text: '{"title":"Summary","text":"Short overview."}' },
+      }),
+      JSON.stringify({ type: 'step_finish', sessionID: 'ses_1' }),
+    ].join('\n');
+    expect(parseOpenCodeCliJsonOutput(ndjson)).toBe(
+      '{"title":"Summary","text":"Short overview."}',
+    );
+
+    const errNdjson = JSON.stringify({
+      type: 'error',
+      error: { message: 'UnexpectedStatus: 500' },
+    });
+    expect(() => parseOpenCodeCliJsonOutput(errNdjson)).toThrow(/UnexpectedStatus: 500/);
+  });
+
+  it('ignores 200 text/html SPA responses in discoverLocalOpenCodeUrl and falls back to opencodeCliRunner on HTTP 405', async () => {
+    const htmlFetch = (async () =>
+      new Response('<!doctype html><html><body>OpenCode</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })) as unknown as typeof fetch;
+
+    const resolved = await discoverLocalOpenCodeUrl('http://127.0.0.1:55553', {
+      fetchFn: htmlFetch,
+      allowProcessScan: false,
+    });
+    expect(resolved).toBe('http://127.0.0.1:55553');
+
+    const config = {
+      ...loadConfig({}),
+      aiProvider: 'opencode' as const,
+      opencodeUrl: 'http://127.0.0.1:55553',
+    };
+    const v2Fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/session') && init?.method === 'GET') {
+        return new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.endsWith('/session') && init?.method === 'POST') {
+        return new Response('Method Not Allowed', { status: 405 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const jsonResult = await runAiAssist(
+      {
+        mode: 'note',
+        action: 'custom',
+        prompt: 'Summarize',
+        currentBody: 'Detailed notes',
+        tone: 'concise',
+      },
+      {
+        config,
+        fetchFn: v2Fetch,
+        opencodeCliRunner: async () =>
+          JSON.stringify({ title: 'Summary', text: 'CLI summary worked.' }),
+      },
+    );
+    expect(jsonResult.providerUsed).toBe('opencode');
+    expect(jsonResult.title).toBe('Summary');
+    expect(jsonResult.text).toBe('CLI summary worked.');
+
+    const plainResult = await runAiAssist(
+      {
+        mode: 'note',
+        action: 'custom',
+        prompt: 'Summarize',
+        currentBody: 'Detailed notes',
+        tone: 'concise',
+      },
+      {
+        config,
+        fetchFn: v2Fetch,
+        opencodeCliRunner: async () => 'Plain CLI summary fallback.',
+      },
+    );
+    expect(plainResult.providerUsed).toBe('opencode');
+    expect(plainResult.text).toBe('Plain CLI summary fallback.');
   });
 });

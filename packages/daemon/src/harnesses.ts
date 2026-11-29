@@ -3,7 +3,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { discoverLocalOpenCodeUrl } from './ai/opencode-discovery.js';
+import {
+  discoverLocalOpenCodeBinary,
+  discoverLocalOpenCodeUrl,
+  hasRunningOpenCodeProcess,
+} from './ai/opencode-discovery.js';
 
 export type HarnessId =
   | 'claude-code'
@@ -234,15 +238,25 @@ export async function detectHarnesses(
   ]);
   let opencodeRunning = initialOpencodeRunning;
   let effectiveOpencodeBase = opencodeBase;
-  if (!opencodeRunning && !options.fetchFn) {
-    const discovered = await discoverLocalOpenCodeUrl(opencodeBase, {
-      fetchFn,
+  let discoveredOpencodeBinary: string | undefined;
+  if (!options.fetchFn && !options.commandExistsFn) {
+    if (!opencodeRunning) {
+      const discovered = await discoverLocalOpenCodeUrl(opencodeBase, {
+        fetchFn,
+        allowProcessScan: true,
+      });
+      if (discovered !== opencodeBase) {
+        opencodeRunning = true;
+        effectiveOpencodeBase = discovered;
+      } else if (await hasRunningOpenCodeProcess()) {
+        opencodeRunning = true;
+      }
+    }
+    discoveredOpencodeBinary = await discoverLocalOpenCodeBinary({
+      homeDir: home,
+      env,
       allowProcessScan: true,
     });
-    if (discovered !== opencodeBase) {
-      opencodeRunning = true;
-      effectiveOpencodeBase = discovered;
-    }
   }
 
   const checkHarness = (params: {
@@ -252,6 +266,7 @@ export async function detectHarnesses(
     dirs: string[];
     running?: boolean;
     httpSource?: string;
+    extraSources?: string[];
     configPath: string;
     mcpSupported: boolean;
     mcpTransport: 'http' | 'stdio' | 'none';
@@ -262,6 +277,11 @@ export async function detectHarnesses(
     for (const cmd of params.commands) {
       if (commandExists(cmd)) {
         sources.push(`cli:${cmd}`);
+      }
+    }
+    for (const extra of params.extraSources ?? []) {
+      if (extra && !sources.includes(extra)) {
+        sources.push(extra);
       }
     }
     for (const dir of params.dirs) {
@@ -326,6 +346,8 @@ export async function detectHarnesses(
       dirs: [path.join(home, '.config', 'opencode'), path.join(home, '.opencode')],
       running: opencodeRunning,
       httpSource: effectiveOpencodeBase,
+      extraSources:
+        discoveredOpencodeBinary ? [`cli:${path.basename(discoveredOpencodeBinary)}`] : undefined,
       configPath: path.join(home, '.config', 'opencode', 'opencode.json'),
       mcpSupported: true,
       mcpTransport: 'http',

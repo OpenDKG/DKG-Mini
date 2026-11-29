@@ -16,7 +16,7 @@ import {
   parseRelativeDueAt,
   type FetchLike,
 } from './parser.js';
-import { discoverLocalOpenCodeUrl } from './opencode-discovery.js';
+import { discoverLocalOpenCodeUrl, runOpenCodeCliPrompt } from './opencode-discovery.js';
 
 export interface AiAssistOptions {
   config: DaemonConfig;
@@ -26,6 +26,7 @@ export interface AiAssistOptions {
   ollamaModelOverride?: string;
   apiKeyOverride?: string;
   fetchFn?: FetchLike;
+  opencodeCliRunner?: (prompt: string, timeoutMs: number) => Promise<string>;
   now?: Date;
 }
 
@@ -629,6 +630,18 @@ function normalizeProviderResponse(
   });
 }
 
+function parseOpenCodeAssistText(rawText: string, request: AiAssistRequest): AiAssistResponse {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = extractJsonObject(rawText) as Record<string, unknown>;
+  } catch (err) {
+    const plain = rawText.trim();
+    if (!plain) throw err;
+    parsed = { text: plain };
+  }
+  return normalizeProviderResponse(parsed, 'opencode', request);
+}
+
 async function callOpenCodeAssist(
   request: AiAssistRequest,
   opencodeUrl: string,
@@ -668,15 +681,7 @@ async function callOpenCodeAssist(
     };
     const rawText =
       msgData.parts?.map((p) => p.text ?? '').join('\n').trim() || msgData.content || '';
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = extractJsonObject(rawText) as Record<string, unknown>;
-    } catch (err) {
-      const plain = rawText.trim();
-      if (!plain) throw err;
-      parsed = { text: plain };
-    }
-    return normalizeProviderResponse(parsed, 'opencode', request);
+    return parseOpenCodeAssistText(rawText, request);
   } finally {
     clearTimeout(timer);
   }
@@ -868,7 +873,18 @@ export async function runAiAssist(
       fetchFn,
       allowProcessScan: !options.fetchFn,
     });
-    return callOpenCodeAssist(request, resolvedUrl, fetchFn, now);
+    try {
+      return await callOpenCodeAssist(request, resolvedUrl, fetchFn, now);
+    } catch (err) {
+      if (!options.opencodeCliRunner && options.fetchFn) {
+        throw err;
+      }
+      const prompt = `${SYSTEM_PROMPT}\n\n${buildUserPrompt(request, now)}`;
+      const rawText = options.opencodeCliRunner
+        ? await options.opencodeCliRunner(prompt, 55_000)
+        : await runOpenCodeCliPrompt(prompt, { timeoutMs: 55_000 });
+      return parseOpenCodeAssistText(rawText, request);
+    }
   };
 
   if (provider === 'opencode') {

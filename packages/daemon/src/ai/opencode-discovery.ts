@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import type { FetchLike } from './parser.js';
 
 const execFileAsync = promisify(execFile);
 const CACHE_TTL_MS = 30_000;
+const BINARY_CACHE_TTL_MS = 60_000;
+const MAX_CLI_PROMPT_CHARS = 24_000;
 
 let cachedDiscovery: { url: string; discoveredAt: number } | undefined;
+let cachedBinary: { path: string; discoveredAt: number } | undefined;
 
 function isLoopbackHost(hostname: string): boolean {
   const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
@@ -43,6 +49,8 @@ async function probeOpenCodeSession(
       method: 'GET',
       signal: controller.signal,
     });
+    const ct = (res.headers?.get('content-type') ?? '').toLowerCase();
+    if (ct.includes('text/html')) return false;
     if (res.ok) return true;
     return acceptReachableClientStatus && res.status >= 400 && res.status < 500;
   } catch {
@@ -62,7 +70,7 @@ async function listOpenCodeCommandLines(): Promise<string[]> {
           '-Command',
           "Get-CimInstance Win32_Process -Filter \"Name = 'opencode.exe'\" | Select-Object -ExpandProperty CommandLine",
         ],
-        { timeout: 1500, windowsHide: true },
+        { timeout: 2500, windowsHide: true },
       );
       return stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     }
@@ -73,6 +81,287 @@ async function listOpenCodeCommandLines(): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+/** Parses `opencode run --format json` NDJSON output and extracts text or throws reported errors. */
+export function parseOpenCodeCliJsonOutput(stdout: string): string {
+  const textChunks: string[] = [];
+  const plainLines: string[] = [];
+  let reportedError: string | undefined;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('{')) {
+      try {
+        const obj = JSON.parse(line) as {
+          type?: string;
+          text?: string;
+          message?: string;
+          part?: { text?: string };
+          error?: { message?: string };
+        };
+        if (obj.type === 'text') {
+          const chunk = typeof obj.part?.text === 'string' ? obj.part.text : obj.text;
+          if (typeof chunk === 'string' && chunk.trim()) {
+            textChunks.push(chunk);
+          }
+        } else if (obj.type === 'error') {
+          reportedError = obj.error?.message || obj.message || 'OpenCode CLI error';
+        }
+        continue;
+      } catch {
+        // Fall through to plainLines only if not a malformed event? Wait: keep raw non-JSON text
+      }
+    }
+    plainLines.push(line);
+  }
+
+  if (textChunks.length > 0) {
+    return textChunks.join('\n').trim();
+  }
+  if (reportedError) {
+    throw new Error(reportedError);
+  }
+  if (plainLines.length > 0) {
+    return plainLines.join('\n').trim();
+  }
+  throw new Error('OpenCode CLI returned empty response');
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return Boolean(filePath) && fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function knownOpenCodeBinaryCandidates(env: NodeJS.ProcessEnv, home: string): string[] {
+  if (process.platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.join(home, 'AppData', 'Local');
+    const appData = env.APPDATA?.trim() || path.join(home, 'AppData', 'Roaming');
+    return [
+      path.join(localAppData, 'Programs', '@openchamberelectron', 'resources', 'opencode-cli', 'opencode.exe'),
+      path.join(localAppData, 'Programs', 'OpenCode', 'resources', 'opencode-cli', 'opencode.exe'),
+      path.join(localAppData, 'OpenCode', 'opencode.exe'),
+      path.join(home, '.opencode', 'bin', 'opencode.exe'),
+      path.join(appData, 'npm', 'opencode.cmd'),
+    ];
+  }
+  return [
+    path.join(home, '.opencode', 'bin', 'opencode'),
+    '/opt/homebrew/bin/opencode',
+    '/usr/local/bin/opencode',
+  ];
+}
+
+/** Finds an installed local `opencode` CLI binary via env override, PATH, known dirs, or live process. */
+export async function discoverLocalOpenCodeBinary(options?: {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  allowProcessScan?: boolean;
+  commandExistsFn?: (cmd: string) => boolean;
+}): Promise<string | undefined> {
+  const customMode = Boolean(options?.env || options?.homeDir || options?.commandExistsFn);
+  if (!customMode && cachedBinary && Date.now() - cachedBinary.discoveredAt < BINARY_CACHE_TTL_MS) {
+    if (isExistingFile(cachedBinary.path)) {
+      return cachedBinary.path;
+    }
+    cachedBinary = undefined;
+  }
+
+  const env = options?.env ?? process.env;
+  const home = options?.homeDir ?? os.homedir();
+  const remember = (found: string): string => {
+    if (!customMode) {
+      cachedBinary = { path: found, discoveredAt: Date.now() };
+    }
+    return found;
+  };
+
+  const explicit = env.OPENCODE_BIN?.trim();
+  if (explicit && isExistingFile(explicit)) {
+    return remember(explicit);
+  }
+
+  if (options?.commandExistsFn) {
+    if (options.commandExistsFn('opencode')) {
+      return remember('opencode');
+    }
+  } else {
+    try {
+      const locator = process.platform === 'win32' ? 'where' : 'which';
+      const { stdout } = await execFileAsync(locator, ['opencode'], {
+        timeout: 1000,
+        windowsHide: true,
+      });
+      for (const line of stdout.split(/\r?\n/)) {
+        const candidate = line.trim();
+        if (isExistingFile(candidate)) {
+          return remember(candidate);
+        }
+      }
+    } catch {
+      // opencode is not on PATH
+    }
+  }
+
+  for (const candidate of knownOpenCodeBinaryCandidates(env, home)) {
+    if (isExistingFile(candidate)) {
+      return remember(candidate);
+    }
+  }
+
+  if (options?.allowProcessScan !== false && process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          "Get-CimInstance Win32_Process -Filter \"Name = 'opencode.exe'\" | Select-Object -ExpandProperty ExecutablePath",
+        ],
+        { timeout: 2500, windowsHide: true },
+      );
+      for (const line of stdout.split(/\r?\n/)) {
+        const exePath = line.trim();
+        if (isExistingFile(exePath)) {
+          return remember(exePath);
+        }
+      }
+    } catch {
+      // ignore process lookup errors
+    }
+  }
+
+  return undefined;
+}
+
+/** Returns true if a local `opencode serve` process is actively running. */
+export async function hasRunningOpenCodeProcess(): Promise<boolean> {
+  return parseOpenCodeServePorts(await listOpenCodeCommandLines()).length > 0;
+}
+
+async function execOpenCodeCliOnce(
+  binary: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: /\.(?:cmd|bat)$/i.test(binary),
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, timedOut });
+    });
+  });
+}
+
+/** Executes a single prompt via the official `opencode run --format json` CLI (v2 fallback). */
+export async function runOpenCodeCliPrompt(
+  prompt: string,
+  options?: { timeoutMs?: number; binaryPath?: string; cwd?: string },
+): Promise<string> {
+  const binary = options?.binaryPath ?? (await discoverLocalOpenCodeBinary());
+  if (!binary) {
+    throw new Error('OpenCode CLI binary not found');
+  }
+  const safePrompt =
+    prompt.length > MAX_CLI_PROMPT_CHARS ? prompt.slice(0, MAX_CLI_PROMPT_CHARS) : prompt;
+  const cwd = options?.cwd ?? os.tmpdir();
+  const totalTimeoutMs = options?.timeoutMs ?? 50_000;
+  const startedAt = Date.now();
+
+  const tryResult = (res: { code: number | null; stdout: string; stderr: string; timedOut: boolean }): {
+    text?: string;
+    error: Error;
+  } => {
+    if (res.stdout.trim()) {
+      try {
+        const text = parseOpenCodeCliJsonOutput(res.stdout);
+        return { text, error: new Error('') };
+      } catch (err) {
+        if (res.timedOut) {
+          return { error: new Error(`OpenCode CLI timed out after ${totalTimeoutMs}ms`) };
+        }
+        return { error: err instanceof Error ? err : new Error(String(err)) };
+      }
+    }
+    if (res.timedOut) {
+      return { error: new Error(`OpenCode CLI timed out after ${totalTimeoutMs}ms`) };
+    }
+    const detail = res.stderr.trim() || `exit code ${res.code ?? 'unknown'}`;
+    return { error: new Error(`OpenCode CLI failed (${detail})`) };
+  };
+
+  const first = await execOpenCodeCliOnce(
+    binary,
+    ['run', '--format', 'json', safePrompt],
+    cwd,
+    totalTimeoutMs,
+  );
+  const firstParsed = tryResult(first);
+  if (firstParsed.text !== undefined) {
+    return firstParsed.text;
+  }
+
+  const elapsed = Date.now() - startedAt;
+  const remaining = totalTimeoutMs - elapsed;
+  if (
+    !first.timedOut &&
+    remaining > 15_000 &&
+    !/Failed to execute statement|SQLITE_BUSY/i.test(firstParsed.error.message)
+  ) {
+    const second = await execOpenCodeCliOnce(
+      binary,
+      ['run', '--standalone', '--format', 'json', safePrompt],
+      cwd,
+      remaining,
+    );
+    const secondParsed = tryResult(second);
+    if (secondParsed.text !== undefined) {
+      return secondParsed.text;
+    }
+    throw secondParsed.error;
+  }
+
+  throw firstParsed.error;
 }
 
 /**
