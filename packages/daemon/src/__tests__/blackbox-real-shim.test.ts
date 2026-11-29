@@ -298,4 +298,28 @@ describe('v1.2 real Umanitek Blackbox shim engine', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('self-heals missing manifest.json when managed upstream/ is already valid', async () => {
+    if (!PY) return;
+    const dataDir = tmpDir('bb-manifest-heal');
+    try {
+      const managedUpstream = join(dataDir, 'blackbox', 'upstream');
+      writeMockPlugin(managedUpstream);
+      const manifestPath = join(dataDir, 'blackbox', 'manifest.json');
+      expect(existsSync(manifestPath)).toBe(false);
+
+      const guard = new BlackboxGuard({ dataDir, pythonBin: PY.cmd });
+      try {
+        const health = await guard.checkHealthAsync('strict');
+        expect(health.state).toBe('running');
+        // ensureManifest runs asynchronously right after probeShim
+        await new Promise((r) => setTimeout(r, 50));
+        expect(existsSync(manifestPath)).toBe(true);
+      } finally {
+        guard.dispose();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

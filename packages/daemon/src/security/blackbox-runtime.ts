@@ -13,25 +13,32 @@ export const UMANITEK_TARBALL_URL = 'https://github.com/umanitek/agent-blackbox/
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const TRUNCATION_MARKER = '\n...[truncated]';
-const FETCH_TIMEOUT_MS = 60_000;
+const FETCH_TIMEOUT_MS = 180_000;
 const MIN_PYTHON_MAJOR = 3;
 const MIN_PYTHON_MINOR = 10;
 
+function stripWindowsExtendedPrefix(filePath: string): string {
+  return filePath.replace(/^\\\\\?\\/, '');
+}
+
 function collectModuleDirs(): string[] {
   const dirs = new Set<string>();
+  const addDir = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (trimmed) dirs.add(stripWindowsExtendedPrefix(trimmed));
+  };
   try {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    if (here) dirs.add(here);
+    addDir(path.dirname(fileURLToPath(import.meta.url)));
   } catch {
     // ignore invalid import.meta.url
   }
   if (typeof __dirname === 'string' && __dirname) {
-    dirs.add(__dirname);
+    addDir(__dirname);
   }
   const entry = process.argv[1]?.trim();
   if (entry) {
     try {
-      dirs.add(path.dirname(path.resolve(entry)));
+      addDir(path.dirname(path.resolve(entry)));
     } catch {
       // ignore invalid argv[1]
     }
@@ -305,6 +312,7 @@ export class UmanitekBlackboxRuntime {
     }
 
     const moduleDirs = collectModuleDirs();
+    const execDir = stripWindowsExtendedPrefix(path.dirname(process.execPath));
     const candidates = [
       ...moduleDirs.flatMap((dir) => [
         path.join(dir, 'blackbox_shim.py'),
@@ -312,6 +320,12 @@ export class UmanitekBlackboxRuntime {
         path.resolve(dir, '..', 'security', 'blackbox_shim.py'),
         path.resolve(dir, '..', '..', 'src', 'security', 'blackbox_shim.py'),
       ]),
+      ...(execDir
+        ? [
+            path.join(execDir, 'daemon', 'dist', 'blackbox_shim.py'),
+            path.join(execDir, 'resources', 'daemon', 'dist', 'blackbox_shim.py'),
+          ]
+        : []),
       path.resolve(process.cwd(), 'dist', 'blackbox_shim.py'),
       path.resolve(process.cwd(), 'dist', 'security', 'blackbox_shim.py'),
       path.resolve(process.cwd(), 'src', 'security', 'blackbox_shim.py'),
@@ -526,17 +540,32 @@ export class UmanitekBlackboxRuntime {
       if (paths.hermesHome) await fsPromises.mkdir(paths.hermesHome, { recursive: true });
       if (paths.blackboxHome) await fsPromises.mkdir(paths.blackboxHome, { recursive: true });
 
-      await this.downloadTarball(archivePath);
-      await fsPromises.rm(tempUpstream, { recursive: true, force: true });
-      await this.extractTarball(python, archivePath, tempUpstream);
+      const rmOpts = { recursive: true, force: true, maxRetries: 6, retryDelay: 120 } as const;
+      await fsPromises.rm(tempUpstream, rmOpts);
+      let extractedFromCache = false;
+      try {
+        if (fs.existsSync(archivePath) && fs.statSync(archivePath).size > 1_000_000) {
+          await this.extractTarball(python, archivePath, tempUpstream);
+          extractedFromCache = true;
+        }
+      } catch {
+        await fsPromises.rm(archivePath, { force: true }).catch(() => undefined);
+        await fsPromises.rm(tempUpstream, rmOpts).catch(() => undefined);
+        extractedFromCache = false;
+      }
+      if (!extractedFromCache) {
+        await this.downloadTarball(archivePath);
+        await fsPromises.rm(tempUpstream, rmOpts);
+        await this.extractTarball(python, archivePath, tempUpstream);
+      }
 
-      await fsPromises.rm(targetUpstream, { recursive: true, force: true });
+      await fsPromises.rm(targetUpstream, rmOpts);
       await fsPromises.mkdir(path.dirname(targetUpstream), { recursive: true });
       try {
         await fsPromises.rename(tempUpstream, targetUpstream);
       } catch {
         await fsPromises.cp(tempUpstream, targetUpstream, { recursive: true });
-        await fsPromises.rm(tempUpstream, { recursive: true, force: true });
+        await fsPromises.rm(tempUpstream, rmOpts);
       }
 
       let activePython = python;
@@ -574,6 +603,21 @@ export class UmanitekBlackboxRuntime {
       this.installError = message;
       throw error instanceof Error ? error : new Error(message);
     }
+  }
+
+  public async ensureManifest(pythonBin: string, upstreamDir: string): Promise<void> {
+    const manifestPath = this.getPaths().manifestPath;
+    if (!manifestPath || !this.managedUpstreamDir) return;
+    if (fs.existsSync(manifestPath)) return;
+    if (path.resolve(upstreamDir) !== path.resolve(this.managedUpstreamDir)) return;
+    const manifest: BlackboxManifest = {
+      version: UMANITEK_BLACKBOX_VERSION,
+      commit: UMANITEK_BLACKBOX_COMMIT,
+      installedAt: new Date().toISOString(),
+      pythonBin,
+      upstreamDir: path.resolve(upstreamDir),
+    };
+    await this.writeManifestAtomic(manifestPath, manifest);
   }
 
   private async writeManifestAtomic(manifestPath: string, manifest: BlackboxManifest): Promise<void> {
@@ -636,7 +680,15 @@ export class UmanitekBlackboxRuntime {
       chunks.push(chunk);
     }
 
-    await fsPromises.writeFile(dest, Buffer.concat(chunks, total));
+    const tmpDest = `${dest}.part`;
+    try {
+      await fsPromises.mkdir(path.dirname(dest), { recursive: true });
+      await fsPromises.writeFile(tmpDest, Buffer.concat(chunks, total));
+      await fsPromises.rename(tmpDest, dest);
+    } catch (error) {
+      await fsPromises.rm(tmpDest, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   private async extractTarball(python: PythonResolution, archivePath: string, destDir: string): Promise<void> {
@@ -682,7 +734,7 @@ export class UmanitekBlackboxRuntime {
       hermesHome: paths.hermesHome,
       blackboxHome: paths.blackboxHome,
       upstreamDir,
-    }, 15000);
+    }, 45000);
   }
 
   private async runShimRequest(

@@ -600,17 +600,40 @@ export function SecurityGuardCard({
                 </p>
               )}
             </div>
-            <button
-              type="button"
-              disabled={syncing || !uma.umanitekRuntimeReady}
-              onClick={() => void handleSyncRuleset()}
-              title="Pull the latest threat graph ruleset from the local DKG node into Umanitek Blackbox"
-              className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-[10px] font-bold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
-              <span>{syncing ? 'Syncing…' : 'Sync Threat Graph'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!uma.umanitekRuntimeReady && (
+                <button
+                  type="button"
+                  disabled={installInProgress}
+                  onClick={() => void handleInstallRuntime()}
+                  title="Reinstall the pinned Umanitek Agent Blackbox runtime"
+                  className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-amber-500/15 px-2.5 py-1.5 text-[10px] font-bold text-amber-300 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {installInProgress ? (
+                    <RefreshCw size={11} className="animate-spin" />
+                  ) : (
+                    <Download size={11} />
+                  )}
+                  <span>{installInProgress ? 'Reinstalling…' : 'Reinstall'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={syncing || !uma.umanitekRuntimeReady}
+                onClick={() => void handleSyncRuleset()}
+                title="Pull the latest threat graph ruleset from the local DKG node into Umanitek Blackbox"
+                className="font-mono-axiom inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-[10px] font-bold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
+                <span>{syncing ? 'Syncing…' : 'Sync Threat Graph'}</span>
+              </button>
+            </div>
           </div>
+          {!uma.umanitekRuntimeReady && (installErrorText || status?.lastError) && (
+            <p className="font-mono-axiom mt-1.5 min-w-0 break-words rounded-lg border border-rose-400/30 bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+              {installErrorText ?? status?.lastError}
+            </p>
+          )}
           {syncMessage && (
             <p className="font-mono-axiom mt-1.5 min-w-0 break-words rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 text-[10px] text-emerald-300">
               {syncMessage}

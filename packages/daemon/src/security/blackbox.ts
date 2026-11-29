@@ -570,7 +570,7 @@ interface GuardHealth {
 
 export class BlackboxGuard {
   private static readonly DEFAULT_REQUEST_TIMEOUT_MS = 8000;
-  private static readonly DEFAULT_HANDSHAKE_TIMEOUT_MS = 15000;
+  private static readonly DEFAULT_HANDSHAKE_TIMEOUT_MS = 30000;
 
   private readonly options: BlackboxGuardOptions;
   private readonly runtime: UmanitekBlackboxRuntime;
@@ -1188,6 +1188,9 @@ export class BlackboxGuard {
     const data = res.data;
     this.shimReady = true;
     this.lastError = undefined;
+    if (target.upstreamDir) {
+      void this.runtime.ensureManifest(target.pythonCmd, target.upstreamDir).catch(() => undefined);
+    }
     if (typeof data.version === 'string' && data.version.trim()) {
       this.shimVersion = data.version.trim();
     }
