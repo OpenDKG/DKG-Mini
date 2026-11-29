@@ -69,6 +69,7 @@ interface SpeechRecognitionInstanceLike {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstanceLike;
@@ -204,6 +205,7 @@ export function MagicInput({
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const ignoreVoiceResultsRef = useRef(false);
   const pttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pttHeldRef = useRef(false);
   const suppressNextClickRef = useRef(false);
@@ -232,12 +234,23 @@ export function MagicInput({
   useEffect(() => {
     return () => {
       if (pttTimerRef.current) clearTimeout(pttTimerRef.current);
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Ignore
+      ignoreVoiceResultsRef.current = true;
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          if (rec.abort) rec.abort();
+          else rec.stop();
+        } catch {
+          // Ignore
+        }
       }
+      onVoiceActiveChange(false);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const placeholderByMode: Record<WorkspaceMode, string> = {
@@ -336,13 +349,23 @@ export function MagicInput({
     }
   };
 
-  const stopVoice = () => {
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // Ignore
-    }
+  const stopVoice = (useAbort = false) => {
+    const rec = recognitionRef.current;
     recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        if (useAbort && rec.abort) {
+          rec.abort();
+        } else {
+          rec.stop();
+        }
+      } catch {
+        // Ignore
+      }
+    }
     setVoiceActive(false);
     onVoiceActiveChange(false);
   };
@@ -355,6 +378,11 @@ export function MagicInput({
       return;
     }
 
+    if (recognitionRef.current) {
+      stopVoice(true);
+    }
+
+    ignoreVoiceResultsRef.current = false;
     setVoiceNotice(null);
     const rec = new Ctor();
     rec.continuous = true;
@@ -363,6 +391,7 @@ export function MagicInput({
     const baseText = text.trim();
 
     rec.onresult = (event) => {
+      if (recognitionRef.current !== rec || ignoreVoiceResultsRef.current) return;
       let combined = '';
       for (let i = 0; i < event.results.length; i += 1) {
         const res = event.results[i];
@@ -376,18 +405,20 @@ export function MagicInput({
     };
 
     rec.onerror = (event) => {
+      if (recognitionRef.current !== rec) return;
       setVoiceNotice(
         event.error === 'not-allowed'
           ? 'Microphone permission denied.'
           : `Voice error: ${event.error ?? 'unavailable'}`,
       );
-      stopVoice();
+      stopVoice(true);
     };
 
     rec.onend = () => {
+      if (recognitionRef.current !== rec) return;
+      recognitionRef.current = null;
       setVoiceActive(false);
       onVoiceActiveChange(false);
-      recognitionRef.current = null;
     };
 
     try {
@@ -397,7 +428,7 @@ export function MagicInput({
       onVoiceActiveChange(true);
     } catch {
       setVoiceNotice('Could not start SpeechRecognition.');
-      stopVoice();
+      stopVoice(true);
     }
   };
 
@@ -420,6 +451,8 @@ export function MagicInput({
     if (isComposerSendBlocked(sendBlockedHint, microToolResult)) return;
 
     if (microToolResult?.kind === 'command') {
+      ignoreVoiceResultsRef.current = true;
+      if (voiceActive || recognitionRef.current) stopVoice(true);
       setText('');
       onTypingChange(false);
       await onExecuteMicroCommand(microToolResult);
@@ -435,7 +468,8 @@ export function MagicInput({
 
     // The text stays here. It is cleared when the save is confirmed (#137, #99).
     onTypingChange(false);
-    if (voiceActive) stopVoice();
+    ignoreVoiceResultsRef.current = true;
+    if (voiceActive || recognitionRef.current) stopVoice(true);
     await onSubmit(trimmed);
     if (microToolResult) {
       speakIfEnabled(`${microToolResult.title}: ${microToolResult.value}`);
@@ -804,7 +838,7 @@ export function MagicInput({
             </div>
             <button
               type="button"
-              onClick={stopVoice}
+              onClick={() => stopVoice(false)}
               className="font-mono-axiom cursor-pointer text-[10px] font-semibold text-white hover:underline"
             >
               Stop
@@ -963,6 +997,7 @@ export function MagicInput({
           style={{ color: focused || text || voiceActive ? modeTheme.accentHex : '#64748b' }}
         />
         <textarea
+          data-composer="true"
           rows={2}
           value={text}
           // Locked only while saving, so the saved text and the box cannot drift apart.

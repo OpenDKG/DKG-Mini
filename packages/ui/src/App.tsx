@@ -349,6 +349,7 @@ export function App() {
   const panelRef = useRef<HTMLElement | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
   const expandedViaHoverRef = useRef(false);
+  const pointerEnteredPanelRef = useRef(false);
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -402,15 +403,42 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Read by the WebSocket handler without re-subscribing when they change.
+  // Read by WebSocket & long-lived handlers without re-subscribing or chaining render scopes (#59, #223).
   const selfActorIdRef = useRef(selfIdentity.actorId);
   selfActorIdRef.current = selfIdentity.actorId;
   const windowModeRef = useRef(windowMode);
   windowModeRef.current = windowMode;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const isCollapsingRef = useRef(isCollapsing);
+  isCollapsingRef.current = isCollapsing;
+  const capturePillModeRef = useRef(capturePillMode);
+  capturePillModeRef.current = capturePillMode;
+  const daemonOnlineRef = useRef(daemonOnline);
+  daemonOnlineRef.current = daemonOnline;
   const ownSentTitlesRef = useRef(new Map<string, string>());
   const nativeNotifiedRef = useRef(new Map<string, true>());
   const isFullScreenMobile = isMobileViewport && !isTauriRuntime();
+  const isFullScreenMobileRef = useRef(isFullScreenMobile);
+  isFullScreenMobileRef.current = isFullScreenMobile;
   const focusDnd = customization.focusDndMode;
+  const focusDndRef = useRef(focusDnd);
+  focusDndRef.current = focusDnd;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const voiceTtsEnabledRef = useRef(Boolean(customization.voiceTtsEnabled));
+  voiceTtsEnabledRef.current = Boolean(customization.voiceTtsEnabled);
+  const hoverCollapseDelayRef = useRef(customization.hoverCollapseDelayMs ?? 420);
+  hoverCollapseDelayRef.current = customization.hoverCollapseDelayMs ?? 420;
+  const canHoverCollapseRef = useRef(false);
+
+  const focusComposerSoon = useCallback(() => {
+    if (typeof document === 'undefined' || typeof requestAnimationFrame !== 'function') return;
+    requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>('[data-composer="true"], textarea');
+      el?.focus();
+    });
+  }, []);
 
   const showBanner = useCallback(
     (msg: string, tone: 'default' | 'warning' = 'default') => {
@@ -437,17 +465,18 @@ export function App() {
     saveUiCustomization(next);
   }, []);
 
-  const playChimeIfAllowed = useCallback(
-    (fn: () => void) => {
-      if (!focusDnd && !muted) fn();
-    },
-    [focusDnd, muted],
-  );
+  const playChimeIfAllowed = useCallback((fn: () => void) => {
+    if (!focusDndRef.current && !mutedRef.current) fn();
+  }, []);
 
   const triggerReminderAlarm = useCallback(
     (item: WorkspaceItem) => {
       if (triggeredReminderIdsRef.current.has(item.id)) return;
       triggeredReminderIdsRef.current.add(item.id);
+      if (triggeredReminderIdsRef.current.size > 500) {
+        const oldest = triggeredReminderIdsRef.current.values().next().value;
+        if (oldest) triggeredReminderIdsRef.current.delete(oldest);
+      }
 
       setActiveAlerts((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
       flashMood('alert', 0);
@@ -461,13 +490,24 @@ export function App() {
           ? `${item.body} (${dueStr})`
           : `Scheduled for ${dueStr}`;
 
-      setActiveMode('reminder');
-      setWindowMode('expanded');
+      // Never switch away from the active mode while the user is typing or has draft text (#146).
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const composerFocused = Boolean(
+        activeEl instanceof HTMLElement &&
+          activeEl.closest('[data-composer="true"], textarea, input[type="text"]'),
+      );
+      const hasDraft = readTextDraft(COMPOSER_TEXT_DRAFT).trim().length > 0;
+      if (!composerFocused && !hasDraft) {
+        setActiveMode('reminder');
+        expandedViaHoverRef.current = false;
+        pointerEnteredPanelRef.current = false;
+        setWindowMode('expanded');
+      }
       void notifyUser(`⏰ Reminder: ${item.title}`, detail);
 
       if (
-        customization.voiceTtsEnabled &&
-        !muted &&
+        voiceTtsEnabledRef.current &&
+        !mutedRef.current &&
         typeof window !== 'undefined' &&
         'speechSynthesis' in window
       ) {
@@ -481,7 +521,7 @@ export function App() {
         }
       }
     },
-    [customization.voiceTtsEnabled, flashMood, muted],
+    [flashMood],
   );
 
   useEffect(() => {
@@ -669,9 +709,14 @@ export function App() {
       setWindowMode((prev) => {
         const next = prev === 'expanded' ? lastNonExpandedModeRef.current : 'expanded';
         if (next === 'expanded') {
+          expandedViaHoverRef.current = false;
+          pointerEnteredPanelRef.current = false;
           setIsCollapsing(false);
           playChimeIfAllowed(playOpenChime);
+          focusComposerSoon();
         } else {
+          expandedViaHoverRef.current = false;
+          pointerEnteredPanelRef.current = false;
           setWindowMenuOpen(false);
           setCaptureMenuOpen(false);
           setAnyPopoverOpen(false);
@@ -694,6 +739,14 @@ export function App() {
     });
 
     void listenTauriWindowModeChanged((mode) => {
+      if (mode === 'expanded') {
+        expandedViaHoverRef.current = false;
+        pointerEnteredPanelRef.current = false;
+        focusComposerSoon();
+      } else {
+        expandedViaHoverRef.current = false;
+        pointerEnteredPanelRef.current = false;
+      }
       setWindowMode(mode);
     }).then((fn) => {
       if (cancelled) fn();
@@ -710,6 +763,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        expandedViaHoverRef.current = false;
+        pointerEnteredPanelRef.current = false;
         setWindowMode('expanded');
         setPaletteOpen((p) => !p);
       } else if (e.key === 'Escape') {
@@ -729,7 +784,7 @@ export function App() {
       cleanupOpenCaptures();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [playChimeIfAllowed]);
+  }, [focusComposerSoon, playChimeIfAllowed, showBanner]);
 
   // Load initial daemon state
   const refreshAll = useCallback(async () => {
@@ -804,6 +859,7 @@ export function App() {
       setStagedAttachments(fetchedStaging);
       setClipboardHistory(fetchedClipboard.slice(0, 20));
       const normalizedLogs: Record<string, HandoffLogLine[]> = {};
+      const activeRunIds = new Set(fetchedHandoffs.runs.map((r) => r.runId));
       for (const [runId, lines] of Object.entries(fetchedHandoffs.logsByRun)) {
         normalizedLogs[runId] = lines.map((l) => ({
           runId: l.runId ?? runId,
@@ -813,7 +869,15 @@ export function App() {
           timestamp: l.timestamp,
         }));
       }
-      setLogsByRun((prev) => ({ ...normalizedLogs, ...prev }));
+      setLogsByRun((prev) => {
+        const next: Record<string, HandoffLogLine[]> = { ...normalizedLogs };
+        for (const [runId, lines] of Object.entries(prev)) {
+          if (activeRunIds.has(runId) && !(runId in next)) {
+            next[runId] = lines;
+          }
+        }
+        return next;
+      });
       setLoadState('ready');
     } catch {
       setDaemonOnline(false);
@@ -840,7 +904,7 @@ export function App() {
 
   const handleRepairServices = useCallback(
     async (target: 'all' | 'blackbox' | 'dkg' = 'all') => {
-      if (!daemonOnline) {
+      if (!daemonOnlineRef.current) {
         showBanner('Daemon offline - service repair requires the local daemon.', 'warning');
         return;
       }
@@ -881,12 +945,15 @@ export function App() {
         );
       }
     },
-    [daemonOnline, showBanner],
+    [showBanner],
   );
 
-  // Connect WebSocket for real-time daemon events
+  // Connect WebSocket for real-time daemon events (#59: deps must stay stable across Mute/DND/TTS toggles).
   useEffect(() => {
-    void refreshAll();
+    let initialRefreshDone = false;
+    void refreshAll().finally(() => {
+      initialRefreshDone = true;
+    });
 
     const disconnect = connectDaemonWs(
       (event) => {
@@ -902,6 +969,7 @@ export function App() {
             setItems((prev) => prev.map((i) => (i.id === event.item.id ? event.item : i)));
             break;
           case 'item_deleted':
+            triggeredReminderIdsRef.current.delete(event.itemId);
             setItems((prev) => prev.filter((i) => i.id !== event.itemId));
             break;
           case 'handoff_status':
@@ -909,7 +977,7 @@ export function App() {
             if (event.run.status === 'awaiting_approval') {
               flashMood('alert', 0);
               playChimeIfAllowed(playAlertChime);
-              if (!focusDnd) {
+              if (!focusDndRef.current) {
                 void notifyUser(
                   'Handoff Approval Needed',
                   `Agent ${event.run.targetHandle} paused for HITL confirmation.`,
@@ -953,7 +1021,7 @@ export function App() {
             }
             flashMood('happy', 2200);
             playChimeIfAllowed(playAlertChime);
-            if (!focusDnd) {
+            if (!focusDndRef.current) {
               rememberCapped(nativeNotifiedRef.current, event.item.id, true);
               void notifyUser(
                 `New ${event.item.mode} from ${event.item.senderHandle}`,
@@ -968,6 +1036,7 @@ export function App() {
             if (event.self) setSelfIdentity(event.self);
             break;
           case 'history_cleared':
+            triggeredReminderIdsRef.current.clear();
             void refreshAll();
             showBanner(`Cleared ${event.deletedCount} item(s)`);
             break;
@@ -986,7 +1055,7 @@ export function App() {
             const route = routePeek({
               ownEcho: isOwnSendEcho(event, ownSentTitlesRef.current),
               collapsedNativeWindow: isTauriRuntime() && windowModeRef.current !== 'expanded',
-              focusDnd,
+              focusDnd: focusDndRef.current,
               alreadyNotified: Boolean(
                 event.itemId && nativeNotifiedRef.current.has(event.itemId),
               ),
@@ -1008,7 +1077,7 @@ export function App() {
                 [toast, ...prev.filter((p) => p.id !== toast.id)].slice(0, 3),
               );
             }
-            if (!focusDnd) {
+            if (!focusDndRef.current) {
               playChimeIfAllowed(playAlertChime);
             }
             break;
@@ -1039,13 +1108,17 @@ export function App() {
       (connected) => {
         setDaemonOnline(connected);
         if (connected) {
+          if (!initialRefreshDone) {
+            initialRefreshDone = true;
+            return;
+          }
           void refreshAll();
         }
       },
     );
 
     return disconnect;
-  }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, focusDnd, showBanner, triggerReminderAlarm]);
+  }, [wsNonce, refreshAll, flashMood, playChimeIfAllowed, showBanner, triggerReminderAlarm]);
 
   // Client backup alarm (fires even offline or between WS polls): one timeout for the
   // next due reminder, re-checked when the window comes back (after sleep, for example).
@@ -1098,12 +1171,13 @@ export function App() {
     };
   }, []);
 
-  // Hover leave-intent auto-collapse guard
+  // Hover leave-intent auto-collapse guard (#192: require hover open or explicit pointer entry)
   const canHoverCollapse =
     customization.hoverExpandEnabled &&
     expanded &&
     !isCollapsing &&
     (!pinned || expandedViaHoverRef.current) &&
+    (expandedViaHoverRef.current || pointerEnteredPanelRef.current) &&
     !voiceActive &&
     !anyPopoverOpen &&
     !windowMenuOpen &&
@@ -1117,6 +1191,7 @@ export function App() {
     !aboutOpen &&
     !contextMenu.open &&
     !isFullScreenMobile;
+  canHoverCollapseRef.current = canHoverCollapse;
 
   const closeTransientMenus = useCallback(() => {
     setWindowMenuOpen(false);
@@ -1137,28 +1212,29 @@ export function App() {
     (targetMode: 'pill' | 'micro') => {
       if (
         recordingStartBusyRef.current ||
-        windowMode === 'capture_picker' ||
-        windowMode === 'capture_overlay'
+        windowModeRef.current === 'capture_picker' ||
+        windowModeRef.current === 'capture_overlay'
       ) {
         return;
       }
       // Leaving the screenshot pill restores the regular pill; an active recording pill stays.
-      if (targetMode === 'pill' && capturePillMode === 'screenshot') {
+      if (targetMode === 'pill' && capturePillModeRef.current === 'screenshot') {
         setCapturePillMode('idle');
         if (isTauriRuntime()) void setTauriPillSize(76, 128);
       }
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = false;
+      pointerEnteredPanelRef.current = false;
       closeTransientMenus();
       // Drafts are persisted synchronously, so dropping focus is safe.
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-      if (!expanded || isFullScreenMobile) {
+      if (!expandedRef.current || isFullScreenMobileRef.current) {
         setIsCollapsing(false);
         setWindowMode(targetMode);
         playChimeIfAllowed(playCloseChime);
         return;
       }
-      if (isCollapsing) return;
+      if (isCollapsingRef.current) return;
       if (collapseAnimTimerRef.current) {
         clearTimeout(collapseAnimTimerRef.current);
       }
@@ -1175,16 +1251,7 @@ export function App() {
         collapseAnimTimerRef.current = null;
       }, 175);
     },
-    [
-      capturePillMode,
-      clearLeaveCollapseTimer,
-      closeTransientMenus,
-      expanded,
-      isCollapsing,
-      isFullScreenMobile,
-      playChimeIfAllowed,
-      windowMode,
-    ],
+    [clearLeaveCollapseTimer, closeTransientMenus, playChimeIfAllowed],
   );
 
   const collapseFromHover = useCallback(() => {
@@ -1192,9 +1259,9 @@ export function App() {
   }, [beginCollapse]);
 
   const scheduleLeaveCollapse = useCallback(() => {
-    if (!canHoverCollapse) return;
+    if (!canHoverCollapseRef.current) return;
     clearLeaveCollapseTimer();
-    const delay = customization.hoverCollapseDelayMs ?? 420;
+    const delay = hoverCollapseDelayRef.current;
     const fire = () => {
       const sinceKey = Date.now() - lastKeystrokeAtRef.current;
       if (sinceKey < 1200) {
@@ -1205,7 +1272,7 @@ export function App() {
       collapseFromHover();
     };
     leaveCollapseTimerRef.current = setTimeout(fire, delay);
-  }, [canHoverCollapse, clearLeaveCollapseTimer, collapseFromHover, customization.hoverCollapseDelayMs]);
+  }, [clearLeaveCollapseTimer, collapseFromHover]);
 
   useEffect(() => {
     if (!canHoverCollapse || !documentVisible) {
@@ -1299,13 +1366,14 @@ export function App() {
     scheduleLeaveCollapse,
   ]);
 
-  const handlePanelMouseEnter = () => {
+  const handlePanelMouseEnter = useCallback(() => {
+    pointerEnteredPanelRef.current = true;
     clearLeaveCollapseTimer();
-  };
+  }, [clearLeaveCollapseTimer]);
 
-  const handlePanelMouseLeave = () => {
+  const handlePanelMouseLeave = useCallback(() => {
     scheduleLeaveCollapse();
-  };
+  }, [scheduleLeaveCollapse]);
 
   // Mode counts, running status & reactive CSS variables
   const counts = useMemo(() => {
@@ -1358,10 +1426,12 @@ export function App() {
       setIsCollapsing(false);
       clearLeaveCollapseTimer();
       expandedViaHoverRef.current = Boolean(viaHover);
+      pointerEnteredPanelRef.current = Boolean(viaHover);
       setWindowMode('expanded');
       playChimeIfAllowed(playOpenChime);
+      if (!viaHover) focusComposerSoon();
     },
-    [clearLeaveCollapseTimer, playChimeIfAllowed],
+    [clearLeaveCollapseTimer, focusComposerSoon, playChimeIfAllowed],
   );
 
   const collapseToPill = useCallback(() => {
@@ -1384,6 +1454,7 @@ export function App() {
     setIsCollapsing(false);
     clearLeaveCollapseTimer();
     expandedViaHoverRef.current = false;
+    pointerEnteredPanelRef.current = false;
     closeTransientMenus();
     if (isTauriRuntime()) {
       void hideTauriToTray();
@@ -1396,6 +1467,7 @@ export function App() {
 
   const handleTogglePin = useCallback(() => {
     expandedViaHoverRef.current = false;
+    pointerEnteredPanelRef.current = false;
     setPinned((prev) => {
       const next = !prev;
       window.localStorage.setItem(PINNED_STORAGE_KEY, String(next));
@@ -1443,7 +1515,7 @@ export function App() {
   const saveScreenshotBlob = useCallback(
     async (blob: Blob): Promise<void> => {
       const name = `dkg-screenshot-${captureFileStamp()}.png`;
-      if (daemonOnline) {
+      if (daemonOnlineRef.current) {
         const res = await uploadCaptureBlob(blob, {
           name,
           kind: 'screenshot',
@@ -1461,27 +1533,24 @@ export function App() {
       downloadBlob(blob, name);
       showBanner('Screenshot downloaded.');
     },
-    [daemonOnline, showBanner],
+    [showBanner],
   );
 
   // The shell already wrote the file into the shared Captures folder; the daemon
   // only adds a Drop Shelf entry that points at it (no second copy, #60).
-  const registerNativeScreenshot = useCallback(
-    (fileName: string) => {
-      if (!daemonOnline) return;
-      void registerNativeCapture(fileName, true)
-        .then((res) => {
-          const att = res.attachment;
-          if (att) setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
-        })
-        .catch(() => {});
-    },
-    [daemonOnline],
-  );
+  const registerNativeScreenshot = useCallback((fileName: string) => {
+    if (!daemonOnlineRef.current) return;
+    void registerNativeCapture(fileName, true)
+      .then((res) => {
+        const att = res.attachment;
+        if (att) setStagedAttachments((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+      })
+      .catch(() => {});
+  }, []);
 
   const handleCaptureFullScreen = useCallback(async () => {
     try {
-      if (windowMode === 'capture_overlay') {
+      if (windowModeRef.current === 'capture_overlay') {
         const restoreMode =
           preOverlayModeRef.current === 'capture_overlay' ? 'expanded' : preOverlayModeRef.current;
         setWindowMode(restoreMode);
@@ -1509,14 +1578,7 @@ export function App() {
     } catch (err) {
       showBanner(err instanceof Error ? err.message : 'Screenshot failed');
     }
-  }, [
-    flashMood,
-    playChimeIfAllowed,
-    registerNativeScreenshot,
-    saveScreenshotBlob,
-    showBanner,
-    windowMode,
-  ]);
+  }, [flashMood, playChimeIfAllowed, registerNativeScreenshot, saveScreenshotBlob, showBanner]);
 
   const restoreRecordingPrevMode = useCallback(async () => {
     if (skipRecordingRestoreRef.current) {
@@ -2683,7 +2745,7 @@ export function App() {
     });
   }, [daemonOnline, waitingKey, queuedSyncCount]);
 
-  const handleContextMenu = (e: MouseEvent) => {
+  const handleContextMenu = useCallback((e: MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const rawTarget = e.target as HTMLElement | null;
@@ -2717,7 +2779,7 @@ export function App() {
       selectionStart,
       selectionEnd,
     });
-  };
+  }, []);
 
   const handleHeaderDragPointerDown = (e: PointerEvent<HTMLElement>) => {
     if (e.button !== 0 || isFullScreenMobile) return;
@@ -2848,6 +2910,8 @@ export function App() {
             tabsAtTop={!isFullScreenMobile}
             customization={customization}
             onFocusItem={(n) => {
+              expandedViaHoverRef.current = false;
+              pointerEnteredPanelRef.current = false;
               setActiveMode(n.mode);
               if (n.itemId) setFocusedItemId(n.itemId);
               setWindowMode('expanded');
@@ -3538,6 +3602,18 @@ export function App() {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
+                          {activeMode !== 'reminder' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveMode('reminder');
+                                setFocusedItemId(activeAlerts[0].id);
+                              }}
+                              className="cursor-pointer rounded-lg bg-black/40 px-2 py-1 text-[10px] font-semibold text-amber-100 hover:bg-black/60"
+                            >
+                              Open
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleSnoozeAlert(activeAlerts[0].id, 5)}
