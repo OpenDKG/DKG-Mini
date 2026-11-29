@@ -28,7 +28,7 @@ describe('#6 a stale connection file is not trusted', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkgm-sec06c-'));
     dirs.push(dir);
     const file = path.join(dir, 'connection.json');
-    const env = { DKG_MINI_CONNECTION_FILE: file, HOME: dir, XDG_DATA_HOME: dir };
+    const env = { DKG_MINI_CONNECTION_FILE: file, HOME: dir, XDG_DATA_HOME: dir, LOCALAPPDATA: dir, USERPROFILE: dir };
 
     const gone = startProcess('/opt/dkg/daemon/dist/index.js');
     const gonePid = gone.pid!;
