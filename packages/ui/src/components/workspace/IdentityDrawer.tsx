@@ -1667,7 +1667,7 @@ export function IdentityDrawer({
           <div className="mt-2 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.08] bg-[#111216] p-1">
             {(
               [
-                { id: 'email', label: 'By Email' },
+                { id: 'email', label: 'Local Placeholder' },
                 { id: 'handle', label: 'By @handle' },
                 { id: 'card', label: 'Invite Card / DKG ID' },
               ] as const
@@ -1688,11 +1688,15 @@ export function IdentityDrawer({
 
           {addMode === 'email' && (
             <div className="mt-2 space-y-1.5">
+              <p className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200">
+                Local placeholder only — no invite email is sent and no remote DKG ID is looked up.
+                Ask your friend for their Invite Card or DKG ID for encrypted messaging.
+              </p>
               <input
                 type="email"
                 value={friendEmail}
                 onChange={(e) => setFriendEmail(e.target.value)}
-                placeholder="friend@example.com"
+                placeholder="friend@example.com (label only)"
                 className="w-full rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
                 style={{ border: '1px solid rgba(255, 255, 255, 0.08)' }}
               />
@@ -1721,7 +1725,7 @@ export function IdentityDrawer({
                 className="inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-xl bg-white py-1.5 text-[11px] font-bold text-slate-950 hover:bg-slate-100 disabled:cursor-not-allowed disabled:bg-white/25 disabled:text-slate-400"
               >
                 <UserPlus size={12} />
-                <span>Add Friend by Email</span>
+                <span>Add Local Placeholder</span>
               </button>
             </div>
           )}
@@ -1865,6 +1869,14 @@ export function IdentityDrawer({
                         {c.handle}
                       </span>
                       {c.emailVerified && <Check size={11} className="shrink-0 text-emerald-400" />}
+                      {c.kind === 'human' && !c.swmPublicKey && !c.dkgPeerId && (
+                        <span
+                          title="Local placeholder contact — import their Invite Card for encrypted messaging"
+                          className="font-mono-axiom shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300"
+                        >
+                          Placeholder
+                        </span>
+                      )}
                       {c.blocked && (
                         <span className="font-mono-axiom inline-flex shrink-0 items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-300">
                           <Ban size={9} />

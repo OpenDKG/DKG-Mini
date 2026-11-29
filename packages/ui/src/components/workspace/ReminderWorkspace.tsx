@@ -60,6 +60,7 @@ interface ReminderWorkspaceProps {
     target?: TeamRecipientPickerValue,
   ) => Promise<void>;
   onSendReminder?: (itemId: string, target: TeamRecipientPickerValue) => Promise<void>;
+  onUpdateDueAt?: (itemId: string, dueAtIso: string) => Promise<void>;
   onToggleDone: (item: WorkspaceItem) => Promise<void>;
   onReorderItems?: (mode: WorkspaceMode, orderedIds: string[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -114,6 +115,7 @@ export function ReminderWorkspace({
   onCreateReminder,
   onRetrySync,
   onSendReminder,
+  onUpdateDueAt,
   onToggleDone,
   onReorderItems,
   onDelete,
@@ -134,6 +136,9 @@ export function ReminderWorkspace({
   });
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [editingDueId, setEditingDueId] = useState<string | null>(null);
+  const [draftDueLocal, setDraftDueLocal] = useState('');
+  const [savingDueId, setSavingDueId] = useState<string | null>(null);
   const [sendMenuItemId, setSendMenuItemId] = useState<string | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [sentItemId, setSentItemId] = useState<string | null>(null);
@@ -509,7 +514,10 @@ export function ReminderWorkspace({
           {sorted.map((item) => {
             const done = item.status === 'done';
             const dueDate = item.dueAt ? new Date(item.dueAt) : null;
-            const overdue = Boolean(!done && dueDate && dueDate.getTime() <= nowMs);
+            const dueValid = Boolean(dueDate && !Number.isNaN(dueDate.getTime()));
+            const dueUnreadable = Boolean(item.dueAt && !dueValid);
+            const overdue = Boolean(!done && dueValid && dueDate!.getTime() <= nowMs);
+            const isEditingDue = editingDueId === item.id;
             const isExpanded = Boolean(expandedIds[item.id]);
             const isMenuOpen = sendMenuItemId === item.id;
             const justSent = sentItemId === item.id;
@@ -611,7 +619,7 @@ export function ReminderWorkspace({
                           {item.title}
                         </p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                          {dueDate && (
+                          {dueValid && dueDate && (
                             <span className="inline-flex items-center gap-1">
                               <Clock
                                 size={10}
@@ -629,6 +637,14 @@ export function ReminderWorkspace({
                                 })}
                                 {!done ? ` · ${formatCountdown(dueDate.getTime(), nowMs)}` : ''}
                               </span>
+                            </span>
+                          )}
+                          {dueUnreadable && (
+                            <span
+                              title={`Stored value: ${item.dueAt}`}
+                              className="font-mono-axiom inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200"
+                            >
+                              Time not understood — set it again
                             </span>
                           )}
                           {item.visibility !== 'private' && (
@@ -657,6 +673,20 @@ export function ReminderWorkspace({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-0.5">
+                      {dueUnreadable && onUpdateDueAt && (
+                        <button
+                          type="button"
+                          onPointerDown={() => setDragDisabled(true)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDraftDueLocal(toLocalDatetimeInputValue(getQuickDate('5m')));
+                            setEditingDueId((cur) => (cur === item.id ? null : item.id));
+                          }}
+                          className="cursor-pointer rounded-lg border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/30"
+                        >
+                          Set time
+                        </button>
+                      )}
                       <button
                         type="button"
                         ref={isMenuOpen ? sendAnchorRef : undefined}
@@ -709,6 +739,46 @@ export function ReminderWorkspace({
                     </div>
                   </div>
 
+                  {isEditingDue && onUpdateDueAt && (
+                    <div
+                      className="mt-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-400/35 bg-black/25 p-2"
+                      onPointerDown={() => setDragDisabled(true)}
+                    >
+                      <input
+                        type="datetime-local"
+                        aria-label="Set reminder time"
+                        value={draftDueLocal}
+                        onChange={(e) => setDraftDueLocal(e.target.value)}
+                        className="font-mono-axiom min-w-0 flex-1 rounded-lg border border-white/15 bg-[#111216] px-2 py-1 text-[11px] text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingDueId === item.id || !draftDueLocal}
+                        onClick={async () => {
+                          const parsed = new Date(draftDueLocal);
+                          if (Number.isNaN(parsed.getTime())) return;
+                          setSavingDueId(item.id);
+                          try {
+                            await onUpdateDueAt(item.id, parsed.toISOString());
+                            setEditingDueId(null);
+                          } finally {
+                            setSavingDueId(null);
+                          }
+                        }}
+                        className="cursor-pointer rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                      >
+                        {savingDueId === item.id ? 'Saving…' : 'Save'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDueId(null)}
+                        className="cursor-pointer rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold text-slate-200 hover:bg-white/20"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+
                   {/* Expanded Reminder Details */}
                   <AnimatePresence initial={false}>
                     {isExpanded && (
@@ -731,9 +801,14 @@ export function ReminderWorkspace({
                                 {done ? 'Done' : overdue ? 'Overdue' : 'Scheduled'}
                               </strong>
                             </span>
-                            {dueDate && (
+                            {dueValid && dueDate && (
                               <span className="font-mono-axiom">
                                 Due: {dueDate.toLocaleString()}
+                              </span>
+                            )}
+                            {dueUnreadable && (
+                              <span className="font-mono-axiom text-amber-200">
+                                Unreadable time: {item.dueAt}
                               </span>
                             )}
                           </div>

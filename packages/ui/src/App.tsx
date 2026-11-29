@@ -2549,6 +2549,17 @@ export function App() {
     }
   };
 
+  const handleUpdateReminderDueAt = async (itemId: string, dueAtIso: string) => {
+    try {
+      const updated = await daemonApi.updateItem(itemId, { dueAt: dueAtIso });
+      setItems((prev) => prev.map((i) => (i.id === itemId ? updated : i)));
+      showBanner('Reminder time updated');
+    } catch (err) {
+      reportFailure('Reminder time not saved', err);
+      throw err;
+    }
+  };
+
   const handleAckInbox = async (itemId: string) => {
     try {
       await daemonApi.ackInboxItem(itemId, { actorId: selfIdentity.actorId, status: 'done' });
@@ -3756,6 +3767,7 @@ export function App() {
                           daemonOnline={daemonOnline}
                           onCreateReminder={handleCreateReminder}
                           onSendReminder={handleSendReminder}
+                          onUpdateDueAt={handleUpdateReminderDueAt}
                           onReorderItems={handleReorderItems}
                           onToggleDone={handleToggleReminderDone}
                           onDelete={handleDeleteItem}
