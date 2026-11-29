@@ -354,6 +354,8 @@ export function App() {
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
   const lastNonExpandedModeRef = useRef<'pill' | 'micro'>('pill');
+  const pinnedRef = useRef(pinned);
+  pinnedRef.current = pinned;
   const expandedViaHoverRef = useRef(false);
   const pointerEnteredPanelRef = useRef(false);
   const preOverlayModeRef = useRef<WindowDisplayMode>('expanded');
@@ -1476,11 +1478,16 @@ export function App() {
   }, [clearLeaveCollapseTimer, closeTransientMenus, showBanner]);
 
   const handleTogglePin = useCallback(() => {
-    expandedViaHoverRef.current = false;
-    pointerEnteredPanelRef.current = false;
     setPinned((prev) => {
       const next = !prev;
       window.localStorage.setItem(PINNED_STORAGE_KEY, String(next));
+      if (next) {
+        expandedViaHoverRef.current = false;
+        pointerEnteredPanelRef.current = false;
+      } else if (expandedRef.current) {
+        expandedViaHoverRef.current = true;
+        pointerEnteredPanelRef.current = true;
+      }
       return next;
     });
   }, []);
@@ -1607,15 +1614,20 @@ export function App() {
       return;
     }
     const rawPrev = recordingPrevModeRef.current;
-    const target: WindowDisplayMode =
-      rawPrev === 'capture_picker' || rawPrev === 'capture_overlay' ? 'expanded' : rawPrev;
-    if (target === 'pill') {
+    const target: WindowDisplayMode = !pinnedRef.current
+      ? lastNonExpandedModeRef.current
+      : rawPrev === 'capture_picker' || rawPrev === 'capture_overlay'
+        ? 'expanded'
+        : rawPrev;
+    if (target === 'pill' || target === 'micro') {
+      expandedViaHoverRef.current = false;
+      pointerEnteredPanelRef.current = false;
       if (isTauriRuntime()) {
-        lastTauriWindowModeRef.current = 'pill';
-        await setTauriWindowMode('pill', dockSide);
+        lastTauriWindowModeRef.current = target;
+        await setTauriWindowMode(target, dockSide);
         await setTauriPillSize(76, 128);
       }
-      setWindowMode('pill');
+      setWindowMode(target);
       return;
     }
     if (isTauriRuntime()) {
@@ -1780,19 +1792,25 @@ export function App() {
 
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: 30, max: 30 } },
+          video: {
+            width: { ideal: 1920, max: 3840 },
+            height: { ideal: 1080, max: 2160 },
+            frameRate: { ideal: 30, max: 30 },
+          },
           audio: captureIncludeAudio,
         });
       } catch (firstErr) {
-        const shouldRetryWithoutAudio =
-          captureIncludeAudio &&
+        const shouldRetryFallback =
+          captureIncludeAudio ||
           (firstErr instanceof DOMException
             ? firstErr.name !== 'NotAllowedError' && firstErr.name !== 'AbortError'
             : true);
-        if (!shouldRetryWithoutAudio) throw firstErr;
-        // System/tab audio often throws NotSupportedError/OverconstrainedError when sharing a single window.
+        if (!shouldRetryFallback) throw firstErr;
+        // System/tab audio or strict resolution hints can fail on certain sources; retry minimal constraints.
         stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-        showBanner('Recording video (system audio unavailable for selected source).');
+        if (captureIncludeAudio) {
+          showBanner('Recording video (system audio unavailable for selected source).');
+        }
       }
 
       if (!stream) throw new Error('Screen recording stream unavailable.');
@@ -1814,8 +1832,8 @@ export function App() {
       const chosenMimeType =
         preferredTypes.find((t) => t === '' || MediaRecorder.isTypeSupported(t)) ?? '';
       const recorderOptions: MediaRecorderOptions = chosenMimeType
-        ? { mimeType: chosenMimeType, videoBitsPerSecond: 2_500_000 }
-        : { videoBitsPerSecond: 2_500_000 };
+        ? { mimeType: chosenMimeType, videoBitsPerSecond: 8_000_000 }
+        : { videoBitsPerSecond: 8_000_000 };
 
       const recorder = new MediaRecorder(activeStream, recorderOptions);
       const finalMimeType = recorder.mimeType || chosenMimeType || 'video/webm';
