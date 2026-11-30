@@ -10,6 +10,7 @@ import {
   ClipboardEntrySchema,
   GroupJoinRequestSchema,
   GroupMessageSchema,
+  GroupReportReasonSchema,
   HandoffRunSchema,
   ItemStatusSchema,
   RecipientRefSchema,
@@ -696,6 +697,8 @@ export const CreateGroupRequestSchema = z.object({
   requireJoinApproval: z.boolean().optional(),
   allowAgentDiscussion: z.boolean().optional(),
   maxAgentTurns: z.number().int().min(1).max(6).optional(),
+  slowModeSeconds: z.number().int().min(0).max(300).optional(),
+  maxMembers: z.number().int().min(2).max(500).optional(),
   memberActorIds: z.array(z.string().min(1)).max(64).optional(),
 });
 export type CreateGroupRequest = z.infer<typeof CreateGroupRequestSchema>;
@@ -707,6 +710,8 @@ export const UpdateGroupRequestSchema = z.object({
   requireJoinApproval: z.boolean().optional(),
   allowAgentDiscussion: z.boolean().optional(),
   maxAgentTurns: z.number().int().min(1).max(6).optional(),
+  slowModeSeconds: z.number().int().min(0).max(300).optional(),
+  maxMembers: z.number().int().min(2).max(500).optional(),
 });
 export type UpdateGroupRequest = z.infer<typeof UpdateGroupRequestSchema>;
 
@@ -759,6 +764,20 @@ export const GroupDiscussRequestSchema = z.object({
   maxTurns: z.number().int().min(1).max(6).optional(),
 });
 export type GroupDiscussRequest = z.infer<typeof GroupDiscussRequestSchema>;
+
+export const CreateGroupReportRequestSchema = z.object({
+  messageId: z.string().min(1).optional(),
+  targetActorId: z.string().min(1).optional(),
+  reason: GroupReportReasonSchema,
+  details: z.string().trim().max(500).optional(),
+});
+export type CreateGroupReportRequest = z.infer<typeof CreateGroupReportRequestSchema>;
+
+export const ResolveGroupReportRequestSchema = z.object({
+  action: z.enum(['dismiss', 'delete_message', 'mute', 'ban']),
+  note: z.string().trim().max(240).optional(),
+});
+export type ResolveGroupReportRequest = z.infer<typeof ResolveGroupReportRequestSchema>;
 
 export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('bot_mood'), mood: BotMoodSchema, reason: z.string().optional() }),

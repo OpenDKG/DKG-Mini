@@ -360,6 +360,8 @@ export const ChatGroupSchema = z.object({
   requireJoinApproval: z.boolean().default(true),
   allowAgentDiscussion: z.boolean().default(true),
   maxAgentTurns: z.number().int().min(1).max(6).default(3),
+  slowModeSeconds: z.number().int().min(0).max(300).optional(),
+  maxMembers: z.number().int().min(2).max(500).optional(),
   inviteCode: z.string().min(4),
   contextGraphId: z.string().optional(),
   currentKeyVersion: z.number().int().min(1).optional(),
@@ -367,9 +369,40 @@ export const ChatGroupSchema = z.object({
   bannedActorIds: z.array(z.string()).default([]),
   pinnedMessageId: z.string().optional(),
   pendingRequestCount: z.number().int().min(0).default(0),
+  openReportCount: z.number().int().min(0).optional(),
   messageCount: z.number().int().min(0).default(0),
   lastMessageAt: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type ChatGroup = z.infer<typeof ChatGroupSchema>;
+
+export const GroupReportReasonSchema = z.enum([
+  'spam',
+  'harassment',
+  'illegal',
+  'malicious_handoff',
+  'other',
+]);
+export type GroupReportReason = z.infer<typeof GroupReportReasonSchema>;
+
+export const GroupReportStatusSchema = z.enum(['open', 'dismissed', 'actioned']);
+export type GroupReportStatus = z.infer<typeof GroupReportStatusSchema>;
+
+export const GroupReportSchema = z.object({
+  id: z.string().min(1),
+  groupId: z.string().min(1),
+  messageId: z.string().optional(),
+  targetActorId: z.string().min(1),
+  targetHandle: z.string().min(1),
+  reporterActorId: z.string().min(1),
+  reporterHandle: z.string().min(1),
+  reason: GroupReportReasonSchema,
+  details: z.string().optional(),
+  status: GroupReportStatusSchema.default('open'),
+  resolvedByActorId: z.string().optional(),
+  resolvedAt: z.string().optional(),
+  resolutionAction: z.string().optional(),
+  createdAt: z.string(),
+});
+export type GroupReport = z.infer<typeof GroupReportSchema>;
