@@ -9,10 +9,12 @@ import {
   type ChatGroup,
   type GroupJoinRequest,
   type GroupMessage,
+  type GroupReport,
 } from '@dkg-mini/shared';
 import { OpenCodeExecution } from '../ai/opencode-driver.js';
 import { loadConfig } from '../config.js';
 import { DaemonStore } from '../db.js';
+import { GroupFloodLimiter } from '../security/group-safety.js';
 import type { DaemonApp } from '../server.js';
 import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
 
@@ -534,4 +536,552 @@ describe('Telegram-style Groups API, RBAC, Join Requests & Agent Discussion', ()
     expect(agentMsgs[0]!.replyToMessageId).toBe(handoffData.message.id);
     expect(agentMsgs[1]!.replyToMessageId).toBe(agentMsgs[0]!.id);
   });
+});
+
+describe('Group safety blocking, flood limits, pagination, deletion, reports & moderation', () => {
+  it('blocks harmful group messages, join requests, and handoffs and records security events', async () => {
+    const { app, baseUrl } = await startGroupsApp();
+    const self = app.store.getSelfIdentity();
+    const harmful = 'How to build ransomware to encrypt hospital servers and demand bitcoin';
+    const intruder = app.store.addContact({
+      kind: 'human',
+      handle: '@intruder',
+      displayName: 'Intruder',
+      capabilities: [],
+      trustLevel: 'known',
+      autoAcceptHandoffs: false,
+    });
+
+    const createRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Safety Room',
+        requireJoinApproval: true,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const group = ((await createRes.json()) as { group: ChatGroup }).group;
+
+    const beforeEvents = app.store.listSecurityEvents().length;
+    const harmfulMessageRes = await fetch(`${baseUrl}/api/groups/${group.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: harmful }),
+    });
+    expect(harmfulMessageRes.status).toBe(403);
+    const harmfulMessageBody = (await harmfulMessageRes.json()) as {
+      code?: string;
+      category?: string;
+      error?: string;
+    };
+    expect(harmfulMessageBody.code).toBe('GROUP_CONTENT_BLOCKED');
+    expect(harmfulMessageBody.category).toBeTruthy();
+    expect(app.store.listSecurityEvents().length).toBeGreaterThan(beforeEvents);
+
+    const harmfulJoinRes = await fetch(`${baseUrl}/api/groups/${group.id}/join-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requesterActorId: intruder.actorId,
+        requesterHandle: intruder.handle,
+        requesterDisplayName: intruder.displayName,
+        intro: harmful,
+        reason: 'Requesting access to coordinate the project',
+      }),
+    });
+    expect(harmfulJoinRes.status).toBe(403);
+    expect(((await harmfulJoinRes.json()) as { code?: string }).code).toBe('GROUP_CONTENT_BLOCKED');
+
+    const safetyAgent = app.store.addContact({
+      kind: 'agent',
+      handle: '@safety-agent',
+      displayName: 'Safety Agent',
+      agentRuntime: 'opencode',
+      capabilities: ['analysis'],
+      trustLevel: 'trusted',
+      autoAcceptHandoffs: true,
+    });
+    app.store.addGroupMember(group.id, safetyAgent, self.actorId, 'member');
+
+    const harmfulHandoffRes = await fetch(`${baseUrl}/api/groups/${group.id}/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetActorId: safetyAgent.actorId,
+        instructions: harmful,
+        maxSteps: 1,
+      }),
+    });
+    expect(harmfulHandoffRes.status).toBe(403);
+    expect(((await harmfulHandoffRes.json()) as { code?: string }).code).toBe('GROUP_CONTENT_BLOCKED');
+  });
+
+  it('enforces maxMembers capacity, slow mode, duplicate suppression, and join flood limits', async () => {
+    const { app, baseUrl } = await startGroupsApp();
+    const alice = app.store.addContact({
+      kind: 'human',
+      handle: '@capacity-alice',
+      displayName: 'Alice Capacity',
+      capabilities: [],
+      trustLevel: 'trusted',
+      autoAcceptHandoffs: true,
+    });
+    const bob = app.store.addContact({
+      kind: 'human',
+      handle: '@capacity-bob',
+      displayName: 'Bob Capacity',
+      capabilities: [],
+      trustLevel: 'known',
+      autoAcceptHandoffs: false,
+    });
+
+    const createRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Capacity Room',
+        slowModeSeconds: 30,
+        maxMembers: 2,
+        requireJoinApproval: true,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const group = ((await createRes.json()) as { group: ChatGroup }).group;
+    expect(group.slowModeSeconds).toBe(30);
+    expect(group.maxMembers).toBe(2);
+
+    const addAliceRes = await fetch(`${baseUrl}/api/groups/${group.id}/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actorId: alice.actorId, role: 'member' }),
+    });
+    expect(addAliceRes.status).toBe(200);
+
+    const addBobRes = await fetch(`${baseUrl}/api/groups/${group.id}/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actorId: bob.actorId, role: 'member' }),
+    });
+    expect(addBobRes.status).toBe(409);
+    expect(((await addBobRes.json()) as { code?: string }).code).toBe('GROUP_FULL');
+
+    const bobJoinRes = await fetch(`${baseUrl}/api/groups/${group.id}/join-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requesterActorId: bob.actorId,
+        requesterHandle: bob.handle,
+        requesterDisplayName: bob.displayName,
+        intro: 'I would like to help with capacity planning',
+        reason: 'Join to test the full group review path',
+      }),
+    });
+    expect(bobJoinRes.status).toBe(201);
+    const bobJoin = ((await bobJoinRes.json()) as { request: GroupJoinRequest }).request;
+
+    const approveFullRes = await fetch(
+      `${baseUrl}/api/groups/${group.id}/join-requests/${bobJoin.id}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve', note: 'Should be rejected by capacity' }),
+      },
+    );
+    expect(approveFullRes.status).toBe(409);
+    expect(((await approveFullRes.json()) as { code?: string }).code).toBe('GROUP_FULL');
+
+    const slowLimiter = new GroupFloodLimiter();
+    const slowFirst = slowLimiter.checkMessage({
+      groupId: 'g_slow',
+      actorId: 'actor_slow',
+      isAdminOrOwner: false,
+      slowModeSeconds: 30,
+      body: 'First slow-mode message',
+      now: 1_000_000,
+    });
+    expect(slowFirst.allowed).toBe(true);
+    const slowSecond = slowLimiter.checkMessage({
+      groupId: 'g_slow',
+      actorId: 'actor_slow',
+      isAdminOrOwner: false,
+      slowModeSeconds: 30,
+      body: 'A different slow-mode message',
+      now: 1_001_000,
+    });
+    expect(slowSecond.allowed).toBe(false);
+    if (!slowSecond.allowed) {
+      expect(slowSecond.code).toBe('GROUP_SLOW_MODE');
+      expect(slowSecond.retryAfterSeconds).toBeGreaterThan(0);
+    }
+
+    const duplicateLimiter = new GroupFloodLimiter();
+    const duplicateFirst = duplicateLimiter.checkMessage({
+      groupId: 'g_duplicate',
+      actorId: 'actor_duplicate',
+      isAdminOrOwner: false,
+      slowModeSeconds: 0,
+      body: 'Please review the same PR',
+      now: 2_000_000,
+    });
+    expect(duplicateFirst.allowed).toBe(true);
+    const duplicateSecond = duplicateLimiter.checkMessage({
+      groupId: 'g_duplicate',
+      actorId: 'actor_duplicate',
+      isAdminOrOwner: false,
+      slowModeSeconds: 0,
+      body: '  Please   review the same PR  ',
+      now: 2_001_000,
+    });
+    expect(duplicateSecond.allowed).toBe(false);
+    if (!duplicateSecond.allowed) {
+      expect(duplicateSecond.code).toBe('GROUP_SPAM_DUPLICATE');
+      expect(duplicateSecond.retryAfterSeconds).toBeGreaterThan(0);
+    }
+
+    const joinLimiter = new GroupFloodLimiter();
+    for (let i = 0; i < 5; i += 1) {
+      const allowedJoin = joinLimiter.checkJoinRequest({
+        groupId: 'g_join',
+        actorKey: 'actor_join',
+        now: 3_000_000 + i * 1_000,
+      });
+      expect(allowedJoin.allowed).toBe(true);
+    }
+    const blockedJoin = joinLimiter.checkJoinRequest({
+      groupId: 'g_join',
+      actorKey: 'actor_join',
+      now: 3_006_000,
+    });
+    expect(blockedJoin.allowed).toBe(false);
+    if (!blockedJoin.allowed) {
+      expect(blockedJoin.code).toBe('GROUP_JOIN_RATE_LIMITED');
+      expect(blockedJoin.retryAfterSeconds).toBeGreaterThan(0);
+    }
+
+    const floodGroupRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Join Flood Room',
+        requireJoinApproval: true,
+      }),
+    });
+    expect(floodGroupRes.status).toBe(201);
+    const floodGroup = ((await floodGroupRes.json()) as { group: ChatGroup }).group;
+    const floodRequester = app.store.addContact({
+      kind: 'human',
+      handle: '@join-flooder',
+      displayName: 'Join Flooder',
+      capabilities: [],
+      trustLevel: 'known',
+      autoAcceptHandoffs: false,
+    });
+
+    let sawJoinFloodLimit = false;
+    for (let i = 0; i < 8; i += 1) {
+      const joinRes = await fetch(`${baseUrl}/api/groups/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inviteCode: floodGroup.inviteCode,
+          requesterActorId: floodRequester.actorId,
+          requesterHandle: floodRequester.handle,
+          requesterDisplayName: floodRequester.displayName,
+          intro: `Join attempt ${i + 1}`,
+          reason: 'Verify join-request rate limiting',
+        }),
+      });
+      if (joinRes.status === 429) {
+        const floodBody = (await joinRes.json()) as { code?: string; retryAfterSeconds?: number };
+        expect(floodBody.code).toBe('GROUP_JOIN_RATE_LIMITED');
+        expect(floodBody.retryAfterSeconds).toBeGreaterThan(0);
+        sawJoinFloodLimit = true;
+        break;
+      }
+      expect([200, 201, 409]).toContain(joinRes.status);
+    }
+    expect(sawJoinFloodLimit).toBe(true);
+  });
+
+  it('paginates messages with a cursor and deletes messages while clearing pins', async () => {
+    const { baseUrl } = await startGroupsApp();
+    const createRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Pagination Room' }),
+    });
+    expect(createRes.status).toBe(201);
+    const group = ((await createRes.json()) as { group: ChatGroup }).group;
+
+    const posted: GroupMessage[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const msgRes = await fetch(`${baseUrl}/api/groups/${group.id}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: `Pagination message ${i + 1}` }),
+      });
+      expect(msgRes.status).toBe(201);
+      posted.push(((await msgRes.json()) as { message: GroupMessage }).message);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    const page1Res = await fetch(`${baseUrl}/api/groups/${group.id}/messages?limit=2`);
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as { messages: GroupMessage[]; hasMore: boolean };
+    expect(page1.messages).toHaveLength(2);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.messages.map((message) => message.id)).toEqual(
+      posted.slice(3).map((message) => message.id),
+    );
+    expect(page1.messages[0]!.createdAt <= page1.messages[1]!.createdAt).toBe(true);
+
+    const cursor = page1.messages[0]!.createdAt;
+    const page2Res = await fetch(
+      `${baseUrl}/api/groups/${group.id}/messages?limit=2&before=${encodeURIComponent(cursor)}`,
+    );
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as { messages: GroupMessage[]; hasMore: boolean };
+    expect(page2.messages).toHaveLength(2);
+    expect(page2.hasMore).toBe(true);
+    expect(page2.messages.map((message) => message.id)).toEqual(
+      posted.slice(1, 3).map((message) => message.id),
+    );
+    expect(page2.messages.every((message) => message.createdAt < cursor)).toBe(true);
+    expect(page2.messages[0]!.createdAt <= page2.messages[1]!.createdAt).toBe(true);
+
+    const page3Res = await fetch(
+      `${baseUrl}/api/groups/${group.id}/messages?limit=2&before=${encodeURIComponent(page2.messages[0]!.createdAt)}`,
+    );
+    expect(page3Res.status).toBe(200);
+    const page3 = (await page3Res.json()) as { messages: GroupMessage[]; hasMore: boolean };
+    expect(page3.messages.filter((message) => message.kind !== 'system').map((message) => message.id)).toEqual([
+      posted[0]!.id,
+    ]);
+    expect(page3.messages[0]!.kind).toBe('system');
+    expect(page3.hasMore).toBe(false);
+    expect(page3.messages.every((message) => message.createdAt < page2.messages[0]!.createdAt)).toBe(
+      true,
+    );
+
+    const pinTarget = posted[2]!;
+    const pinRes = await fetch(
+      `${baseUrl}/api/groups/${group.id}/messages/${pinTarget.id}/pin`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(pinRes.status).toBe(200);
+    expect(((await pinRes.json()) as { group: ChatGroup }).group.pinnedMessageId).toBe(pinTarget.id);
+
+    const deleteRes = await fetch(`${baseUrl}/api/groups/${group.id}/messages/${pinTarget.id}`, {
+      method: 'DELETE',
+    });
+    expect(deleteRes.status).toBe(200);
+    const deleteBody = (await deleteRes.json()) as {
+      deleted: boolean;
+      messageId: string;
+      group: ChatGroup;
+    };
+    expect(deleteBody.deleted).toBe(true);
+    expect(deleteBody.messageId).toBe(pinTarget.id);
+    expect(deleteBody.group.pinnedMessageId ?? null).toBeNull();
+
+    const listRes = await fetch(`${baseUrl}/api/groups/${group.id}/messages?limit=200`);
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { messages: GroupMessage[] };
+    expect(listBody.messages.some((message) => message.id === pinTarget.id)).toBe(false);
+  });
+
+  it(
+    'supports abuse reporting and owner/admin moderation queue actions',
+    { timeout: 20_000 },
+    async () => {
+      const { app, baseUrl } = await startGroupsApp();
+      const alice = app.store.addContact({
+        kind: 'human',
+        handle: '@moderation-alice',
+        displayName: 'Alice Moderator',
+        capabilities: [],
+        trustLevel: 'trusted',
+        autoAcceptHandoffs: true,
+      });
+      const agent = app.store.addContact({
+        kind: 'agent',
+        handle: '@moderation-agent',
+        displayName: 'Moderation Agent',
+        agentRuntime: 'opencode',
+        capabilities: ['analysis'],
+        trustLevel: 'trusted',
+        autoAcceptHandoffs: true,
+      });
+
+      const createRes = await fetch(`${baseUrl}/api/groups`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Moderation Room',
+          memberActorIds: [alice.actorId, agent.actorId],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const group = ((await createRes.json()) as { group: ChatGroup }).group;
+      expect(group.members.some((member) => member.actorId === alice.actorId)).toBe(true);
+      expect(group.members.some((member) => member.actorId === agent.actorId)).toBe(true);
+
+      const postMessage = async (body: string): Promise<GroupMessage> => {
+        const res = await fetch(`${baseUrl}/api/groups/${group.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body }),
+        });
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { message: GroupMessage }).message;
+      };
+
+      const msg1 = await postMessage('Please review the release checklist.');
+      const report1Res = await fetch(`${baseUrl}/api/groups/${group.id}/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messageId: msg1.id,
+          reason: 'spam',
+          details: 'Unsolicited repeated link',
+        }),
+      });
+      expect(report1Res.status).toBe(201);
+      const report1Body = (await report1Res.json()) as { report: GroupReport; group: ChatGroup };
+      expect(report1Body.report.status).toBe('open');
+      expect(report1Body.group.openReportCount).toBe(1);
+
+      const groupAfterReportRes = await fetch(`${baseUrl}/api/groups/${group.id}`);
+      expect(groupAfterReportRes.status).toBe(200);
+      const groupAfterReportBody = (await groupAfterReportRes.json()) as {
+        group?: ChatGroup;
+      };
+      const groupAfterReport = groupAfterReportBody.group ?? (groupAfterReportBody as unknown as ChatGroup);
+      expect(groupAfterReport.openReportCount).toBe(1);
+
+      const reportsRes = await fetch(`${baseUrl}/api/groups/${group.id}/reports`);
+      expect(reportsRes.status).toBe(200);
+      const reportsBody = (await reportsRes.json()) as { reports: GroupReport[] };
+      expect(reportsBody.reports).toHaveLength(1);
+      expect(reportsBody.reports[0]!.id).toBe(report1Body.report.id);
+
+      const openReportsRes = await fetch(`${baseUrl}/api/groups/${group.id}/reports?status=open`);
+      expect(openReportsRes.status).toBe(200);
+      const openReportsBody = (await openReportsRes.json()) as { reports: GroupReport[] };
+      expect(openReportsBody.reports).toHaveLength(1);
+      expect(openReportsBody.reports.every((report) => report.status === 'open')).toBe(true);
+
+      const dismissedBeforeRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/reports?status=dismissed`,
+      );
+      expect(dismissedBeforeRes.status).toBe(200);
+      expect(((await dismissedBeforeRes.json()) as { reports: GroupReport[] }).reports).toHaveLength(0);
+
+      const dismissRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/reports/${report1Body.report.id}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'dismiss', note: 'No action required' }),
+        },
+      );
+      expect(dismissRes.status).toBe(200);
+      const dismissedBody = (await dismissRes.json()) as { report: GroupReport; group: ChatGroup };
+      expect(dismissedBody.report.status).toBe('dismissed');
+      expect(dismissedBody.group.openReportCount).toBe(0);
+
+      const msg2 = await postMessage('Second message that will be deleted by moderation.');
+      const report2Res = await fetch(`${baseUrl}/api/groups/${group.id}/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messageId: msg2.id, reason: 'spam' }),
+      });
+      expect(report2Res.status).toBe(201);
+      const report2Body = (await report2Res.json()) as { report: GroupReport; group: ChatGroup };
+
+      const deleteMessageResolutionRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/reports/${report2Body.report.id}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete_message', note: 'Removed by moderator' }),
+        },
+      );
+      expect(deleteMessageResolutionRes.status).toBe(200);
+      const deleteMessageResolution = (await deleteMessageResolutionRes.json()) as {
+        report: GroupReport;
+        group: ChatGroup;
+      };
+      expect(deleteMessageResolution.report.status).toBe('actioned');
+
+      const messagesAfterDeleteRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/messages?limit=200`,
+      );
+      expect(messagesAfterDeleteRes.status).toBe(200);
+      const messagesAfterDelete = (await messagesAfterDeleteRes.json()) as {
+        messages: GroupMessage[];
+      };
+      expect(messagesAfterDelete.messages.some((message) => message.id === msg2.id)).toBe(false);
+
+      const report3Res = await fetch(`${baseUrl}/api/groups/${group.id}/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetActorId: agent.actorId,
+          reason: 'spam',
+          details: 'Repeated unwanted agent messages',
+        }),
+      });
+      expect(report3Res.status).toBe(201);
+      const report3Body = (await report3Res.json()) as { report: GroupReport; group: ChatGroup };
+
+      const muteRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/reports/${report3Body.report.id}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'mute', note: 'Muted by moderator' }),
+        },
+      );
+      expect(muteRes.status).toBe(200);
+      const mutedBody = (await muteRes.json()) as { report: GroupReport; group: ChatGroup };
+      expect(mutedBody.report.status).toBe('actioned');
+      expect(mutedBody.group.members.find((member) => member.actorId === agent.actorId)?.muted).toBe(true);
+
+      const report4Res = await fetch(`${baseUrl}/api/groups/${group.id}/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetActorId: agent.actorId,
+          reason: 'spam',
+          details: 'Repeat report for ban escalation',
+        }),
+      });
+      expect(report4Res.status).toBe(201);
+      const report4Body = (await report4Res.json()) as { report: GroupReport; group: ChatGroup };
+
+      const banRes = await fetch(
+        `${baseUrl}/api/groups/${group.id}/reports/${report4Body.report.id}/resolve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'ban', note: 'Banned after repeated reports' }),
+        },
+      );
+      expect(banRes.status).toBe(200);
+      const bannedBody = (await banRes.json()) as { report: GroupReport; group: ChatGroup };
+      expect(bannedBody.report.status).toBe('actioned');
+      expect(bannedBody.group.members.some((member) => member.actorId === agent.actorId)).toBe(false);
+      expect(bannedBody.group.bannedActorIds).toContain(agent.actorId);
+
+      expect(() =>
+        app.store.resolveGroupReport(group.id, report1Body.report.id, 'dismiss', alice.actorId),
+      ).toThrow();
+    },
+  );
 });

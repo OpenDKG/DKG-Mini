@@ -373,10 +373,28 @@ describe('ModeBar placement & GroupWorkspace interactions', () => {
       );
     });
 
-    // Threaded connection header + Handoff run output rendered
+    // Messages start collapsed as compact clickable tab rows
+    const handoffTab = view!.container.querySelector<HTMLButtonElement>(
+      '[data-testid="group-msg-tab-gmsg_h1"]',
+    );
+    const replyTab = view!.container.querySelector<HTMLButtonElement>(
+      '[data-testid="group-msg-tab-gmsg_a1"]',
+    );
+    expect(handoffTab).toBeTruthy();
+    expect(replyTab).toBeTruthy();
+    expect(handoffTab!.getAttribute('aria-expanded')).toBe('false');
+    expect(view!.container.textContent).toContain('I finished step 1 through step 12 cleanly.');
+    expect(view!.container.textContent).not.toContain('Handoff Result');
+
+    // Click handoff tab to expand inline
+    await act(async () => {
+      handoffTab!.click();
+    });
+    expect(handoffTab!.getAttribute('aria-expanded')).toBe('true');
+
+    // Threaded connection + Handoff run output rendered once expanded
     expect(view!.container.textContent).toContain('Handoff Result');
     expect(view!.container.textContent).toContain('Final structured summary of all 12 steps passed verification.');
-    expect(view!.container.textContent).toContain('I finished step 1 through step 12 cleanly.');
     expect(view!.container.textContent).toContain('Read full (12 lines)');
 
     // Expand long handoff card inline
@@ -415,5 +433,199 @@ describe('ModeBar placement & GroupWorkspace interactions', () => {
       focusToggle!.click();
     });
     expect(focusToggle?.textContent).toContain('Compact');
+  });
+
+  it('supports Expand All / Collapse All, message filters, search, inline Report, and Reports Ban & Rotate Key', async () => {
+    const scaledMessages: GroupMessage[] = [
+      {
+        id: 'gmsg_s1',
+        groupId: 'grp_1',
+        senderActorId: bobContact.actorId,
+        senderHandle: bobContact.handle,
+        senderDisplayName: bobContact.displayName,
+        senderKind: 'human',
+        kind: 'chat',
+        body: 'Hey @owner please review the PR before tagging',
+        pinned: true,
+        createdAt: '2026-11-30T10:00:00.000Z',
+      },
+      {
+        id: 'gmsg_s2',
+        groupId: 'grp_1',
+        senderActorId: agentBot.actorId,
+        senderHandle: agentBot.handle,
+        senderDisplayName: agentBot.displayName,
+        senderKind: 'agent',
+        kind: 'chat',
+        body: 'Automated verifier passed all 24 assertions.',
+        pinned: false,
+        createdAt: '2026-11-30T10:01:00.000Z',
+      },
+    ];
+
+    vi.spyOn(daemonApi, 'getGroup').mockResolvedValue({
+      group: { ...sampleGroup, openReportCount: 1 },
+      messages: scaledMessages,
+      joinRequests: [],
+      discussionRunning: false,
+    });
+    const reportSpy = vi.spyOn(daemonApi, 'reportGroupMessage').mockResolvedValue({
+      report: {
+        id: 'grep_1',
+        groupId: 'grp_1',
+        messageId: 'gmsg_s1',
+        targetActorId: bobContact.actorId,
+        targetHandle: bobContact.handle,
+        reporterActorId: self.actorId,
+        reporterHandle: self.handle,
+        reason: 'spam',
+        status: 'open',
+        createdAt: '2026-11-30T10:02:00.000Z',
+      },
+      group: { ...sampleGroup, openReportCount: 1 },
+    });
+    vi.spyOn(daemonApi, 'getGroupReports').mockResolvedValue({
+      reports: [
+        {
+          id: 'grep_1',
+          groupId: 'grp_1',
+          messageId: 'gmsg_s1',
+          targetActorId: bobContact.actorId,
+          targetHandle: bobContact.handle,
+          reporterActorId: self.actorId,
+          reporterHandle: self.handle,
+          reason: 'spam',
+          details: 'Off-topic noise',
+          status: 'open',
+          createdAt: '2026-11-30T10:02:00.000Z',
+        },
+      ],
+    });
+    const resolveSpy = vi.spyOn(daemonApi, 'resolveGroupReport').mockResolvedValue({
+      report: {
+        id: 'grep_1',
+        groupId: 'grp_1',
+        messageId: 'gmsg_s1',
+        targetActorId: bobContact.actorId,
+        targetHandle: bobContact.handle,
+        reporterActorId: self.actorId,
+        reporterHandle: self.handle,
+        reason: 'spam',
+        status: 'actioned',
+        resolutionAction: 'ban',
+        createdAt: '2026-11-30T10:02:00.000Z',
+      },
+      group: { ...sampleGroup, openReportCount: 0 },
+    });
+
+    await act(async () => {
+      view = render(
+        <GroupWorkspace
+          groups={[{ ...sampleGroup, openReportCount: 1 }]}
+          selfIdentity={self}
+          contacts={[bobContact, agentBot]}
+          localAgents={[agentBot]}
+          runs={[]}
+          discussionByGroup={{}}
+          onGroupsChanged={() => {}}
+        />,
+      );
+    });
+
+    // Expand All & Collapse All
+    const expandAllBtn = view!.container.querySelector<HTMLButtonElement>(
+      '[data-testid="group-expand-all-toggle"]',
+    );
+    expect(expandAllBtn?.textContent).toContain('Expand All');
+    await act(async () => {
+      expandAllBtn!.click();
+    });
+    expect(expandAllBtn?.textContent).toContain('Collapse All');
+    expect(
+      view!.container
+        .querySelector('[data-testid="group-msg-tab-gmsg_s1"]')
+        ?.getAttribute('aria-expanded'),
+    ).toBe('true');
+    await act(async () => {
+      expandAllBtn!.click();
+    });
+    expect(expandAllBtn?.textContent).toContain('Expand All');
+
+    // Filter pill "AI" shows only AI message
+    const aiPill = Array.from(view!.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'AI',
+    );
+    expect(aiPill).toBeTruthy();
+    await act(async () => {
+      aiPill!.click();
+    });
+    expect(view!.container.querySelector('[data-testid="group-msg-tab-gmsg_s2"]')).toBeTruthy();
+    expect(view!.container.querySelector('[data-testid="group-msg-tab-gmsg_s1"]')).toBeNull();
+
+    // Reset filter to All & search
+    const allPill = Array.from(view!.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'All',
+    );
+    await act(async () => {
+      allPill!.click();
+    });
+    const searchInput = view!.container.querySelector<HTMLInputElement>(
+      'input[placeholder*="Search messages"]',
+    );
+    expect(searchInput).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, 'tagging');
+      searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(view!.container.querySelector('[data-testid="group-msg-tab-gmsg_s1"]')).toBeTruthy();
+    expect(view!.container.querySelector('[data-testid="group-msg-tab-gmsg_s2"]')).toBeNull();
+
+    // Expand gmsg_s1 & submit inline Report
+    await act(async () => {
+      view!.container
+        .querySelector<HTMLButtonElement>('[data-testid="group-msg-tab-gmsg_s1"]')!
+        .click();
+    });
+    const reportBtn = Array.from(view!.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Report',
+    );
+    expect(reportBtn).toBeTruthy();
+    await act(async () => {
+      reportBtn!.click();
+    });
+    const submitReportBtn = Array.from(view!.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Submit Report',
+    );
+    expect(submitReportBtn).toBeTruthy();
+    await act(async () => {
+      submitReportBtn!.click();
+    });
+    expect(reportSpy).toHaveBeenCalledWith(
+      'grp_1',
+      expect.objectContaining({
+        messageId: 'gmsg_s1',
+        targetActorId: bobContact.actorId,
+        reason: 'spam',
+      }),
+    );
+
+    // Switch to Reports moderation queue and Ban & Rotate Key
+    const reportsTab = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Reports ('),
+    );
+    expect(reportsTab).toBeTruthy();
+    await act(async () => {
+      reportsTab!.click();
+    });
+    expect(view!.container.textContent).toContain('Off-topic noise');
+    const banBtn = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Ban & Rotate Key'),
+    );
+    expect(banBtn).toBeTruthy();
+    await act(async () => {
+      banBtn!.click();
+    });
+    expect(resolveSpy).toHaveBeenCalledWith('grp_1', 'grep_1', { action: 'ban' });
   });
 });
