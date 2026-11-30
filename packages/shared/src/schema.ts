@@ -7,6 +7,7 @@ export const WORKSPACE_MODES = [
   'reminder',
   'plan',
   'message',
+  'group',
   'handoff',
 ] as const;
 
@@ -96,7 +97,7 @@ export const AgentHandoffPayloadSchema = z.object({
   instructions: z.string().min(1),
   contextNotes: z.array(z.string().max(8000)).max(32).default([]),
   maxSteps: z.number().int().min(1).max(50).default(15),
-  stepTimeoutMs: z.number().int().min(1000).max(300000).default(60000),
+  stepTimeoutMs: z.number().int().min(1000).max(600000).default(180000),
   /**
    * The sender's request for approval. The receiver may add approval because of it,
    * but `false` never removes an approval the receiver's policy requires.
@@ -295,3 +296,78 @@ export type HandoffRun = z.infer<typeof HandoffRunSchema>;
 
 /** Run statuses that still hold the handoff's single active-run slot. */
 export const ACTIVE_HANDOFF_RUN_STATUSES = ['queued', 'awaiting_approval', 'accepted', 'running'] as const;
+
+export const GroupRoleSchema = z.enum(['owner', 'admin', 'member', 'agent']);
+export type GroupRole = z.infer<typeof GroupRoleSchema>;
+
+export const GroupMemberSchema = z.object({
+  actorId: z.string().min(1),
+  handle: z.string().min(1),
+  displayName: z.string().min(1),
+  kind: ActorKindSchema,
+  role: GroupRoleSchema,
+  muted: z.boolean().default(false),
+  joinedAt: z.string(),
+  addedByActorId: z.string().optional(),
+});
+export type GroupMember = z.infer<typeof GroupMemberSchema>;
+
+export const GroupJoinRequestStatusSchema = z.enum(['pending', 'approved', 'rejected']);
+export type GroupJoinRequestStatus = z.infer<typeof GroupJoinRequestStatusSchema>;
+
+export const GroupJoinRequestSchema = z.object({
+  id: z.string().min(1),
+  groupId: z.string().min(1),
+  requesterActorId: z.string().min(1),
+  requesterHandle: z.string().min(1),
+  requesterDisplayName: z.string().min(1),
+  requesterKind: ActorKindSchema,
+  intro: z.string().min(1).max(300),
+  reason: z.string().min(1).max(500),
+  status: GroupJoinRequestStatusSchema,
+  reviewedByActorId: z.string().optional(),
+  reviewedAt: z.string().optional(),
+  reviewNote: z.string().optional(),
+  createdAt: z.string(),
+});
+export type GroupJoinRequest = z.infer<typeof GroupJoinRequestSchema>;
+
+export const GroupMessageKindSchema = z.enum(['chat', 'handoff', 'system']);
+export type GroupMessageKind = z.infer<typeof GroupMessageKindSchema>;
+
+export const GroupMessageSchema = z.object({
+  id: z.string().min(1),
+  groupId: z.string().min(1),
+  senderActorId: z.string().min(1),
+  senderHandle: z.string().min(1),
+  senderDisplayName: z.string().min(1),
+  senderKind: ActorKindSchema,
+  body: z.string().min(1).max(16000),
+  kind: GroupMessageKindSchema.default('chat'),
+  replyToMessageId: z.string().optional(),
+  handoffItemId: z.string().optional(),
+  pinned: z.boolean().default(false),
+  createdAt: z.string(),
+});
+export type GroupMessage = z.infer<typeof GroupMessageSchema>;
+
+export const ChatGroupSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1).max(80),
+  description: z.string().max(240).optional(),
+  topic: z.string().max(240).optional(),
+  ownerActorId: z.string().min(1),
+  requireJoinApproval: z.boolean().default(true),
+  allowAgentDiscussion: z.boolean().default(true),
+  maxAgentTurns: z.number().int().min(1).max(6).default(3),
+  inviteCode: z.string().min(4),
+  members: z.array(GroupMemberSchema).default([]),
+  bannedActorIds: z.array(z.string()).default([]),
+  pinnedMessageId: z.string().optional(),
+  pendingRequestCount: z.number().int().min(0).default(0),
+  messageCount: z.number().int().min(0).default(0),
+  lastMessageAt: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ChatGroup = z.infer<typeof ChatGroupSchema>;

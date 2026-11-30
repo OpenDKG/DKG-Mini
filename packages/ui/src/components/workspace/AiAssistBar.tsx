@@ -94,6 +94,11 @@ const DEFAULT_ACTIONS_BY_MODE: Record<WorkspaceMode, AiActionChip[]> = {
     { id: 'improve', label: 'Polish', action: 'improve' },
     { id: 'shorten', label: 'Shorter', action: 'shorten' },
   ],
+  group: [
+    { id: 'draft', label: 'Topic Brief', action: 'draft' },
+    { id: 'improve', label: 'Polish', action: 'improve' },
+    { id: 'shorten', label: 'Recap', action: 'shorten' },
+  ],
   handoff: [
     { id: 'handoff', label: 'Write Spec', action: 'handoff' },
     { id: 'improve', label: 'Polish', action: 'improve' },

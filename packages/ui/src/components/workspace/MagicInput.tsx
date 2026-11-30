@@ -259,6 +259,7 @@ export function MagicInput({
     reminder: 'Remind me in 1m (or tomorrow at 10:00) to review auth PR…',
     plan: 'Draft a checklist: 1. Audit endpoints 2. Run tests…',
     message: 'Write a message to @human or @agent…',
+    group: 'Chat with group members or @agent…',
     handoff: 'Delegate a task to @owner/opencode with guardrails…',
   };
 

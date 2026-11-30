@@ -77,6 +77,7 @@ function isWmLifecycleLocked(status: number, body: Record<string, unknown>): boo
 export function mapModeToSubGraph(mode: WorkspaceMode): SwmSubGraph {
   switch (mode) {
     case 'message':
+    case 'group':
       return 'chat';
     case 'plan':
     case 'handoff':

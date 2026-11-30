@@ -143,7 +143,7 @@ describe('Wave 6C accessibility (#158, #159, #167)', () => {
       <div>
         <ModeBar
           activeMode="sticky"
-          counts={{ note: 1, sticky: 2, reminder: 0, plan: 0, message: 0, handoff: 0 }}
+          counts={{ note: 1, sticky: 2, reminder: 0, plan: 0, message: 0, group: 0, handoff: 0 }}
           customization={DEFAULT_UI_CUSTOMIZATION}
           onSelectMode={() => {}}
         />
@@ -168,7 +168,7 @@ describe('Wave 6C accessibility (#158, #159, #167)', () => {
     const tablist = view.container.querySelector('[role="tablist"]');
     expect(tablist).toBeTruthy();
     const tabs = Array.from(view.container.querySelectorAll('[role="tab"]'));
-    expect(tabs).toHaveLength(6);
+    expect(tabs).toHaveLength(7);
     expect(view.container.querySelector('#mode-tab-sticky')?.getAttribute('aria-selected')).toBe('true');
     expect(view.container.querySelector('#mode-tab-note')?.getAttribute('aria-selected')).toBe('false');
 

@@ -5,8 +5,11 @@ import {
   AgentHandoffPayloadSchema,
   AgentRuntimeSchema,
   BotMoodSchema,
+  ChatGroupSchema,
   ChecklistStepSchema,
   ClipboardEntrySchema,
+  GroupJoinRequestSchema,
+  GroupMessageSchema,
   HandoffRunSchema,
   ItemStatusSchema,
   RecipientRefSchema,
@@ -87,6 +90,17 @@ export const MODE_THEMES: Record<WorkspaceMode, ModeThemeToken> = {
     glowRgba: 'rgba(244, 114, 182, 0.30)',
     softTintRgba: 'rgba(236, 72, 153, 0.12)',
     description: 'Encrypted messages between humans & AI agents over DKG SWM',
+  },
+  group: {
+    mode: 'group',
+    label: 'Groups',
+    shortLabel: 'Groups',
+    eyebrow: 'TEAM & AGENT GROUPS',
+    accentHex: '#2dd4bf',
+    secondaryHex: '#14b8a6',
+    glowRgba: 'rgba(45, 212, 191, 0.30)',
+    softTintRgba: 'rgba(20, 184, 166, 0.14)',
+    description: 'Telegram-style human + AI agent groups, join requests & handoffs',
   },
   handoff: {
     mode: 'handoff',
@@ -675,6 +689,77 @@ export const VmAnchorStateSchema = z.object({
 });
 export type VmAnchorState = z.infer<typeof VmAnchorStateSchema>;
 
+export const CreateGroupRequestSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(240).optional(),
+  topic: z.string().trim().max(240).optional(),
+  requireJoinApproval: z.boolean().optional(),
+  allowAgentDiscussion: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(6).optional(),
+  memberActorIds: z.array(z.string().min(1)).max(64).optional(),
+});
+export type CreateGroupRequest = z.infer<typeof CreateGroupRequestSchema>;
+
+export const UpdateGroupRequestSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(240).optional(),
+  topic: z.string().trim().max(240).optional(),
+  requireJoinApproval: z.boolean().optional(),
+  allowAgentDiscussion: z.boolean().optional(),
+  maxAgentTurns: z.number().int().min(1).max(6).optional(),
+});
+export type UpdateGroupRequest = z.infer<typeof UpdateGroupRequestSchema>;
+
+export const AddGroupMemberRequestSchema = z.object({
+  actorId: z.string().min(1),
+  role: z.enum(['admin', 'member', 'agent']).optional(),
+});
+export type AddGroupMemberRequest = z.infer<typeof AddGroupMemberRequestSchema>;
+
+export const UpdateGroupMemberRequestSchema = z.object({
+  role: z.enum(['admin', 'member', 'agent']).optional(),
+  muted: z.boolean().optional(),
+});
+export type UpdateGroupMemberRequest = z.infer<typeof UpdateGroupMemberRequestSchema>;
+
+export const CreateGroupJoinRequestSchema = z.object({
+  requesterActorId: z.string().min(1).optional(),
+  requesterHandle: z.string().trim().min(1).max(64).optional(),
+  requesterDisplayName: z.string().trim().min(1).max(80).optional(),
+  requesterKind: ActorKindSchema.optional(),
+  intro: z.string().trim().min(1).max(300),
+  reason: z.string().trim().min(1).max(500),
+  inviteCode: z.string().trim().min(1).max(64).optional(),
+});
+export type CreateGroupJoinRequest = z.infer<typeof CreateGroupJoinRequestSchema>;
+
+export const ReviewGroupJoinRequestSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  note: z.string().trim().max(240).optional(),
+});
+export type ReviewGroupJoinRequest = z.infer<typeof ReviewGroupJoinRequestSchema>;
+
+export const SendGroupMessageRequestSchema = z.object({
+  body: z.string().trim().min(1).max(16000),
+  replyToMessageId: z.string().min(1).optional(),
+  triggerAgents: z.boolean().optional(),
+});
+export type SendGroupMessageRequest = z.infer<typeof SendGroupMessageRequestSchema>;
+
+export const GroupHandoffRequestSchema = z.object({
+  targetActorId: z.string().min(1),
+  instructions: z.string().trim().min(1).max(8000),
+  maxSteps: z.number().int().min(1).max(50).optional(),
+  requireApproval: z.boolean().optional(),
+});
+export type GroupHandoffRequest = z.infer<typeof GroupHandoffRequestSchema>;
+
+export const GroupDiscussRequestSchema = z.object({
+  topic: z.string().trim().max(500).optional(),
+  maxTurns: z.number().int().min(1).max(6).optional(),
+});
+export type GroupDiscussRequest = z.infer<typeof GroupDiscussRequestSchema>;
+
 export const DaemonWsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('bot_mood'), mood: BotMoodSchema, reason: z.string().optional() }),
   z.object({ type: z.literal('item_created'), item: WorkspaceItemSchema }),
@@ -737,6 +822,32 @@ export const DaemonWsEventSchema = z.discriminatedUnion('type', [
     authenticated: z.boolean(),
     userId: z.string().optional(),
     handle: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('group_updated'),
+    group: ChatGroupSchema,
+  }),
+  z.object({
+    type: z.literal('group_deleted'),
+    groupId: z.string(),
+  }),
+  z.object({
+    type: z.literal('group_message'),
+    groupId: z.string(),
+    message: GroupMessageSchema,
+  }),
+  z.object({
+    type: z.literal('group_join_request'),
+    groupId: z.string(),
+    request: GroupJoinRequestSchema,
+  }),
+  z.object({
+    type: z.literal('group_discussion_state'),
+    groupId: z.string(),
+    running: z.boolean(),
+    activeAgentHandle: z.string().optional(),
+    turn: z.number().int().min(0).optional(),
+    maxTurns: z.number().int().min(1).optional(),
   }),
 ]);
 export type DaemonWsEvent = z.infer<typeof DaemonWsEventSchema>;

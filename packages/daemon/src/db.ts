@@ -8,10 +8,17 @@ import {
   AddContactRequestSchema,
   AgentHandoffPayloadSchema,
   AuthSessionStateSchema,
+  ChatGroupSchema,
   ChecklistStepSchema,
   ClipboardEntrySchema,
+  CreateGroupJoinRequestSchema,
+  CreateGroupRequestSchema,
   CreateItemRequestSchema,
   CreateTeamRequestSchema,
+  GroupJoinRequestSchema,
+  GroupMemberSchema,
+  GroupMessageSchema,
+  GroupRoleSchema,
   GuardFindingSchema,
   GuardModeSchema,
   HandoffPendingApprovalSchema,
@@ -28,6 +35,8 @@ import {
   StickyMetaSchema,
   TeamGroupSchema,
   UpdateContactRequestSchema,
+  UpdateGroupMemberRequestSchema,
+  UpdateGroupRequestSchema,
   UpdateItemRequestSchema,
   UpdateTeamRequestSchema,
   WorkspaceItemSchema,
@@ -43,10 +52,19 @@ import {
   type AddContactRequest,
   type AgentHandoffPayload,
   type AuthSessionState,
+  type ChatGroup,
   type ChecklistStep,
   type ClipboardEntry,
+  type CreateGroupJoinRequest,
+  type CreateGroupRequest,
   type CreateItemRequest,
   type CreateTeamRequest,
+  type GroupJoinRequest,
+  type GroupJoinRequestStatus,
+  type GroupMember,
+  type GroupMessage,
+  type GroupMessageKind,
+  type GroupRole,
   type GuardFinding,
   type GuardMode,
   type GuardSeverity,
@@ -69,6 +87,8 @@ import {
   type TeamGroup,
   type TrustLevel,
   type UpdateContactRequest,
+  type UpdateGroupMemberRequest,
+  type UpdateGroupRequest,
   type UpdateItemRequest,
   type UpdateTeamRequest,
   type Visibility,
@@ -694,6 +714,71 @@ export class DaemonStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS chat_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        topic TEXT,
+        owner_actor_id TEXT NOT NULL,
+        require_join_approval INTEGER NOT NULL DEFAULT 1,
+        allow_agent_discussion INTEGER NOT NULL DEFAULT 1,
+        max_agent_turns INTEGER NOT NULL DEFAULT 3,
+        invite_code TEXT NOT NULL,
+        banned_ids_json TEXT NOT NULL DEFAULT '[]',
+        pinned_message_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        role TEXT NOT NULL,
+        muted INTEGER NOT NULL DEFAULT 0,
+        joined_at TEXT NOT NULL,
+        added_by_actor_id TEXT,
+        PRIMARY KEY (group_id, actor_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS group_join_requests (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        requester_actor_id TEXT NOT NULL,
+        requester_handle TEXT NOT NULL,
+        requester_display_name TEXT NOT NULL,
+        requester_kind TEXT NOT NULL,
+        intro TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reviewed_by_actor_id TEXT,
+        reviewed_at TEXT,
+        review_note TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS group_messages (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        sender_actor_id TEXT NOT NULL,
+        sender_handle TEXT NOT NULL,
+        sender_display_name TEXT NOT NULL,
+        sender_kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'chat',
+        reply_to_message_id TEXT,
+        handoff_item_id TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_group_join_requests_group_status
+        ON group_join_requests(group_id, status, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_group_messages_group_created
+        ON group_messages(group_id, created_at ASC);
 
       CREATE TABLE IF NOT EXISTS registered_users (
         user_id TEXT PRIMARY KEY,
@@ -2139,6 +2224,729 @@ export class DaemonStore {
   public deleteTeam(teamId: string): boolean {
     const res = this.db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Telegram-style Groups, Roles, Join Requests & Multi-Agent Discussions
+  // -------------------------------------------------------------------------
+
+  private groupErr(status: number, code: string, message: string): Error {
+    return Object.assign(new Error(message), { name: 'GroupError', status, code });
+  }
+
+  private hydrateGroupRow(row: RawRow): ChatGroup {
+    const groupId = String(row.id);
+    const memberRows = this.db
+      .prepare(`SELECT * FROM group_members WHERE group_id = ? ORDER BY joined_at ASC`)
+      .all(groupId) as RawRow[];
+    const members: GroupMember[] = memberRows.map((m) =>
+      GroupMemberSchema.parse({
+        actorId: String(m.actor_id),
+        handle: String(m.handle),
+        displayName: String(m.display_name),
+        kind: String(m.kind) === 'agent' ? 'agent' : 'human',
+        role: GroupRoleSchema.parse(String(m.role)),
+        muted: Number(m.muted ?? 0) === 1,
+        joinedAt: String(m.joined_at),
+        ...(m.added_by_actor_id ? { addedByActorId: String(m.added_by_actor_id) } : {}),
+      }),
+    );
+
+    const pendingRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM group_join_requests WHERE group_id = ? AND status = 'pending'`,
+      )
+      .get(groupId) as RawRow | undefined;
+    const msgMetaRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM group_messages WHERE group_id = ?`,
+      )
+      .get(groupId) as RawRow | undefined;
+
+    let bannedActorIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.banned_ids_json ?? '[]'));
+      if (Array.isArray(parsed)) bannedActorIds = parsed.map(String);
+    } catch {
+      bannedActorIds = [];
+    }
+
+    return ChatGroupSchema.parse({
+      id: groupId,
+      name: String(row.name),
+      ...(row.description ? { description: String(row.description) } : {}),
+      ...(row.topic ? { topic: String(row.topic) } : {}),
+      ownerActorId: String(row.owner_actor_id),
+      requireJoinApproval: Number(row.require_join_approval ?? 1) === 1,
+      allowAgentDiscussion: Number(row.allow_agent_discussion ?? 1) === 1,
+      maxAgentTurns: Number(row.max_agent_turns ?? 3),
+      inviteCode: String(row.invite_code),
+      members,
+      bannedActorIds,
+      ...(row.pinned_message_id ? { pinnedMessageId: String(row.pinned_message_id) } : {}),
+      pendingRequestCount: Number(pendingRow?.cnt ?? 0),
+      messageCount: Number(msgMetaRow?.cnt ?? 0),
+      ...(msgMetaRow?.last_at ? { lastMessageAt: String(msgMetaRow.last_at) } : {}),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    });
+  }
+
+  private mapJoinRequestRow(row: RawRow): GroupJoinRequest {
+    return GroupJoinRequestSchema.parse({
+      id: String(row.id),
+      groupId: String(row.group_id),
+      requesterActorId: String(row.requester_actor_id),
+      requesterHandle: String(row.requester_handle),
+      requesterDisplayName: String(row.requester_display_name),
+      requesterKind: String(row.requester_kind) === 'agent' ? 'agent' : 'human',
+      intro: String(row.intro),
+      reason: String(row.reason),
+      status: String(row.status),
+      ...(row.reviewed_by_actor_id ? { reviewedByActorId: String(row.reviewed_by_actor_id) } : {}),
+      ...(row.reviewed_at ? { reviewedAt: String(row.reviewed_at) } : {}),
+      ...(row.review_note ? { reviewNote: String(row.review_note) } : {}),
+      createdAt: String(row.created_at),
+    });
+  }
+
+  private mapGroupMessageRow(row: RawRow): GroupMessage {
+    return GroupMessageSchema.parse({
+      id: String(row.id),
+      groupId: String(row.group_id),
+      senderActorId: String(row.sender_actor_id),
+      senderHandle: String(row.sender_handle),
+      senderDisplayName: String(row.sender_display_name),
+      senderKind: String(row.sender_kind) === 'agent' ? 'agent' : 'human',
+      body: String(row.body),
+      kind: (row.kind ? String(row.kind) : 'chat') as GroupMessageKind,
+      ...(row.reply_to_message_id ? { replyToMessageId: String(row.reply_to_message_id) } : {}),
+      ...(row.handoff_item_id ? { handoffItemId: String(row.handoff_item_id) } : {}),
+      pinned: Number(row.pinned ?? 0) === 1,
+      createdAt: String(row.created_at),
+    });
+  }
+
+  private appendSystemGroupMessage(
+    groupId: string,
+    body: string,
+    actor?: { actorId: string; handle: string; displayName: string },
+  ): void {
+    const self = actor ?? this.getSelfIdentity();
+    const id = `gmsg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO group_messages
+         (id, group_id, sender_actor_id, sender_handle, sender_display_name, sender_kind, body, kind, pinned, created_at)
+         VALUES (?, ?, ?, ?, ?, 'human', ?, 'system', 0, ?)`,
+      )
+      .run(id, groupId, self.actorId, self.handle, self.displayName, body, now);
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+  }
+
+  private requireGroupMemberRole(
+    group: ChatGroup,
+    actingActorId: string,
+    allowed: ReadonlyArray<GroupRole>,
+  ): GroupMember {
+    const member = group.members.find((m) => m.actorId === actingActorId);
+    if (!member || !allowed.includes(member.role)) {
+      throw this.groupErr(
+        403,
+        'GROUP_FORBIDDEN',
+        `Action requires ${allowed.join(' or ')} role in group ${group.name}`,
+      );
+    }
+    return member;
+  }
+
+  public listGroups(): ChatGroup[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM chat_groups ORDER BY updated_at DESC, created_at DESC`)
+      .all() as RawRow[];
+    return rows.map((r) => this.hydrateGroupRow(r));
+  }
+
+  public getGroupById(groupId: string): ChatGroup | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM chat_groups WHERE id = ?`)
+      .get(groupId) as RawRow | undefined;
+    return row ? this.hydrateGroupRow(row) : undefined;
+  }
+
+  public findGroupByInviteCode(code: string): ChatGroup | undefined {
+    const clean = code.trim();
+    if (!clean) return undefined;
+    const row = this.db
+      .prepare(`SELECT * FROM chat_groups WHERE LOWER(invite_code) = LOWER(?) OR id = ?`)
+      .get(clean, clean) as RawRow | undefined;
+    return row ? this.hydrateGroupRow(row) : undefined;
+  }
+
+  public createGroup(rawInput: CreateGroupRequest, owner?: ActorIdentity): ChatGroup {
+    const input = CreateGroupRequestSchema.parse(rawInput);
+    const ownerActor = owner ?? this.getSelfIdentity();
+    const id = `grp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const inviteCode = `GRP-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+    const now = nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO chat_groups
+         (id, name, description, topic, owner_actor_id, require_join_approval, allow_agent_discussion, max_agent_turns, invite_code, banned_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim(),
+        input.description?.trim() || null,
+        input.topic?.trim() || null,
+        ownerActor.actorId,
+        input.requireJoinApproval === false ? 0 : 1,
+        input.allowAgentDiscussion === false ? 0 : 1,
+        input.maxAgentTurns ?? 3,
+        inviteCode,
+        now,
+        now,
+      );
+
+    const insertMember = this.db.prepare(
+      `INSERT OR IGNORE INTO group_members
+       (group_id, actor_id, handle, display_name, kind, role, muted, joined_at, added_by_actor_id)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+    insertMember.run(
+      id,
+      ownerActor.actorId,
+      ownerActor.handle,
+      ownerActor.displayName,
+      'human',
+      'owner',
+      now,
+      ownerActor.actorId,
+    );
+
+    for (const actorId of Array.from(new Set(input.memberActorIds ?? []))) {
+      if (actorId === ownerActor.actorId) continue;
+      const actor = this.getActorById(actorId);
+      if (!actor || actor.blocked) continue;
+      insertMember.run(
+        id,
+        actor.actorId,
+        actor.handle,
+        actor.displayName,
+        actor.kind,
+        actor.kind === 'agent' ? 'agent' : 'member',
+        now,
+        ownerActor.actorId,
+      );
+    }
+
+    this.appendSystemGroupMessage(id, `Group created by ${ownerActor.handle}`, ownerActor);
+    return this.getGroupById(id)!;
+  }
+
+  public updateGroup(
+    groupId: string,
+    rawPatch: UpdateGroupRequest,
+    actingActorId: string,
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    this.requireGroupMemberRole(existing, actingActorId, ['owner', 'admin']);
+
+    const patch = UpdateGroupRequestSchema.parse(rawPatch);
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE chat_groups
+         SET name = ?, description = ?, topic = ?, require_join_approval = ?, allow_agent_discussion = ?, max_agent_turns = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.description !== undefined
+          ? patch.description.trim() || null
+          : existing.description ?? null,
+        patch.topic !== undefined ? patch.topic.trim() || null : existing.topic ?? null,
+        patch.requireJoinApproval !== undefined
+          ? patch.requireJoinApproval
+            ? 1
+            : 0
+          : existing.requireJoinApproval
+            ? 1
+            : 0,
+        patch.allowAgentDiscussion !== undefined
+          ? patch.allowAgentDiscussion
+            ? 1
+            : 0
+          : existing.allowAgentDiscussion
+            ? 1
+            : 0,
+        patch.maxAgentTurns ?? existing.maxAgentTurns,
+        now,
+        groupId,
+      );
+    return this.getGroupById(groupId)!;
+  }
+
+  public deleteGroup(groupId: string, actingActorId: string): boolean {
+    const existing = this.getGroupById(groupId);
+    if (!existing) return false;
+    this.requireGroupMemberRole(existing, actingActorId, ['owner']);
+    this.db.prepare(`DELETE FROM group_members WHERE group_id = ?`).run(groupId);
+    this.db.prepare(`DELETE FROM group_join_requests WHERE group_id = ?`).run(groupId);
+    this.db.prepare(`DELETE FROM group_messages WHERE group_id = ?`).run(groupId);
+    const res = this.db.prepare(`DELETE FROM chat_groups WHERE id = ?`).run(groupId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  public addGroupMember(
+    groupId: string,
+    memberActor: ActorIdentity,
+    actingActorId: string,
+    role?: 'admin' | 'member' | 'agent',
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const acting = this.requireGroupMemberRole(existing, actingActorId, ['owner', 'admin']);
+    if (existing.bannedActorIds.includes(memberActor.actorId)) {
+      throw this.groupErr(
+        409,
+        'GROUP_BANNED',
+        `${memberActor.handle} is banned from this group. Unban them first.`,
+      );
+    }
+    const existingMember = existing.members.find((m) => m.actorId === memberActor.actorId);
+    if (existingMember) return existing;
+
+    const assignedRole: GroupRole =
+      memberActor.kind === 'agent'
+        ? 'agent'
+        : role === 'admin' && acting.role === 'owner'
+          ? 'admin'
+          : 'member';
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO group_members
+         (group_id, actor_id, handle, display_name, kind, role, muted, joined_at, added_by_actor_id)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        groupId,
+        memberActor.actorId,
+        memberActor.handle,
+        memberActor.displayName,
+        memberActor.kind,
+        assignedRole,
+        now,
+        actingActorId,
+      );
+    this.appendSystemGroupMessage(
+      groupId,
+      `${acting.handle} added ${memberActor.handle} (${assignedRole})`,
+    );
+    return this.getGroupById(groupId)!;
+  }
+
+  public updateGroupMember(
+    groupId: string,
+    targetActorId: string,
+    rawPatch: UpdateGroupMemberRequest,
+    actingActorId: string,
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const patch = UpdateGroupMemberRequestSchema.parse(rawPatch);
+    const acting = this.requireGroupMemberRole(existing, actingActorId, ['owner', 'admin']);
+    const target = existing.members.find((m) => m.actorId === targetActorId);
+    if (!target) {
+      throw this.groupErr(404, 'GROUP_MEMBER_NOT_FOUND', `Member ${targetActorId} not found`);
+    }
+    if (target.role === 'owner') {
+      throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Cannot change role or mute the group owner');
+    }
+
+    let nextRole = target.role;
+    if (patch.role !== undefined && patch.role !== target.role) {
+      if (acting.role !== 'owner') {
+        throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Only the group owner can promote or demote admins');
+      }
+      if (target.kind === 'agent' && patch.role !== 'agent') {
+        throw this.groupErr(400, 'GROUP_INVALID_ROLE', 'AI agents keep the agent role');
+      }
+      if (target.kind === 'human' && patch.role === 'agent') {
+        throw this.groupErr(400, 'GROUP_INVALID_ROLE', 'Human members cannot use agent role');
+      }
+      nextRole = patch.role;
+    }
+
+    let nextMuted = target.muted;
+    if (patch.muted !== undefined && patch.muted !== target.muted) {
+      if (acting.role === 'admin' && target.role === 'admin') {
+        throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Admins cannot mute another admin');
+      }
+      nextMuted = patch.muted;
+    }
+
+    this.db
+      .prepare(`UPDATE group_members SET role = ?, muted = ? WHERE group_id = ? AND actor_id = ?`)
+      .run(nextRole, nextMuted ? 1 : 0, groupId, targetActorId);
+
+    const changes: string[] = [];
+    if (nextRole !== target.role) changes.push(`role -> ${nextRole}`);
+    if (nextMuted !== target.muted) changes.push(nextMuted ? 'muted' : 'unmuted');
+    if (changes.length > 0) {
+      this.appendSystemGroupMessage(
+        groupId,
+        `${acting.handle} updated ${target.handle} (${changes.join(', ')})`,
+      );
+    }
+    return this.getGroupById(groupId)!;
+  }
+
+  public kickGroupMember(
+    groupId: string,
+    targetActorId: string,
+    actingActorId: string,
+    ban = false,
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const acting = this.requireGroupMemberRole(existing, actingActorId, ['owner', 'admin']);
+    const target = existing.members.find((m) => m.actorId === targetActorId);
+    if (!target) {
+      throw this.groupErr(404, 'GROUP_MEMBER_NOT_FOUND', `Member ${targetActorId} not found`);
+    }
+    if (target.role === 'owner') {
+      throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Cannot kick or ban the group owner');
+    }
+    if (acting.role === 'admin' && target.role === 'admin') {
+      throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Admins cannot kick or ban another admin');
+    }
+
+    this.db
+      .prepare(`DELETE FROM group_members WHERE group_id = ? AND actor_id = ?`)
+      .run(groupId, targetActorId);
+
+    const now = nowIso();
+    if (ban && !existing.bannedActorIds.includes(targetActorId)) {
+      const nextBanned = [...existing.bannedActorIds, targetActorId];
+      this.db
+        .prepare(`UPDATE chat_groups SET banned_ids_json = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify(nextBanned), now, groupId);
+    }
+
+    this.appendSystemGroupMessage(
+      groupId,
+      `${acting.handle} ${ban ? 'banned' : 'kicked'} ${target.handle}`,
+    );
+    return this.getGroupById(groupId)!;
+  }
+
+  public unbanGroupMember(
+    groupId: string,
+    targetActorId: string,
+    actingActorId: string,
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const acting = this.requireGroupMemberRole(existing, actingActorId, ['owner', 'admin']);
+    const nextBanned = existing.bannedActorIds.filter((id) => id !== targetActorId);
+    this.db
+      .prepare(`UPDATE chat_groups SET banned_ids_json = ?, updated_at = ? WHERE id = ?`)
+      .run(JSON.stringify(nextBanned), nowIso(), groupId);
+    this.appendSystemGroupMessage(groupId, `${acting.handle} unbanned ${targetActorId}`);
+    return this.getGroupById(groupId)!;
+  }
+
+  public transferGroupOwner(
+    groupId: string,
+    newOwnerActorId: string,
+    actingActorId: string,
+  ): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const currentOwner = this.requireGroupMemberRole(existing, actingActorId, ['owner']);
+    const target = existing.members.find((m) => m.actorId === newOwnerActorId);
+    if (!target || target.kind !== 'human') {
+      throw this.groupErr(
+        400,
+        'GROUP_INVALID_OWNER',
+        'Ownership can only be transferred to an existing human member',
+      );
+    }
+    const now = nowIso();
+    this.db
+      .prepare(`UPDATE group_members SET role = 'admin' WHERE group_id = ? AND actor_id = ?`)
+      .run(groupId, currentOwner.actorId);
+    this.db
+      .prepare(`UPDATE group_members SET role = 'owner', muted = 0 WHERE group_id = ? AND actor_id = ?`)
+      .run(groupId, newOwnerActorId);
+    this.db
+      .prepare(`UPDATE chat_groups SET owner_actor_id = ?, updated_at = ? WHERE id = ?`)
+      .run(newOwnerActorId, now, groupId);
+    this.appendSystemGroupMessage(
+      groupId,
+      `${currentOwner.handle} transferred group ownership to ${target.handle}`,
+    );
+    return this.getGroupById(groupId)!;
+  }
+
+  public listGroupJoinRequests(
+    groupId: string,
+    status?: GroupJoinRequestStatus,
+  ): GroupJoinRequest[] {
+    const rows = status
+      ? (this.db
+          .prepare(
+            `SELECT * FROM group_join_requests WHERE group_id = ? AND status = ? ORDER BY created_at DESC`,
+          )
+          .all(groupId, status) as RawRow[])
+      : (this.db
+          .prepare(`SELECT * FROM group_join_requests WHERE group_id = ? ORDER BY created_at DESC`)
+          .all(groupId) as RawRow[]);
+    return rows.map((r) => this.mapJoinRequestRow(r));
+  }
+
+  public createGroupJoinRequest(
+    groupId: string,
+    rawInput: CreateGroupJoinRequest,
+  ): { request: GroupJoinRequest; group: ChatGroup } {
+    const input = CreateGroupJoinRequestSchema.parse(rawInput);
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+
+    const self = this.getSelfIdentity();
+    const requesterActorId =
+      input.requesterActorId?.trim() ||
+      (input.requesterHandle
+        ? `req_${crypto.createHash('sha256').update(input.requesterHandle.trim().toLowerCase()).digest('hex').slice(0, 10)}`
+        : self.actorId);
+    const requesterHandle = normalizeHandle(
+      input.requesterHandle?.trim() || (requesterActorId === self.actorId ? self.handle : requesterActorId),
+    );
+    const requesterDisplayName = input.requesterDisplayName?.trim() || requesterHandle;
+    const requesterKind: ActorKind = input.requesterKind ?? 'human';
+
+    if (group.bannedActorIds.includes(requesterActorId)) {
+      throw this.groupErr(403, 'GROUP_BANNED', `${requesterHandle} is banned from this group`);
+    }
+    if (group.members.some((m) => m.actorId === requesterActorId)) {
+      throw this.groupErr(409, 'GROUP_ALREADY_MEMBER', `${requesterHandle} is already in this group`);
+    }
+
+    const existingPending = this.db
+      .prepare(
+        `SELECT * FROM group_join_requests WHERE group_id = ? AND requester_actor_id = ? AND status = 'pending' LIMIT 1`,
+      )
+      .get(groupId, requesterActorId) as RawRow | undefined;
+
+    const now = nowIso();
+    const id = existingPending
+      ? String(existingPending.id)
+      : `greq_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    if (existingPending) {
+      this.db
+        .prepare(
+          `UPDATE group_join_requests SET intro = ?, reason = ?, requester_handle = ?, requester_display_name = ? WHERE id = ?`,
+        )
+        .run(input.intro.trim(), input.reason.trim(), requesterHandle, requesterDisplayName, id);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO group_join_requests
+           (id, group_id, requester_actor_id, requester_handle, requester_display_name, requester_kind, intro, reason, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        )
+        .run(
+          id,
+          groupId,
+          requesterActorId,
+          requesterHandle,
+          requesterDisplayName,
+          requesterKind,
+          input.intro.trim(),
+          input.reason.trim(),
+          now,
+        );
+    }
+
+    if (!group.requireJoinApproval) {
+      return this.reviewGroupJoinRequest(
+        groupId,
+        id,
+        'approve',
+        group.ownerActorId,
+        'Auto-approved (open group)',
+      );
+    }
+
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+    const row = this.db
+      .prepare(`SELECT * FROM group_join_requests WHERE id = ?`)
+      .get(id) as RawRow;
+    return {
+      request: this.mapJoinRequestRow(row),
+      group: this.getGroupById(groupId)!,
+    };
+  }
+
+  public reviewGroupJoinRequest(
+    groupId: string,
+    requestId: string,
+    decision: 'approve' | 'reject',
+    actingActorId: string,
+    note?: string,
+  ): { request: GroupJoinRequest; group: ChatGroup } {
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const acting = this.requireGroupMemberRole(group, actingActorId, ['owner', 'admin']);
+
+    const reqRow = this.db
+      .prepare(`SELECT * FROM group_join_requests WHERE id = ? AND group_id = ?`)
+      .get(requestId, groupId) as RawRow | undefined;
+    if (!reqRow) {
+      throw this.groupErr(404, 'GROUP_REQUEST_NOT_FOUND', `Join request ${requestId} not found`);
+    }
+    const joinReq = this.mapJoinRequestRow(reqRow);
+    const now = nowIso();
+    const nextStatus: GroupJoinRequestStatus = decision === 'approve' ? 'approved' : 'rejected';
+
+    if (decision === 'approve') {
+      if (group.bannedActorIds.includes(joinReq.requesterActorId)) {
+        throw this.groupErr(403, 'GROUP_BANNED', 'Requester is banned from this group');
+      }
+      const assignedRole: GroupRole = joinReq.requesterKind === 'agent' ? 'agent' : 'member';
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO group_members
+           (group_id, actor_id, handle, display_name, kind, role, muted, joined_at, added_by_actor_id)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          groupId,
+          joinReq.requesterActorId,
+          joinReq.requesterHandle,
+          joinReq.requesterDisplayName,
+          joinReq.requesterKind,
+          assignedRole,
+          now,
+          actingActorId,
+        );
+      this.appendSystemGroupMessage(
+        groupId,
+        `${joinReq.requesterHandle} joined (${note?.trim() || 'approved by ' + acting.handle})`,
+      );
+    }
+
+    this.db
+      .prepare(
+        `UPDATE group_join_requests
+         SET status = ?, reviewed_by_actor_id = ?, reviewed_at = ?, review_note = ?
+         WHERE id = ?`,
+      )
+      .run(nextStatus, actingActorId, now, note?.trim() || null, requestId);
+
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+    const updatedReqRow = this.db
+      .prepare(`SELECT * FROM group_join_requests WHERE id = ?`)
+      .get(requestId) as RawRow;
+    return {
+      request: this.mapJoinRequestRow(updatedReqRow),
+      group: this.getGroupById(groupId)!,
+    };
+  }
+
+  public listGroupMessages(groupId: string, limit = 100): GroupMessage[] {
+    const safeLimit = Math.max(1, Math.min(limit, 500));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC LIMIT ?
+         ) ORDER BY created_at ASC`,
+      )
+      .all(groupId, safeLimit) as RawRow[];
+    return rows.map((r) => this.mapGroupMessageRow(r));
+  }
+
+  public createGroupMessage(
+    groupId: string,
+    input: {
+      senderActorId: string;
+      senderHandle: string;
+      senderDisplayName: string;
+      senderKind: ActorKind;
+      body: string;
+      kind?: GroupMessageKind;
+      replyToMessageId?: string;
+      handoffItemId?: string;
+    },
+  ): GroupMessage {
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+
+    const member = group.members.find((m) => m.actorId === input.senderActorId);
+    if (!member && input.kind !== 'system') {
+      throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Only group members can send messages');
+    }
+    if (member?.muted && input.kind !== 'system') {
+      throw this.groupErr(403, 'GROUP_MUTED', `${member.handle} is muted in this group`);
+    }
+
+    const id = `gmsg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = nowIso();
+    const kind = input.kind ?? 'chat';
+    this.db
+      .prepare(
+        `INSERT INTO group_messages
+         (id, group_id, sender_actor_id, sender_handle, sender_display_name, sender_kind, body, kind, reply_to_message_id, handoff_item_id, pinned, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        id,
+        groupId,
+        input.senderActorId,
+        input.senderHandle,
+        input.senderDisplayName,
+        input.senderKind,
+        input.body,
+        kind,
+        input.replyToMessageId ?? null,
+        input.handoffItemId ?? null,
+        now,
+      );
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+    const row = this.db.prepare(`SELECT * FROM group_messages WHERE id = ?`).get(id) as RawRow;
+    return this.mapGroupMessageRow(row);
+  }
+
+  public togglePinGroupMessage(
+    groupId: string,
+    messageId: string,
+    actingActorId: string,
+  ): ChatGroup {
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    this.requireGroupMemberRole(group, actingActorId, ['owner', 'admin']);
+    const msgRow = this.db
+      .prepare(`SELECT * FROM group_messages WHERE id = ? AND group_id = ?`)
+      .get(messageId, groupId) as RawRow | undefined;
+    if (!msgRow) throw this.groupErr(404, 'GROUP_MSG_NOT_FOUND', `Message ${messageId} not found`);
+
+    const currentlyPinned = Number(msgRow.pinned ?? 0) === 1;
+    const nextPinnedId = currentlyPinned ? null : messageId;
+    this.db.prepare(`UPDATE group_messages SET pinned = 0 WHERE group_id = ?`).run(groupId);
+    if (!currentlyPinned) {
+      this.db.prepare(`UPDATE group_messages SET pinned = 1 WHERE id = ?`).run(messageId);
+    }
+    this.db
+      .prepare(`UPDATE chat_groups SET pinned_message_id = ?, updated_at = ? WHERE id = ?`)
+      .run(nextPinnedId, nowIso(), groupId);
+    return this.getGroupById(groupId)!;
   }
 
   public getActorById(actorId: string): ActorIdentity | undefined {

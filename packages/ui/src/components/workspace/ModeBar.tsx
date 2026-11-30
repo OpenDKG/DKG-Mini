@@ -36,7 +36,7 @@ export function ModeBar({
       aria-label="Workspace modes"
       aria-orientation="horizontal"
       className={cn(
-        'grid grid-cols-6 gap-1 rounded-[18px] p-1 cozy-morph',
+        'grid grid-cols-7 gap-0.5 rounded-[18px] p-1 cozy-morph',
         variant === 'mobile-bottom' ? 'w-full' : '',
       )}
       style={{

@@ -47,6 +47,7 @@ import {
   type AgentRuntime,
   type AuthSessionState,
   type BotMood,
+  type ChatGroup,
   type ChecklistStep,
   type ClipboardEntry,
   type DkgStatus,
@@ -194,6 +195,10 @@ const PlanWorkspace = lazy(() =>
 const MessageWorkspace = lazy(() =>
   import('./components/workspace/MessageWorkspace').then((m) => ({ default: m.MessageWorkspace })),
 );
+import type { GroupDiscussionState } from './components/workspace/GroupWorkspace';
+const GroupWorkspace = lazy(() =>
+  import('./components/workspace/GroupWorkspace').then((m) => ({ default: m.GroupWorkspace })),
+);
 const HandoffWorkspace = lazy(() =>
   import('./components/workspace/HandoffWorkspace').then((m) => ({ default: m.HandoffWorkspace })),
 );
@@ -266,6 +271,11 @@ export function App() {
   const [localAgents, setLocalAgents] = useState<ActorIdentity[]>([]);
   const [contacts, setContacts] = useState<ActorIdentity[]>([]);
   const [teams, setTeams] = useState<TeamGroup[]>([]);
+  const [groups, setGroups] = useState<ChatGroup[]>([]);
+  const [discussionByGroup, setDiscussionByGroup] = useState<
+    Record<string, GroupDiscussionState>
+  >({});
+  const [groupWsTick, setGroupWsTick] = useState(0);
   const [dkgStatus, setDkgStatus] = useState<DkgStatus | null>(null);
   const [servicesHealth, setServicesHealth] = useState<ServicesHealthSnapshot | null>(null);
   const [wikiStatus, setWikiStatus] = useState<DkgWikiStatus | null>(null);
@@ -862,6 +872,7 @@ export function App() {
         fetchedStaging,
         fetchedClipboard,
         fetchedTeams,
+        fetchedGroups,
       ] = await Promise.all([
         daemonApi.getHealth(),
         daemonApi.getItems(),
@@ -871,6 +882,7 @@ export function App() {
         daemonApi.getStaging().catch(() => []),
         daemonApi.getClipboardHistory().catch(() => []),
         daemonApi.getTeams().catch(() => []),
+        daemonApi.getGroups().catch(() => []),
       ]);
 
       if (health.ok) setDaemonOnline(true);
@@ -881,6 +893,7 @@ export function App() {
       setLocalAgents(selfRes.agents ?? []);
       setContacts(fetchedContacts);
       setTeams(fetchedTeams);
+      setGroups(fetchedGroups);
       setRuns((prev) => mergeRunList(prev, fetchedHandoffs.runs, requestedAt));
       setStagedAttachments(fetchedStaging);
       setClipboardHistory(fetchedClipboard.slice(0, 20));
@@ -1132,6 +1145,42 @@ export function App() {
                 }
               })
               .catch(() => {});
+            break;
+          case 'group_updated':
+            setGroups((prev) => {
+              const exists = prev.some((g) => g.id === event.group.id);
+              const next = exists
+                ? prev.map((g) => (g.id === event.group.id ? event.group : g))
+                : [event.group, ...prev];
+              return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            });
+            setGroupWsTick((n) => n + 1);
+            break;
+          case 'group_deleted':
+            setGroups((prev) => prev.filter((g) => g.id !== event.groupId));
+            setDiscussionByGroup((prev) => {
+              if (!prev[event.groupId]) return prev;
+              const next = { ...prev };
+              delete next[event.groupId];
+              return next;
+            });
+            setGroupWsTick((n) => n + 1);
+            break;
+          case 'group_message':
+          case 'group_join_request':
+            setGroupWsTick((n) => n + 1);
+            break;
+          case 'group_discussion_state':
+            setDiscussionByGroup((prev) => ({
+              ...prev,
+              [event.groupId]: {
+                running: event.running,
+                activeAgentHandle: event.activeAgentHandle,
+                turn: event.turn,
+                maxTurns: event.maxTurns,
+              },
+            }));
+            setGroupWsTick((n) => n + 1);
             break;
         }
       },
@@ -1413,13 +1462,14 @@ export function App() {
       reminder: 0,
       plan: 0,
       message: 0,
+      group: groups.length,
       handoff: 0,
     } satisfies Record<WorkspaceMode, number>;
     for (const item of items) {
       map[item.mode] += 1;
     }
     return map;
-  }, [items]);
+  }, [items, groups.length]);
 
   const unreadCount = useMemo(() => {
     const pendingMsgs = items.filter(
@@ -3970,6 +4020,24 @@ export function App() {
                           onDelete={handleDeleteItem}
                         />
                       )}
+                      {activeMode === 'group' && (
+                        <GroupWorkspace
+                          groups={groups}
+                          selfIdentity={selfIdentity}
+                          contacts={contacts}
+                          localAgents={localAgents}
+                          runs={runs}
+                          discussionByGroup={discussionByGroup}
+                          wsEventTick={groupWsTick}
+                          daemonOnline={daemonOnline}
+                          customization={customization}
+                          onGroupsChanged={refreshAll}
+                          onFocusHandoff={(itemId) => {
+                            setFocusedItemId(itemId);
+                            setActiveMode('handoff');
+                          }}
+                        />
+                      )}
                       {activeMode === 'handoff' && (
                         <HandoffWorkspace
                           items={modeItems}
@@ -4053,71 +4121,73 @@ export function App() {
                     </AnimatePresence>
                   </Suspense>
 
-                  <MagicInput
-                    activeMode={activeMode}
-                    sendBlockedHint={
-                      activeMode === 'message' &&
-                      (selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient]).every(
-                        (r) => r.kind === 'self',
-                      )
-                        ? 'Choose who gets this'
-                        : undefined
-                    }
-                    daemonOnline={daemonOnline}
-                    selfIdentity={selfIdentity}
-                    localAgents={localAgents}
-                    contacts={contacts}
-                    selectedRecipient={selectedRecipient}
-                    selectedRecipients={selectedRecipients}
-                    visibility={visibility}
-                    teams={teams}
-                    submitting={submitting}
-                    customization={customization}
-                    attachedFiles={attachedFiles}
-                    dropShelfOpen={dropShelfOpen}
-                    injectedText={injectedDraft}
-                    onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
-                    onDetachFile={(id) => {
-                      cancelWaitingSave(CHANGED_HINT);
-                      setAttachedIds((prev) => prev.filter((x) => x !== id));
-                    }}
-                    saveNotice={composerSaveNotice}
-                    unattachedFileCount={shelfQueue.length}
-                    onShowDropShelf={() => setDropShelfOpen(true)}
-                    onToggleVoiceTts={() =>
-                      updateCustomization({
-                        ...customization,
-                        voiceTtsEnabled: !customization.voiceTtsEnabled,
-                      })
-                    }
-                    onVoiceActiveChange={(active) => {
-                      setVoiceActive(active);
-                      if (!submitting && botMood !== 'alert' && botMood !== 'error') {
-                        setBotMood(active ? 'listening' : 'idle');
+                  {activeMode !== 'group' && (
+                    <MagicInput
+                      activeMode={activeMode}
+                      sendBlockedHint={
+                        activeMode === 'message' &&
+                        (selectedRecipients.length > 0 ? selectedRecipients : [selectedRecipient]).every(
+                          (r) => r.kind === 'self',
+                        )
+                          ? 'Choose who gets this'
+                          : undefined
                       }
-                    }}
-                    onExecuteMicroCommand={handleExecuteMicroCommand}
-                    onChangeRecipient={(next) => {
-                      cancelWaitingSave(CHANGED_HINT);
-                      setSelectedRecipient(next);
-                    }}
-                    onChangeRecipients={(next) => {
-                      cancelWaitingSave(CHANGED_HINT);
-                      setSelectedRecipients(next);
-                    }}
-                    onChangeVisibility={(next) => {
-                      cancelWaitingSave(CHANGED_HINT);
-                      setVisibility(next);
-                    }}
-                    onPopoverOpenChange={setAnyPopoverOpen}
-                    onTypingChange={(typing) => {
-                      setIsTyping(typing);
-                      if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
-                        setBotMood(typing ? 'listening' : 'idle');
+                      daemonOnline={daemonOnline}
+                      selfIdentity={selfIdentity}
+                      localAgents={localAgents}
+                      contacts={contacts}
+                      selectedRecipient={selectedRecipient}
+                      selectedRecipients={selectedRecipients}
+                      visibility={visibility}
+                      teams={teams}
+                      submitting={submitting}
+                      customization={customization}
+                      attachedFiles={attachedFiles}
+                      dropShelfOpen={dropShelfOpen}
+                      injectedText={injectedDraft}
+                      onToggleDropShelf={() => setDropShelfOpen((o) => !o)}
+                      onDetachFile={(id) => {
+                        cancelWaitingSave(CHANGED_HINT);
+                        setAttachedIds((prev) => prev.filter((x) => x !== id));
+                      }}
+                      saveNotice={composerSaveNotice}
+                      unattachedFileCount={shelfQueue.length}
+                      onShowDropShelf={() => setDropShelfOpen(true)}
+                      onToggleVoiceTts={() =>
+                        updateCustomization({
+                          ...customization,
+                          voiceTtsEnabled: !customization.voiceTtsEnabled,
+                        })
                       }
-                    }}
-                    onSubmit={handleMagicSubmit}
-                  />
+                      onVoiceActiveChange={(active) => {
+                        setVoiceActive(active);
+                        if (!submitting && botMood !== 'alert' && botMood !== 'error') {
+                          setBotMood(active ? 'listening' : 'idle');
+                        }
+                      }}
+                      onExecuteMicroCommand={handleExecuteMicroCommand}
+                      onChangeRecipient={(next) => {
+                        cancelWaitingSave(CHANGED_HINT);
+                        setSelectedRecipient(next);
+                      }}
+                      onChangeRecipients={(next) => {
+                        cancelWaitingSave(CHANGED_HINT);
+                        setSelectedRecipients(next);
+                      }}
+                      onChangeVisibility={(next) => {
+                        cancelWaitingSave(CHANGED_HINT);
+                        setVisibility(next);
+                      }}
+                      onPopoverOpenChange={setAnyPopoverOpen}
+                      onTypingChange={(typing) => {
+                        setIsTyping(typing);
+                        if (!submitting && !voiceActive && botMood !== 'alert' && botMood !== 'error') {
+                          setBotMood(typing ? 'listening' : 'idle');
+                        }
+                      }}
+                      onSubmit={handleMagicSubmit}
+                    />
+                  )}
                 </div>
 
                 {/* Mobile PWA Thumb Bottom Bar (< 640px) */}

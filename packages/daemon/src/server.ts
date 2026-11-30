@@ -6,10 +6,15 @@ import path from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import {
   AddContactRequestSchema,
+  AddGroupMemberRequestSchema,
   AgentHandoffPayloadSchema,
   AiAssistRequestSchema,
+  CreateGroupJoinRequestSchema,
+  CreateGroupRequestSchema,
   CreateItemRequestSchema,
   CreateTeamRequestSchema,
+  GroupDiscussRequestSchema,
+  GroupHandoffRequestSchema,
   GuardModeSchema,
   GuardSourceSchema,
   InboxAckRequestSchema,
@@ -18,8 +23,12 @@ import {
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
   ReorderItemsRequestSchema,
+  ReviewGroupJoinRequestSchema,
+  SendGroupMessageRequestSchema,
   TrustLevelSchema,
   UpdateContactRequestSchema,
+  UpdateGroupMemberRequestSchema,
+  UpdateGroupRequestSchema,
   UpdateItemRequestSchema,
   UpdateTeamRequestSchema,
   WorkspaceItemSchema,
@@ -35,6 +44,7 @@ import {
 } from '@dkg-mini/shared';
 import { z } from 'zod';
 import { runAiAssist } from './ai/assist.js';
+import { GroupDiscussionOrchestrator } from './ai/group-discussion.js';
 import { parseIntent, type FetchLike } from './ai/parser.js';
 import { AgentRunner, type AgentStepExecutor } from './ai/runner.js';
 import { AUTH_LOGIN_ASSERTION_SETTING, buildSignedInviteCard } from './auth-assertion.js';
@@ -727,6 +737,15 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     onRunStatusChange: async (run, item) => {
       await dkg.publishHandoffStatusToSwm(run, item);
     },
+  });
+
+  const groupDiscussion = new GroupDiscussionOrchestrator({
+    store,
+    config,
+    guard,
+    broadcast,
+    resolveAiApiKey,
+    fetchFn: options.fetchFn,
   });
 
   const captures = new CaptureStore(() => ensureCapturesDir(dataDir));
@@ -1853,6 +1872,344 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       }
 
       // -----------------------------------------------------------------------
+      // Telegram-style Groups, Roles, Join Requests & Multi-Agent Discussions
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/groups') {
+        sendJson(res, 200, { groups: store.listGroups() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/groups') {
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = CreateGroupRequestSchema.parse(rawBody);
+        const group = store.createGroup(input, store.getSelfIdentity());
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 201, { group });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/groups/join') {
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = CreateGroupJoinRequestSchema.parse(rawBody);
+        if (!input.inviteCode?.trim()) {
+          throw new HttpError(400, 'inviteCode is required to request joining a group');
+        }
+        const targetGroup = store.findGroupByInviteCode(input.inviteCode);
+        if (!targetGroup) {
+          throw new HttpError(404, `No group found for invite code ${input.inviteCode}`);
+        }
+        const result = store.createGroupJoinRequest(targetGroup.id, input);
+        broadcast({ type: 'group_join_request', groupId: targetGroup.id, request: result.request });
+        broadcast({ type: 'group_updated', group: result.group });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const groupJoinReqReviewMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/join-requests\/([^/]+)\/review$/,
+      );
+      if (method === 'POST' && groupJoinReqReviewMatch) {
+        const groupId = decodeURIComponent(groupJoinReqReviewMatch[1]);
+        const reqId = decodeURIComponent(groupJoinReqReviewMatch[2]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = ReviewGroupJoinRequestSchema.parse(rawBody);
+        const result = store.reviewGroupJoinRequest(
+          groupId,
+          reqId,
+          input.decision,
+          store.getSelfIdentity().actorId,
+          input.note,
+        );
+        broadcast({ type: 'group_updated', group: result.group });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const groupJoinReqsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/join-requests$/);
+      if (groupJoinReqsMatch) {
+        const groupId = decodeURIComponent(groupJoinReqsMatch[1]);
+        if (method === 'GET') {
+          if (!store.getGroupById(groupId)) throw new HttpError(404, `Group ${groupId} not found`);
+          sendJson(res, 200, { requests: store.listGroupJoinRequests(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+          const input = CreateGroupJoinRequestSchema.parse(rawBody);
+          const result = store.createGroupJoinRequest(groupId, input);
+          broadcast({ type: 'group_join_request', groupId, request: result.request });
+          broadcast({ type: 'group_updated', group: result.group });
+          sendJson(res, 201, result);
+          return;
+        }
+      }
+
+      const groupMemberActionMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/members\/([^/]+)\/(kick|ban|unban)$/,
+      );
+      if (method === 'POST' && groupMemberActionMatch) {
+        const groupId = decodeURIComponent(groupMemberActionMatch[1]);
+        const targetActorId = decodeURIComponent(groupMemberActionMatch[2]);
+        const action = groupMemberActionMatch[3];
+        const selfId = store.getSelfIdentity().actorId;
+        const group =
+          action === 'unban'
+            ? store.unbanGroupMember(groupId, targetActorId, selfId)
+            : store.kickGroupMember(groupId, targetActorId, selfId, action === 'ban');
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { group });
+        return;
+      }
+
+      const groupMemberMatch = pathname.match(/^\/api\/groups\/([^/]+)\/members\/([^/]+)$/);
+      if (method === 'PATCH' && groupMemberMatch) {
+        const groupId = decodeURIComponent(groupMemberMatch[1]);
+        const targetActorId = decodeURIComponent(groupMemberMatch[2]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const patch = UpdateGroupMemberRequestSchema.parse(rawBody);
+        const group = store.updateGroupMember(
+          groupId,
+          targetActorId,
+          patch,
+          store.getSelfIdentity().actorId,
+        );
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { group });
+        return;
+      }
+
+      const groupMembersMatch = pathname.match(/^\/api\/groups\/([^/]+)\/members$/);
+      if (method === 'POST' && groupMembersMatch) {
+        const groupId = decodeURIComponent(groupMembersMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = AddGroupMemberRequestSchema.parse(rawBody);
+        const memberActor = store.getActorById(input.actorId);
+        if (!memberActor) {
+          throw new HttpError(404, `Actor ${input.actorId} not found`);
+        }
+        const group = store.addGroupMember(
+          groupId,
+          memberActor,
+          store.getSelfIdentity().actorId,
+          input.role,
+        );
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { group });
+        return;
+      }
+
+      const groupTransferOwnerMatch = pathname.match(/^\/api\/groups\/([^/]+)\/transfer-owner$/);
+      if (method === 'POST' && groupTransferOwnerMatch) {
+        const groupId = decodeURIComponent(groupTransferOwnerMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z.object({ newOwnerActorId: z.string().min(1) }).parse(rawBody);
+        const group = store.transferGroupOwner(
+          groupId,
+          input.newOwnerActorId,
+          store.getSelfIdentity().actorId,
+        );
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { group });
+        return;
+      }
+
+      const groupPinMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages\/([^/]+)\/pin$/);
+      if (method === 'POST' && groupPinMatch) {
+        const groupId = decodeURIComponent(groupPinMatch[1]);
+        const msgId = decodeURIComponent(groupPinMatch[2]);
+        const group = store.togglePinGroupMessage(
+          groupId,
+          msgId,
+          store.getSelfIdentity().actorId,
+        );
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { group });
+        return;
+      }
+
+      const groupMessagesMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages$/);
+      if (groupMessagesMatch) {
+        const groupId = decodeURIComponent(groupMessagesMatch[1]);
+        if (method === 'GET') {
+          if (!store.getGroupById(groupId)) throw new HttpError(404, `Group ${groupId} not found`);
+          const limitParam = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+          const limit = Number.isFinite(limitParam) ? limitParam : 100;
+          sendJson(res, 200, { messages: store.listGroupMessages(groupId, limit) });
+          return;
+        }
+        if (method === 'POST') {
+          const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
+          const input = SendGroupMessageRequestSchema.parse(rawBody);
+          const self = store.getSelfIdentity();
+          const message = store.createGroupMessage(groupId, {
+            senderActorId: self.actorId,
+            senderHandle: self.handle,
+            senderDisplayName: self.displayName,
+            senderKind: 'human',
+            body: input.body,
+            kind: 'chat',
+            replyToMessageId: input.replyToMessageId,
+          });
+          broadcast({ type: 'group_message', groupId, message });
+          const group = store.getGroupById(groupId)!;
+          broadcast({ type: 'group_updated', group });
+
+          const groupAgents = group.members.filter((m) => m.kind === 'agent' && !m.muted);
+          const lowerBody = input.body.toLowerCase();
+          const mentionedHandles = groupAgents
+            .filter((a) => lowerBody.includes(a.handle.toLowerCase()))
+            .map((a) => a.handle);
+          if (
+            groupAgents.length > 0 &&
+            (input.triggerAgents === true || mentionedHandles.length > 0)
+          ) {
+            void groupDiscussion.triggerDiscussion({
+              groupId,
+              topic: input.body,
+              mentionedHandles: mentionedHandles.length > 0 ? mentionedHandles : undefined,
+            });
+          }
+
+          sendJson(res, 201, { message, group });
+          return;
+        }
+      }
+
+      const groupHandoffMatch = pathname.match(/^\/api\/groups\/([^/]+)\/handoff$/);
+      if (method === 'POST' && groupHandoffMatch) {
+        const groupId = decodeURIComponent(groupHandoffMatch[1]);
+        const group = store.getGroupById(groupId);
+        if (!group) throw new HttpError(404, `Group ${groupId} not found`);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
+        const input = GroupHandoffRequestSchema.parse(rawBody);
+        const self = store.getSelfIdentity();
+        const senderMember = group.members.find((m) => m.actorId === self.actorId);
+        if (!senderMember || senderMember.muted) {
+          throw new HttpError(403, 'You must be an unmuted group member to send a group handoff');
+        }
+        const targetMember = group.members.find(
+          (m) => m.actorId === input.targetActorId && m.kind === 'agent',
+        );
+        if (!targetMember) {
+          throw new HttpError(404, `Agent member ${input.targetActorId} not found in group`);
+        }
+
+        const actorInfo = store.getActorById(targetMember.actorId);
+        const targetRuntime = actorInfo?.agentRuntime ?? 'opencode';
+        const recentTranscript = store
+          .listGroupMessages(groupId, 8)
+          .map((m) => `${m.senderHandle}: ${m.body}`)
+          .join('\n');
+
+        const handoffPayload = AgentHandoffPayloadSchema.parse({
+          taskId: `grp_task_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+          sourceActorId: self.actorId,
+          sourceHandle: self.handle,
+          targetActorId: targetMember.actorId,
+          targetHandle: targetMember.handle,
+          targetAgentRuntime: targetRuntime,
+          instructions: input.instructions,
+          contextNotes: recentTranscript ? [`Group "${group.name}" context:\n${recentTranscript}`] : [],
+          maxSteps: input.maxSteps ?? 15,
+          requireApproval: input.requireApproval ?? true,
+        });
+
+        const item = store.createItem({
+          mode: 'handoff',
+          title: `[Group: ${group.name}] ${input.instructions.slice(0, 64)}`,
+          body: input.instructions,
+          recipient: {
+            kind: 'agent',
+            actorId: targetMember.actorId,
+            handle: targetMember.handle,
+            displayName: targetMember.displayName,
+          },
+          targetAgent: targetRuntime,
+          handoff: handoffPayload,
+          visibility: 'private',
+        });
+        broadcast({ type: 'item_created', item });
+        const run = runnerRef.startRun(item);
+        const message = store.createGroupMessage(groupId, {
+          senderActorId: self.actorId,
+          senderHandle: self.handle,
+          senderDisplayName: self.displayName,
+          senderKind: 'human',
+          body: `Dispatched handoff to ${targetMember.handle}: ${input.instructions}`,
+          kind: 'handoff',
+          handoffItemId: item.id,
+        });
+        broadcast({ type: 'group_message', groupId, message });
+        const updatedGroup = store.getGroupById(groupId)!;
+        broadcast({ type: 'group_updated', group: updatedGroup });
+        sendJson(res, 201, { item, run, message, group: updatedGroup });
+        return;
+      }
+
+      const groupDiscussStopMatch = pathname.match(/^\/api\/groups\/([^/]+)\/discuss\/stop$/);
+      if (method === 'POST' && groupDiscussStopMatch) {
+        const groupId = decodeURIComponent(groupDiscussStopMatch[1]);
+        const stopped = groupDiscussion.stop(groupId);
+        sendJson(res, 200, { stopped });
+        return;
+      }
+
+      const groupDiscussMatch = pathname.match(/^\/api\/groups\/([^/]+)\/discuss$/);
+      if (method === 'POST' && groupDiscussMatch) {
+        const groupId = decodeURIComponent(groupDiscussMatch[1]);
+        const group = store.getGroupById(groupId);
+        if (!group) throw new HttpError(404, `Group ${groupId} not found`);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = GroupDiscussRequestSchema.parse(rawBody);
+        const agents = group.members.filter((m) => m.kind === 'agent' && !m.muted);
+        if (agents.length === 0) {
+          throw new HttpError(400, 'Add at least one active AI agent to the group first');
+        }
+        const maxTurns = group.allowAgentDiscussion
+          ? Math.max(1, Math.min(input.maxTurns ?? group.maxAgentTurns, 6))
+          : 1;
+        void groupDiscussion.triggerDiscussion({
+          groupId,
+          topic: input.topic,
+          maxTurns,
+        });
+        sendJson(res, 202, { started: true, maxTurns });
+        return;
+      }
+
+      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
+      if (groupMatch) {
+        const groupId = decodeURIComponent(groupMatch[1]);
+        if (method === 'GET') {
+          const group = store.getGroupById(groupId);
+          if (!group) throw new HttpError(404, `Group ${groupId} not found`);
+          sendJson(res, 200, {
+            group,
+            messages: store.listGroupMessages(groupId, 120),
+            joinRequests: store.listGroupJoinRequests(groupId),
+            discussionRunning: groupDiscussion.isRunning(groupId),
+          });
+          return;
+        }
+        if (method === 'PATCH') {
+          const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+          const patch = UpdateGroupRequestSchema.parse(rawBody);
+          const group = store.updateGroup(groupId, patch, store.getSelfIdentity().actorId);
+          broadcast({ type: 'group_updated', group });
+          sendJson(res, 200, { group });
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = store.deleteGroup(groupId, store.getSelfIdentity().actorId);
+          if (!deleted) throw new HttpError(404, `Group ${groupId} not found`);
+          groupDiscussion.stop(groupId);
+          broadcast({ type: 'group_deleted', groupId });
+          sendJson(res, 200, { deleted: true, id: groupId });
+          return;
+        }
+      }
+
+      // -----------------------------------------------------------------------
       // Inbox & Acknowledgements
       // -----------------------------------------------------------------------
       const inboxMatch = pathname.match(/^\/api\/inbox\/([^/]+)$/);
@@ -2711,6 +3068,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   const close = async (): Promise<void> => {
     scheduler.stop();
+    groupDiscussion.stopAll();
     healthSupervisor.stop();
     dkg.stopPolling();
     // #219: stop a supervised node process on shutdown without clearing the enabled setting.

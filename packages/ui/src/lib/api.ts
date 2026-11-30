@@ -6,12 +6,19 @@ import type {
   AiAssistResponse,
   AuthSessionState,
   BlackboxStatus,
+  ChatGroup,
   ClipboardEntry,
+  CreateGroupJoinRequest,
+  CreateGroupRequest,
   CreateItemRequest,
   CreateTeamRequest,
   DaemonWsEvent,
   DkgStatus,
   DkgWikiStatus,
+  GroupDiscussRequest,
+  GroupHandoffRequest,
+  GroupJoinRequest,
+  GroupMessage,
   GuardMode,
   GuardScanResult,
   GuardSource,
@@ -23,12 +30,16 @@ import type {
   ParseIntentResult,
   RegisterAgentRequest,
   ReorderItemsRequest,
+  ReviewGroupJoinRequest,
   SandboxPolicy,
   SecurityEvent,
+  SendGroupMessageRequest,
   ServicesHealthSnapshot,
   StagedAttachment,
   TeamGroup,
   UpdateContactRequest,
+  UpdateGroupMemberRequest,
+  UpdateGroupRequest,
   UpdateItemRequest,
   UpdateStatus,
   UpdateTeamRequest,
@@ -1083,6 +1094,162 @@ export const daemonApi = {
     apiFetch<WikiPromoteResponse>('/api/wiki/promote', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getGroups: () =>
+    apiFetch<{ groups: ChatGroup[] }>('/api/groups').then((r) => r.groups),
+
+  createGroup: (payload: CreateGroupRequest) =>
+    apiFetch<{ group: ChatGroup }>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getGroup: (groupId: string) =>
+    apiFetch<{
+      group: ChatGroup;
+      messages: GroupMessage[];
+      joinRequests: GroupJoinRequest[];
+      discussionRunning: boolean;
+    }>(`/api/groups/${encodeURIComponent(groupId)}`),
+
+  updateGroup: (groupId: string, payload: UpdateGroupRequest) =>
+    apiFetch<{ group: ChatGroup }>(`/api/groups/${encodeURIComponent(groupId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGroup: (groupId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(`/api/groups/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+    }),
+
+  addGroupMember: (
+    groupId: string,
+    payload: { actorId: string; role?: 'admin' | 'member' | 'agent' },
+  ) =>
+    apiFetch<{ group: ChatGroup }>(`/api/groups/${encodeURIComponent(groupId)}/members`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateGroupMember: (
+    groupId: string,
+    actorId: string,
+    payload: UpdateGroupMemberRequest,
+  ) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(actorId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  kickGroupMember: (groupId: string, actorId: string) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(actorId)}/kick`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+
+  banGroupMember: (groupId: string, actorId: string) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(actorId)}/ban`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+
+  unbanGroupMember: (groupId: string, actorId: string) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(actorId)}/unban`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+
+  transferGroupOwner: (groupId: string, newOwnerActorId: string) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/transfer-owner`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newOwnerActorId }),
+      },
+    ),
+
+  joinGroupByCode: (payload: CreateGroupJoinRequest) =>
+    apiFetch<{ request: GroupJoinRequest; group: ChatGroup }>('/api/groups/join', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  submitGroupJoinRequest: (groupId: string, payload: CreateGroupJoinRequest) =>
+    apiFetch<{ request: GroupJoinRequest; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/join-requests`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  reviewGroupJoinRequest: (
+    groupId: string,
+    requestId: string,
+    payload: ReviewGroupJoinRequest,
+  ) =>
+    apiFetch<{ request: GroupJoinRequest; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/join-requests/${encodeURIComponent(requestId)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  sendGroupMessage: (groupId: string, payload: SendGroupMessageRequest) =>
+    apiFetch<{ message: GroupMessage; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  togglePinGroupMessage: (groupId: string, messageId: string) =>
+    apiFetch<{ group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+
+  dispatchGroupHandoff: (groupId: string, payload: GroupHandoffRequest) =>
+    apiFetch<{ item: WorkspaceItem; run: HandoffRun; message: GroupMessage; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/handoff`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  startGroupDiscussion: (groupId: string, payload: GroupDiscussRequest = {}) =>
+    apiFetch<{ started: boolean; maxTurns: number }>(
+      `/api/groups/${encodeURIComponent(groupId)}/discuss`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  stopGroupDiscussion: (groupId: string) =>
+    apiFetch<{ stopped: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/discuss/stop`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 };
 

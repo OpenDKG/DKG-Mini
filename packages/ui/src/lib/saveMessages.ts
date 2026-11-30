@@ -9,6 +9,7 @@ const MODE_PLACE: Record<PendingSave['mode'], string> = {
   reminder: 'Reminders',
   plan: 'Plans',
   message: 'Chat',
+  group: 'Groups',
   handoff: 'Handoff',
 };
 
