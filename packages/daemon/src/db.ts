@@ -13,11 +13,15 @@ import {
   ClipboardEntrySchema,
   CreateGroupJoinRequestSchema,
   CreateGroupRequestSchema,
+  CreateGroupReportRequestSchema,
   CreateItemRequestSchema,
   CreateTeamRequestSchema,
   GroupJoinRequestSchema,
   GroupMemberSchema,
   GroupMessageSchema,
+  GroupReportReasonSchema,
+  GroupReportSchema,
+  GroupReportStatusSchema,
   GroupRoleSchema,
   GuardFindingSchema,
   GuardModeSchema,
@@ -57,6 +61,7 @@ import {
   type ClipboardEntry,
   type CreateGroupJoinRequest,
   type CreateGroupRequest,
+  type CreateGroupReportRequest,
   type CreateItemRequest,
   type CreateTeamRequest,
   type GroupJoinRequest,
@@ -64,6 +69,8 @@ import {
   type GroupMember,
   type GroupMessage,
   type GroupMessageKind,
+  type GroupReport,
+  type GroupReportStatus,
   type GroupRole,
   type GuardFinding,
   type GuardMode,
@@ -757,6 +764,8 @@ export class DaemonStore {
         require_join_approval INTEGER NOT NULL DEFAULT 1,
         allow_agent_discussion INTEGER NOT NULL DEFAULT 1,
         max_agent_turns INTEGER NOT NULL DEFAULT 3,
+        slow_mode_seconds INTEGER NOT NULL DEFAULT 0,
+        max_members INTEGER NOT NULL DEFAULT 250,
         invite_code TEXT NOT NULL,
         banned_ids_json TEXT NOT NULL DEFAULT '[]',
         pinned_message_id TEXT,
@@ -813,6 +822,27 @@ export class DaemonStore {
       CREATE INDEX IF NOT EXISTS idx_group_messages_group_created
         ON group_messages(group_id, created_at ASC);
 
+      CREATE TABLE IF NOT EXISTS group_reports (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        message_id TEXT,
+        reported_actor_id TEXT,
+        reported_handle TEXT,
+        reporter_actor_id TEXT NOT NULL,
+        reporter_handle TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        details TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution_action TEXT,
+        resolution_note TEXT,
+        resolved_by_actor_id TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_group_reports_group_status
+        ON group_reports(group_id, status, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS registered_users (
         user_id TEXT PRIMARY KEY,
         actor_id TEXT NOT NULL UNIQUE,
@@ -830,6 +860,14 @@ export class DaemonStore {
       CREATE INDEX IF NOT EXISTS idx_registered_users_handle ON registered_users(handle);
       CREATE INDEX IF NOT EXISTS idx_registered_users_email ON registered_users(email);
     `);
+
+    const chatGroupCols = this.db.prepare(`PRAGMA table_info(chat_groups)`).all() as RawRow[];
+    if (!chatGroupCols.some((c) => String(c.name) === 'slow_mode_seconds')) {
+      this.db.exec(`ALTER TABLE chat_groups ADD COLUMN slow_mode_seconds INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!chatGroupCols.some((c) => String(c.name) === 'max_members')) {
+      this.db.exec(`ALTER TABLE chat_groups ADD COLUMN max_members INTEGER NOT NULL DEFAULT 250;`);
+    }
 
     const registeredUserCols = this.db.prepare(`PRAGMA table_info(registered_users)`).all() as RawRow[];
     if (!registeredUserCols.some((c) => String(c.name) === 'public_key')) {
@@ -2414,6 +2452,11 @@ export class DaemonStore {
         `SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM group_messages WHERE group_id = ?`,
       )
       .get(groupId) as RawRow | undefined;
+    const reportRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM group_reports WHERE group_id = ? AND status = 'open'`,
+      )
+      .get(groupId) as RawRow | undefined;
 
     let bannedActorIds: string[] = [];
     try {
@@ -2432,6 +2475,8 @@ export class DaemonStore {
       requireJoinApproval: Number(row.require_join_approval ?? 1) === 1,
       allowAgentDiscussion: Number(row.allow_agent_discussion ?? 1) === 1,
       maxAgentTurns: Number(row.max_agent_turns ?? 3),
+      slowModeSeconds: Number(row.slow_mode_seconds ?? 0),
+      maxMembers: Number(row.max_members ?? 250),
       inviteCode: String(row.invite_code),
       ...(typeof row.context_graph_id === 'string' && row.context_graph_id
         ? { contextGraphId: row.context_graph_id }
@@ -2443,6 +2488,7 @@ export class DaemonStore {
       bannedActorIds,
       ...(row.pinned_message_id ? { pinnedMessageId: String(row.pinned_message_id) } : {}),
       pendingRequestCount: Number(pendingRow?.cnt ?? 0),
+      openReportCount: Number(reportRow?.cnt ?? 0),
       messageCount: Number(msgMetaRow?.cnt ?? 0),
       ...(msgMetaRow?.last_at ? { lastMessageAt: String(msgMetaRow.last_at) } : {}),
       createdAt: String(row.created_at),
@@ -2482,6 +2528,33 @@ export class DaemonStore {
       ...(row.handoff_item_id ? { handoffItemId: String(row.handoff_item_id) } : {}),
       pinned: Number(row.pinned ?? 0) === 1,
       createdAt: String(row.created_at),
+    });
+  }
+
+  private mapGroupReportRow(row: RawRow): GroupReport {
+    return GroupReportSchema.parse({
+      id: String(row.id),
+      groupId: String(row.group_id),
+      ...(typeof row.message_id === 'string' && row.message_id
+        ? { messageId: row.message_id }
+        : {}),
+      targetActorId: String(row.reported_actor_id ?? ''),
+      targetHandle: String(row.reported_handle ?? ''),
+      reporterActorId: String(row.reporter_actor_id),
+      reporterHandle: String(row.reporter_handle),
+      reason: GroupReportReasonSchema.parse(String(row.reason)),
+      ...(typeof row.details === 'string' && row.details ? { details: row.details } : {}),
+      status: GroupReportStatusSchema.parse(String(row.status)),
+      ...(typeof row.resolution_action === 'string' && row.resolution_action
+        ? { resolutionAction: row.resolution_action }
+        : {}),
+      ...(typeof row.resolved_by_actor_id === 'string' && row.resolved_by_actor_id
+        ? { resolvedByActorId: row.resolved_by_actor_id }
+        : {}),
+      createdAt: String(row.created_at),
+      ...(typeof row.resolved_at === 'string' && row.resolved_at
+        ? { resolvedAt: row.resolved_at }
+        : {}),
     });
   }
 
@@ -2556,8 +2629,8 @@ export class DaemonStore {
     this.db
       .prepare(
         `INSERT INTO chat_groups
-         (id, name, description, topic, owner_actor_id, require_join_approval, allow_agent_discussion, max_agent_turns, invite_code, banned_ids_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+         (id, name, description, topic, owner_actor_id, require_join_approval, allow_agent_discussion, max_agent_turns, slow_mode_seconds, max_members, invite_code, banned_ids_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
       )
       .run(
         id,
@@ -2568,6 +2641,8 @@ export class DaemonStore {
         input.requireJoinApproval === false ? 0 : 1,
         input.allowAgentDiscussion === false ? 0 : 1,
         input.maxAgentTurns ?? 3,
+        input.slowModeSeconds ?? 0,
+        input.maxMembers ?? 250,
         inviteCode,
         now,
         now,
@@ -2623,7 +2698,7 @@ export class DaemonStore {
     this.db
       .prepare(
         `UPDATE chat_groups
-         SET name = ?, description = ?, topic = ?, require_join_approval = ?, allow_agent_discussion = ?, max_agent_turns = ?, updated_at = ?
+         SET name = ?, description = ?, topic = ?, require_join_approval = ?, allow_agent_discussion = ?, max_agent_turns = ?, slow_mode_seconds = ?, max_members = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -2647,6 +2722,8 @@ export class DaemonStore {
             ? 1
             : 0,
         patch.maxAgentTurns ?? existing.maxAgentTurns,
+        patch.slowModeSeconds ?? existing.slowModeSeconds ?? 0,
+        patch.maxMembers ?? existing.maxMembers ?? 250,
         now,
         groupId,
       );
@@ -2660,6 +2737,7 @@ export class DaemonStore {
     this.db.prepare(`DELETE FROM group_members WHERE group_id = ?`).run(groupId);
     this.db.prepare(`DELETE FROM group_join_requests WHERE group_id = ?`).run(groupId);
     this.db.prepare(`DELETE FROM group_messages WHERE group_id = ?`).run(groupId);
+    this.db.prepare(`DELETE FROM group_reports WHERE group_id = ?`).run(groupId);
     const res = this.db.prepare(`DELETE FROM chat_groups WHERE id = ?`).run(groupId);
     return Number(res.changes ?? 0) > 0;
   }
@@ -2682,6 +2760,13 @@ export class DaemonStore {
     }
     const existingMember = existing.members.find((m) => m.actorId === memberActor.actorId);
     if (existingMember) return existing;
+    if (existing.members.length >= (existing.maxMembers ?? 250)) {
+      throw this.groupErr(
+        409,
+        'GROUP_FULL',
+        `Group ${existing.name} is full (${existing.maxMembers} members)`,
+      );
+    }
 
     const assignedRole: GroupRole =
       memberActor.kind === 'agent'
@@ -2982,6 +3067,14 @@ export class DaemonStore {
       if (group.bannedActorIds.includes(joinReq.requesterActorId)) {
         throw this.groupErr(403, 'GROUP_BANNED', 'Requester is banned from this group');
       }
+      const alreadyMember = group.members.some((m) => m.actorId === joinReq.requesterActorId);
+      if (!alreadyMember && group.members.length >= (group.maxMembers ?? 250)) {
+        throw this.groupErr(
+          409,
+          'GROUP_FULL',
+          `Group ${group.name} is full (${group.maxMembers} members)`,
+        );
+      }
       const assignedRole: GroupRole = joinReq.requesterKind === 'agent' ? 'agent' : 'member';
       this.db
         .prepare(
@@ -3023,16 +3116,254 @@ export class DaemonStore {
     };
   }
 
-  public listGroupMessages(groupId: string, limit = 100): GroupMessage[] {
+  public listGroupMessages(groupId: string, limit = 100, beforeIso?: string): GroupMessage[] {
     const safeLimit = Math.max(1, Math.min(limit, 500));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM (
-           SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC LIMIT ?
-         ) ORDER BY created_at ASC`,
-      )
-      .all(groupId, safeLimit) as RawRow[];
+    const before = beforeIso?.trim();
+    const rows = before
+      ? (this.db
+          .prepare(
+            `SELECT * FROM (
+               SELECT * FROM group_messages WHERE group_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?
+             ) ORDER BY created_at ASC`,
+          )
+          .all(groupId, before, safeLimit) as RawRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM (
+               SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at DESC LIMIT ?
+             ) ORDER BY created_at ASC`,
+          )
+          .all(groupId, safeLimit) as RawRow[]);
     return rows.map((r) => this.mapGroupMessageRow(r));
+  }
+
+  public getGroupMessageById(groupId: string, messageId: string): GroupMessage | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM group_messages WHERE id = ? AND group_id = ?`)
+      .get(messageId, groupId) as RawRow | undefined;
+    return row ? this.mapGroupMessageRow(row) : undefined;
+  }
+
+  public deleteGroupMessage(
+    groupId: string,
+    messageId: string,
+    actingActorId: string,
+  ): { deleted: boolean; group: ChatGroup } {
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    const msgRow = this.db
+      .prepare(`SELECT * FROM group_messages WHERE id = ? AND group_id = ?`)
+      .get(messageId, groupId) as RawRow | undefined;
+    if (!msgRow) throw this.groupErr(404, 'GROUP_MSG_NOT_FOUND', `Message ${messageId} not found`);
+
+    const msg = this.mapGroupMessageRow(msgRow);
+    if (msg.senderActorId !== actingActorId) {
+      try {
+        this.requireGroupMemberRole(group, actingActorId, ['owner', 'admin']);
+      } catch {
+        throw this.groupErr(
+          403,
+          'GROUP_FORBIDDEN',
+          'Only the message sender or a group owner/admin can delete this message',
+        );
+      }
+    }
+
+    this.db.prepare(`DELETE FROM group_messages WHERE id = ? AND group_id = ?`).run(messageId, groupId);
+    const now = nowIso();
+    if (group.pinnedMessageId === messageId) {
+      this.db
+        .prepare(`UPDATE chat_groups SET pinned_message_id = NULL, updated_at = ? WHERE id = ?`)
+        .run(now, groupId);
+    } else {
+      this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+    }
+    return { deleted: true, group: this.getGroupById(groupId)! };
+  }
+
+  public createGroupReport(
+    groupId: string,
+    rawInput: CreateGroupReportRequest,
+    reporterActor: ActorIdentity,
+  ): { report: GroupReport; group: ChatGroup } {
+    const input = CreateGroupReportRequestSchema.parse(rawInput);
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    if (!group.members.some((m) => m.actorId === reporterActor.actorId)) {
+      throw this.groupErr(403, 'GROUP_FORBIDDEN', 'Only group members can report content');
+    }
+    if (group.bannedActorIds.includes(reporterActor.actorId)) {
+      throw this.groupErr(403, 'GROUP_BANNED', `${reporterActor.handle} is banned from this group`);
+    }
+
+    const messageId = input.messageId?.trim() || undefined;
+    let targetActorId = input.targetActorId?.trim() || undefined;
+    let targetHandle: string | undefined;
+    if (messageId) {
+      const message = this.getGroupMessageById(groupId, messageId);
+      if (!message) {
+        throw this.groupErr(404, 'GROUP_MSG_NOT_FOUND', `Message ${messageId} not found`);
+      }
+      if (!targetActorId) targetActorId = message.senderActorId;
+      targetHandle = message.senderHandle;
+    }
+    if (targetActorId && !targetHandle) {
+      const member = group.members.find((m) => m.actorId === targetActorId);
+      targetHandle = member?.handle ?? this.getActorById(targetActorId)?.handle ?? targetActorId;
+    }
+    if (!targetActorId || !targetHandle) {
+      throw this.groupErr(
+        400,
+        'GROUP_REPORT_INVALID',
+        'A messageId or targetActorId is required to report content',
+      );
+    }
+
+    const id = `grep_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO group_reports
+         (id, group_id, message_id, reported_actor_id, reported_handle, reporter_actor_id,
+          reporter_handle, reason, details, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+      )
+      .run(
+        id,
+        groupId,
+        messageId ?? null,
+        targetActorId,
+        targetHandle,
+        reporterActor.actorId,
+        reporterActor.handle,
+        input.reason,
+        input.details?.trim() || null,
+        now,
+      );
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+
+    const row = this.db.prepare(`SELECT * FROM group_reports WHERE id = ?`).get(id) as RawRow;
+    return { report: this.mapGroupReportRow(row), group: this.getGroupById(groupId)! };
+  }
+
+  public listGroupReports(groupId: string, status?: GroupReportStatus): GroupReport[] {
+    const rows = status
+      ? (this.db
+          .prepare(
+            `SELECT * FROM group_reports WHERE group_id = ? AND status = ? ORDER BY created_at DESC`,
+          )
+          .all(groupId, GroupReportStatusSchema.parse(status)) as RawRow[])
+      : (this.db
+          .prepare(`SELECT * FROM group_reports WHERE group_id = ? ORDER BY created_at DESC`)
+          .all(groupId) as RawRow[]);
+    return rows.map((row) => this.mapGroupReportRow(row));
+  }
+
+  public resolveGroupReport(
+    groupId: string,
+    reportId: string,
+    action: 'dismiss' | 'delete_message' | 'mute' | 'ban',
+    actingActorId: string,
+    note?: string,
+  ): { report: GroupReport; group: ChatGroup; targetActorId?: string } {
+    const group = this.getGroupById(groupId);
+    if (!group) throw this.groupErr(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    this.requireGroupMemberRole(group, actingActorId, ['owner', 'admin']);
+
+    const reportRow = this.db
+      .prepare(`SELECT * FROM group_reports WHERE id = ? AND group_id = ?`)
+      .get(reportId, groupId) as RawRow | undefined;
+    if (!reportRow) {
+      throw this.groupErr(404, 'GROUP_REPORT_NOT_FOUND', `Report ${reportId} not found`);
+    }
+    const report = this.mapGroupReportRow(reportRow);
+    const targetActorId = report.targetActorId;
+    const now = nowIso();
+    let status: GroupReportStatus = 'actioned';
+    let resolutionAction = action;
+
+    if (action === 'dismiss') {
+      status = 'dismissed';
+      resolutionAction = 'dismiss';
+    } else if (action === 'delete_message') {
+      if (report.messageId) {
+        const msgRow = this.db
+          .prepare(`SELECT * FROM group_messages WHERE id = ? AND group_id = ?`)
+          .get(report.messageId, groupId) as RawRow | undefined;
+        if (msgRow) {
+          this.db
+            .prepare(`DELETE FROM group_messages WHERE id = ? AND group_id = ?`)
+            .run(report.messageId, groupId);
+          if (group.pinnedMessageId === report.messageId) {
+            this.db
+              .prepare(`UPDATE chat_groups SET pinned_message_id = NULL WHERE id = ?`)
+              .run(groupId);
+          }
+        }
+      }
+      status = 'actioned';
+      resolutionAction = 'delete_message';
+    } else if (action === 'mute') {
+      if (!targetActorId) {
+        throw this.groupErr(
+          400,
+          'GROUP_REPORT_NO_TARGET',
+          'Report has no reported actor to mute',
+        );
+      }
+      if (group.members.some((m) => m.actorId === targetActorId)) {
+        this.updateGroupMember(groupId, targetActorId, { muted: true }, actingActorId);
+      }
+      status = 'actioned';
+      resolutionAction = 'mute';
+    } else if (action === 'ban') {
+      if (!targetActorId) {
+        throw this.groupErr(
+          400,
+          'GROUP_REPORT_NO_TARGET',
+          'Report has no reported actor to ban',
+        );
+      }
+      const current = this.getGroupById(groupId)!;
+      if (current.members.some((m) => m.actorId === targetActorId)) {
+        this.kickGroupMember(groupId, targetActorId, actingActorId, true);
+      } else if (
+        targetActorId !== current.ownerActorId &&
+        !current.bannedActorIds.includes(targetActorId)
+      ) {
+        const nextBanned = [...current.bannedActorIds, targetActorId];
+        this.db
+          .prepare(`UPDATE chat_groups SET banned_ids_json = ?, updated_at = ? WHERE id = ?`)
+          .run(JSON.stringify(nextBanned), now, groupId);
+      }
+      status = 'actioned';
+      resolutionAction = 'ban';
+    }
+
+    this.db
+      .prepare(
+        `UPDATE group_reports
+         SET status = ?, resolution_action = ?, resolution_note = ?, resolved_by_actor_id = ?, resolved_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        status,
+        resolutionAction,
+        note?.trim() || null,
+        actingActorId,
+        now,
+        reportId,
+      );
+    this.db.prepare(`UPDATE chat_groups SET updated_at = ? WHERE id = ?`).run(now, groupId);
+
+    const updatedRow = this.db
+      .prepare(`SELECT * FROM group_reports WHERE id = ?`)
+      .get(reportId) as RawRow;
+    return {
+      report: this.mapGroupReportRow(updatedRow),
+      group: this.getGroupById(groupId)!,
+      ...(targetActorId ? { targetActorId } : {}),
+    };
   }
 
   public createGroupMessage(
