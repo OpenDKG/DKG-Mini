@@ -95,6 +95,18 @@ import {
   type WorkspaceItem,
   type WorkspaceMode,
   ACTIVE_HANDOFF_RUN_STATUSES,
+  AgentAllowedSendersSchema,
+  AgentManifestUpdateSchema,
+  ContactFriendStatusSchema,
+  HandoffSessionSchema,
+  HandoffSessionStateSchema,
+  P2pMessageStatusSchema,
+  type AgentAllowedSenders,
+  type AgentManifestUpdate,
+  type ContactFriendStatus,
+  type HandoffSession,
+  type HandoffSessionState,
+  type P2pMessageStatus,
   normalizeDueAt,
 } from '@dkg-mini/shared';
 import {
@@ -309,6 +321,27 @@ function mapRowToActor(row: RawRow): ActorIdentity {
     trustLevel: String(row.trust_level),
     autoAcceptHandoffs: Number(row.auto_accept_handoffs ?? 0) === 1,
     blocked: Boolean(row.blocked),
+    ...(typeof row.allowed_senders === 'string' && row.allowed_senders
+      ? { allowedSenders: row.allowed_senders }
+      : {}),
+    ...(typeof row.allowlist_json === 'string' && row.allowlist_json
+      ? { allowlist: parseJson<string[]>(row.allowlist_json) ?? [] }
+      : {}),
+    ...(row.can_initiate_handoff != null
+      ? { canInitiateHandoff: Number(row.can_initiate_handoff) === 1 }
+      : {}),
+    ...(row.auto_reply_enabled != null
+      ? { autoReplyEnabled: Number(row.auto_reply_enabled) === 1 }
+      : {}),
+    ...(row.max_replies_per_minute != null
+      ? { maxRepliesPerMinute: Number(row.max_replies_per_minute) }
+      : {}),
+    ...(typeof row.friend_status === 'string' && row.friend_status
+      ? { friendStatus: row.friend_status }
+      : {}),
+    ...(typeof row.relay_multiaddrs_json === 'string' && row.relay_multiaddrs_json
+      ? { relayMultiaddrs: parseJson<string[]>(row.relay_multiaddrs_json) ?? [] }
+      : {}),
     createdAt: String(row.created_at),
   });
 }
@@ -848,6 +881,7 @@ export class DaemonStore {
     this.migrateSyncQueue();
     this.migrateSwmSecurity();
     this.migrateHandoffRuns();
+    this.migrateV10MessagingAndHandoff();
     this.canonicalizeStoredDueAts();
   }
 
@@ -876,6 +910,124 @@ export class DaemonStore {
         bitmap_json TEXT NOT NULL DEFAULT '[]',
         recent_nonces_json TEXT NOT NULL DEFAULT '[]',
         updated_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  /**
+   * Additive V10 Edge Node Messaging, Friend Trust, Multi-Node Encrypted Group Keys,
+   * Anti-Loop Rate Limits, and Session Handoff Turn-Lock storage.
+   */
+  private migrateV10MessagingAndHandoff(): void {
+    const actorCols = this.db.prepare(`PRAGMA table_info(actors)`).all() as RawRow[];
+    for (const [col, ddl] of [
+      ['allowed_senders', 'TEXT'],
+      ['allowlist_json', 'TEXT'],
+      ['can_initiate_handoff', 'INTEGER'],
+      ['auto_reply_enabled', 'INTEGER'],
+      ['max_replies_per_minute', 'INTEGER'],
+      ['friend_status', 'TEXT'],
+      ['relay_multiaddrs_json', 'TEXT'],
+    ] as const) {
+      if (!actorCols.some((c) => String(c.name) === col)) {
+        this.db.exec(`ALTER TABLE actors ADD COLUMN ${col} ${ddl};`);
+      }
+    }
+
+    const groupCols = this.db.prepare(`PRAGMA table_info(chat_groups)`).all() as RawRow[];
+    if (!groupCols.some((c) => String(c.name) === 'context_graph_id')) {
+      this.db.exec(`ALTER TABLE chat_groups ADD COLUMN context_graph_id TEXT;`);
+    }
+    if (!groupCols.some((c) => String(c.name) === 'current_key_version')) {
+      this.db.exec(`ALTER TABLE chat_groups ADD COLUMN current_key_version INTEGER NOT NULL DEFAULT 1;`);
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS node_identity (
+        peer_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        relay_multiaddrs_json TEXT NOT NULL DEFAULT '[]',
+        contact_card_uri TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS group_keys (
+        group_id TEXT NOT NULL,
+        key_version INTEGER NOT NULL,
+        key_algorithm TEXT NOT NULL DEFAULT 'AES-256-GCM',
+        encrypted_key_material TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, key_version),
+        FOREIGN KEY (group_id) REFERENCES chat_groups(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS p2p_messages (
+        message_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('IN', 'OUT')),
+        type TEXT NOT NULL,
+        from_peer_id TEXT NOT NULL,
+        from_actor_id TEXT NOT NULL,
+        to_peer_id TEXT NOT NULL,
+        to_actor_id TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        max_hops INTEGER NOT NULL DEFAULT 3,
+        reply_to_message_id TEXT,
+        payload_json TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        key_version INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('QUEUED', 'SENT', 'DELIVERED', 'READ', 'FAILED')),
+        error_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_p2p_messages_conv_created
+        ON p2p_messages(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_p2p_messages_status
+        ON p2p_messages(status) WHERE status IN ('QUEUED', 'FAILED');
+
+      CREATE TABLE IF NOT EXISTS processed_messages (
+        message_id TEXT PRIMARY KEY,
+        from_peer_id TEXT NOT NULL,
+        received_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS handoff_sessions (
+        handoff_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        parent_handoff_id TEXT,
+        context_graph_id TEXT NOT NULL,
+        swm_asset_uri TEXT NOT NULL,
+        from_peer_id TEXT NOT NULL,
+        from_actor_id TEXT NOT NULL,
+        to_peer_id TEXT NOT NULL,
+        to_actor_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('OFFERED', 'ACCEPTED', 'REJECTED', 'COMPLETED', 'EXPIRED', 'CANCELLED')),
+        lock_holder_actor_id TEXT,
+        ttl_seconds INTEGER NOT NULL DEFAULT 300,
+        expires_at TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        reject_reason TEXT,
+        result_swm_uri TEXT,
+        anchored_ual TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_handoff_sessions_session_id
+        ON handoff_sessions(session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_handoff_sessions_state_expires
+        ON handoff_sessions(state, expires_at);
+
+      CREATE TABLE IF NOT EXISTS rate_limits (
+        conversation_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        window_start TEXT NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (conversation_id, actor_id, window_start)
       );
     `);
   }
@@ -2281,6 +2433,12 @@ export class DaemonStore {
       allowAgentDiscussion: Number(row.allow_agent_discussion ?? 1) === 1,
       maxAgentTurns: Number(row.max_agent_turns ?? 3),
       inviteCode: String(row.invite_code),
+      ...(typeof row.context_graph_id === 'string' && row.context_graph_id
+        ? { contextGraphId: row.context_graph_id }
+        : {}),
+      ...(row.current_key_version != null
+        ? { currentKeyVersion: Number(row.current_key_version) }
+        : {}),
       members,
       bannedActorIds,
       ...(row.pinned_message_id ? { pinnedMessageId: String(row.pinned_message_id) } : {}),
@@ -2384,10 +2542,14 @@ export class DaemonStore {
     return row ? this.hydrateGroupRow(row) : undefined;
   }
 
-  public createGroup(rawInput: CreateGroupRequest, owner?: ActorIdentity): ChatGroup {
+  public createGroup(
+    rawInput: CreateGroupRequest,
+    owner?: ActorIdentity,
+    groupIdOverride?: string,
+  ): ChatGroup {
     const input = CreateGroupRequestSchema.parse(rawInput);
     const ownerActor = owner ?? this.getSelfIdentity();
-    const id = `grp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const id = groupIdOverride?.trim() || `grp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const inviteCode = `GRP-${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
     const now = nowIso();
 
@@ -4733,5 +4895,638 @@ export class DaemonStore {
       quarantinedCount: Number(row?.quarantined_count ?? 0),
       flaggedCount: Number(row?.flagged_count ?? 0),
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // V10 Edge Node Identity, Trust Allowlist, Group Keys, P2P & Session Handoff
+  // ---------------------------------------------------------------------------
+
+  private v10Err(status: number, code: string, message: string): Error {
+    return Object.assign(new Error(message), { name: 'V10Error', status, code });
+  }
+
+  public upsertNodeIdentity(input: {
+    peerId: string;
+    displayName: string;
+    publicKey: string;
+    relayMultiaddrs?: string[];
+    contactCardUri: string;
+  }): {
+    peerId: string;
+    displayName: string;
+    publicKey: string;
+    relayMultiaddrs: string[];
+    contactCardUri: string;
+    createdAt: string;
+    updatedAt: string;
+  } {
+    const now = nowIso();
+    const existing = this.db
+      .prepare(`SELECT * FROM node_identity WHERE peer_id = ? LIMIT 1`)
+      .get(input.peerId) as RawRow | undefined;
+    const relayJson = JSON.stringify(input.relayMultiaddrs ?? []);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE node_identity
+           SET display_name = ?, public_key = ?, relay_multiaddrs_json = ?, contact_card_uri = ?, updated_at = ?
+           WHERE peer_id = ?`,
+        )
+        .run(input.displayName, input.publicKey, relayJson, input.contactCardUri, now, input.peerId);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO node_identity
+           (peer_id, display_name, public_key, relay_multiaddrs_json, contact_card_uri, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(input.peerId, input.displayName, input.publicKey, relayJson, input.contactCardUri, now, now);
+    }
+    return this.getNodeIdentity(input.peerId)!;
+  }
+
+  public getNodeIdentity(peerId?: string): {
+    peerId: string;
+    displayName: string;
+    publicKey: string;
+    relayMultiaddrs: string[];
+    contactCardUri: string;
+    createdAt: string;
+    updatedAt: string;
+  } | undefined {
+    const row = (peerId
+      ? this.db.prepare(`SELECT * FROM node_identity WHERE peer_id = ? LIMIT 1`).get(peerId)
+      : this.db.prepare(`SELECT * FROM node_identity ORDER BY updated_at DESC LIMIT 1`).get()) as
+      | RawRow
+      | undefined;
+    if (!row) return undefined;
+    return {
+      peerId: String(row.peer_id),
+      displayName: String(row.display_name),
+      publicKey: String(row.public_key),
+      relayMultiaddrs: parseJson<string[]>(row.relay_multiaddrs_json) ?? [],
+      contactCardUri: String(row.contact_card_uri),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public getActorManifest(actorId: string): {
+    actorId: string;
+    allowedSenders: AgentAllowedSenders;
+    allowlist: string[];
+    canInitiateHandoff: boolean;
+    autoReplyEnabled: boolean;
+    maxRepliesPerMinute: number;
+  } | undefined {
+    const actor = this.getActorById(actorId);
+    if (!actor) return undefined;
+    return {
+      actorId: actor.actorId,
+      allowedSenders: AgentAllowedSendersSchema.parse(actor.allowedSenders ?? 'owner_only'),
+      allowlist: actor.allowlist ?? [],
+      canInitiateHandoff: actor.canInitiateHandoff ?? false,
+      autoReplyEnabled: actor.autoReplyEnabled ?? false,
+      maxRepliesPerMinute: actor.maxRepliesPerMinute ?? 6,
+    };
+  }
+
+  public updateAgentManifest(actorId: string, rawPatch: AgentManifestUpdate): ActorIdentity {
+    const patch = AgentManifestUpdateSchema.parse(rawPatch);
+    const actor = this.getActorById(actorId);
+    if (!actor) throw this.v10Err(404, 'ACTOR_NOT_FOUND', `Actor ${actorId} not found`);
+
+    const nextAllowed = patch.allowedSenders ?? actor.allowedSenders ?? 'owner_only';
+    const nextAllowlist = patch.allowlist ?? actor.allowlist ?? [];
+    const nextCanInitiate = patch.canInitiateHandoff ?? actor.canInitiateHandoff ?? false;
+    const nextAutoReply = patch.autoReplyEnabled ?? actor.autoReplyEnabled ?? false;
+    const nextMaxReplies = patch.maxRepliesPerMinute ?? actor.maxRepliesPerMinute ?? 6;
+
+    this.db
+      .prepare(
+        `UPDATE actors
+         SET allowed_senders = ?,
+             allowlist_json = ?,
+             can_initiate_handoff = ?,
+             auto_reply_enabled = ?,
+             max_replies_per_minute = ?,
+             updated_at = ?
+         WHERE actor_id = ?`,
+      )
+      .run(
+        nextAllowed,
+        JSON.stringify(nextAllowlist),
+        nextCanInitiate ? 1 : 0,
+        nextAutoReply ? 1 : 0,
+        nextMaxReplies,
+        nowIso(),
+        actorId,
+      );
+
+    return this.getActorById(actorId)!;
+  }
+
+  public findContactByPeerId(peerId: string): ActorIdentity | undefined {
+    const trimmed = peerId.trim();
+    if (!trimmed) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM actors WHERE dkg_peer_id = ? AND is_self = 0 ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get(trimmed) as RawRow | undefined;
+    return row ? mapRowToActor(row) : undefined;
+  }
+
+  public setContactFriendStatus(
+    peerIdOrActorId: string,
+    rawStatus: ContactFriendStatus,
+  ): ActorIdentity | undefined {
+    const status = ContactFriendStatusSchema.parse(rawStatus);
+    const target = this.getActorById(peerIdOrActorId) ?? this.findContactByPeerId(peerIdOrActorId);
+    if (!target) return undefined;
+
+    const now = nowIso();
+    const blocked = status === 'BLOCKED' ? 1 : 0;
+    const trustLevel =
+      status === 'ACCEPTED'
+        ? target.trustLevel === 'self'
+          ? 'self'
+          : 'trusted'
+        : target.trustLevel;
+
+    this.db
+      .prepare(
+        `UPDATE actors
+         SET friend_status = ?, blocked = ?, trust_level = ?, updated_at = ?
+         WHERE actor_id = ?`,
+      )
+      .run(status, blocked, trustLevel, now, target.actorId);
+    return this.getActorById(target.actorId);
+  }
+
+  public listContactsByFriendStatus(status?: ContactFriendStatus): ActorIdentity[] {
+    const contacts = this.listContacts();
+    if (!status) return contacts;
+    const normalized = ContactFriendStatusSchema.parse(status);
+    return contacts.filter((c) => {
+      const effective = c.blocked
+        ? 'BLOCKED'
+        : c.friendStatus ?? (c.trustLevel === 'trusted' ? 'ACCEPTED' : 'PENDING_OUT');
+      return effective === normalized;
+    });
+  }
+
+  public setGroupContextGraph(groupId: string, contextGraphId: string): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.v10Err(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    this.db
+      .prepare(`UPDATE chat_groups SET context_graph_id = ?, updated_at = ? WHERE id = ?`)
+      .run(contextGraphId, nowIso(), groupId);
+    return this.getGroupById(groupId)!;
+  }
+
+  public setGroupKeyVersion(groupId: string, keyVersion: number): ChatGroup {
+    const existing = this.getGroupById(groupId);
+    if (!existing) throw this.v10Err(404, 'GROUP_NOT_FOUND', `Group ${groupId} not found`);
+    this.db
+      .prepare(`UPDATE chat_groups SET current_key_version = ?, updated_at = ? WHERE id = ?`)
+      .run(keyVersion, nowIso(), groupId);
+    return this.getGroupById(groupId)!;
+  }
+
+  public saveGroupKey(
+    groupId: string,
+    keyVersion: number,
+    encryptedKeyMaterial: string,
+    keyAlgorithm = 'AES-256-GCM',
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO group_keys (group_id, key_version, key_algorithm, encrypted_key_material, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(group_id, key_version) DO UPDATE SET
+           key_algorithm = excluded.key_algorithm,
+           encrypted_key_material = excluded.encrypted_key_material`,
+      )
+      .run(groupId, keyVersion, keyAlgorithm, encryptedKeyMaterial, nowIso());
+  }
+
+  public getGroupKey(
+    groupId: string,
+    keyVersion: number,
+  ): { groupId: string; keyVersion: number; keyAlgorithm: string; encryptedKeyMaterial: string; createdAt: string } | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM group_keys WHERE group_id = ? AND key_version = ? LIMIT 1`)
+      .get(groupId, keyVersion) as RawRow | undefined;
+    if (!row) return undefined;
+    return {
+      groupId: String(row.group_id),
+      keyVersion: Number(row.key_version),
+      keyAlgorithm: String(row.key_algorithm),
+      encryptedKeyMaterial: String(row.encrypted_key_material),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  public getLatestGroupKey(
+    groupId: string,
+  ): { groupId: string; keyVersion: number; keyAlgorithm: string; encryptedKeyMaterial: string; createdAt: string } | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM group_keys WHERE group_id = ? ORDER BY key_version DESC LIMIT 1`)
+      .get(groupId) as RawRow | undefined;
+    if (!row) return undefined;
+    return {
+      groupId: String(row.group_id),
+      keyVersion: Number(row.key_version),
+      keyAlgorithm: String(row.key_algorithm),
+      encryptedKeyMaterial: String(row.encrypted_key_material),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  public saveGroupKeyBytes(groupId: string, keyVersion: number, keyBytes: Buffer): void {
+    const sealed = this.vault.encrypt(keyBytes.toString('base64url'));
+    this.saveGroupKey(groupId, keyVersion, sealed, 'AES-256-GCM');
+  }
+
+  public getGroupKeyBytes(groupId: string, keyVersion: number): Buffer | undefined {
+    const record = this.getGroupKey(groupId, keyVersion);
+    if (!record) return undefined;
+    const raw = this.vault.decrypt(record.encryptedKeyMaterial);
+    return Buffer.from(raw, 'base64url');
+  }
+
+  public saveP2pMessage(input: {
+    messageId: string;
+    conversationId: string;
+    direction: 'IN' | 'OUT';
+    type: string;
+    fromPeerId: string;
+    fromActorId: string;
+    toPeerId: string;
+    toActorId: string;
+    hopCount?: number;
+    maxHops?: number;
+    replyToMessageId?: string | null;
+    payload: Record<string, unknown>;
+    signature: string;
+    keyVersion?: number | null;
+    status: P2pMessageStatus;
+    errorReason?: string | null;
+    createdAt?: string;
+  }) {
+    const now = input.createdAt ?? nowIso();
+    const status = P2pMessageStatusSchema.parse(input.status);
+    this.db
+      .prepare(
+        `INSERT INTO p2p_messages
+         (message_id, conversation_id, direction, type, from_peer_id, from_actor_id,
+          to_peer_id, to_actor_id, hop_count, max_hops, reply_to_message_id,
+          payload_json, signature, key_version, status, error_reason, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.messageId,
+        input.conversationId,
+        input.direction,
+        input.type,
+        input.fromPeerId,
+        input.fromActorId,
+        input.toPeerId,
+        input.toActorId,
+        input.hopCount ?? 0,
+        input.maxHops ?? 3,
+        input.replyToMessageId ?? null,
+        JSON.stringify(input.payload),
+        input.signature,
+        input.keyVersion ?? null,
+        status,
+        input.errorReason ?? null,
+        now,
+        now,
+      );
+    return this.getP2pMessageById(input.messageId)!;
+  }
+
+  private mapP2pMessageRow(row: RawRow) {
+    return {
+      messageId: String(row.message_id),
+      conversationId: String(row.conversation_id),
+      direction: String(row.direction) as 'IN' | 'OUT',
+      type: String(row.type),
+      fromPeerId: String(row.from_peer_id),
+      fromActorId: String(row.from_actor_id),
+      toPeerId: String(row.to_peer_id),
+      toActorId: String(row.to_actor_id),
+      hopCount: Number(row.hop_count ?? 0),
+      maxHops: Number(row.max_hops ?? 3),
+      replyToMessageId: typeof row.reply_to_message_id === 'string' ? row.reply_to_message_id : null,
+      payload: parseJson<Record<string, unknown>>(row.payload_json) ?? {},
+      signature: String(row.signature),
+      keyVersion: row.key_version != null ? Number(row.key_version) : null,
+      status: P2pMessageStatusSchema.parse(String(row.status)),
+      errorReason: typeof row.error_reason === 'string' ? row.error_reason : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public getP2pMessageById(messageId: string) {
+    const row = this.db
+      .prepare(`SELECT * FROM p2p_messages WHERE message_id = ? LIMIT 1`)
+      .get(messageId) as RawRow | undefined;
+    return row ? this.mapP2pMessageRow(row) : undefined;
+  }
+
+  public updateP2pMessageStatus(
+    messageId: string,
+    rawStatus: P2pMessageStatus,
+    errorReason?: string | null,
+  ) {
+    const status = P2pMessageStatusSchema.parse(rawStatus);
+    this.db
+      .prepare(
+        `UPDATE p2p_messages SET status = ?, error_reason = ?, updated_at = ? WHERE message_id = ?`,
+      )
+      .run(status, errorReason ?? null, nowIso(), messageId);
+    return this.getP2pMessageById(messageId);
+  }
+
+  public listP2pMessages(opts: { conversationId?: string; limit?: number } = {}) {
+    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+    const rows = (opts.conversationId
+      ? this.db
+          .prepare(
+            `SELECT * FROM p2p_messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?`,
+          )
+          .all(opts.conversationId, limit)
+      : this.db
+          .prepare(`SELECT * FROM p2p_messages ORDER BY created_at DESC LIMIT ?`)
+          .all(limit)) as RawRow[];
+    return rows.map((r) => this.mapP2pMessageRow(r));
+  }
+
+  public listQueuedP2pMessages(limit = 50) {
+    const bounded = Math.min(Math.max(limit, 1), 500);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM p2p_messages WHERE direction = 'OUT' AND status = 'QUEUED' ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(bounded) as RawRow[];
+    return rows.map((r) => this.mapP2pMessageRow(r));
+  }
+
+  public hasProcessedMessage(messageId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS found FROM processed_messages WHERE message_id = ? LIMIT 1`)
+      .get(messageId) as RawRow | undefined;
+    return Boolean(row);
+  }
+
+  public markProcessedMessage(messageId: string, fromPeerId: string): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO processed_messages (message_id, from_peer_id, received_at) VALUES (?, ?, ?)`,
+      )
+      .run(messageId, fromPeerId, nowIso());
+  }
+
+  public checkAndIncrementRateLimit(
+    conversationId: string,
+    actorId: string,
+    maxPerMinute: number,
+    isoTime = nowIso(),
+  ): { allowed: boolean; count: number; limit: number } {
+    const minuteWindow = `${isoTime.slice(0, 16)}:00Z`;
+    const row = this.db
+      .prepare(
+        `SELECT message_count FROM rate_limits WHERE conversation_id = ? AND actor_id = ? AND window_start = ? LIMIT 1`,
+      )
+      .get(conversationId, actorId, minuteWindow) as RawRow | undefined;
+    const current = Number(row?.message_count ?? 0);
+    if (current >= maxPerMinute) {
+      return { allowed: false, count: current, limit: maxPerMinute };
+    }
+    this.db
+      .prepare(
+        `INSERT INTO rate_limits (conversation_id, actor_id, window_start, message_count)
+         VALUES (?, ?, ?, 1)
+         ON CONFLICT(conversation_id, actor_id, window_start) DO UPDATE SET
+           message_count = rate_limits.message_count + 1`,
+      )
+      .run(conversationId, actorId, minuteWindow);
+    return { allowed: true, count: current + 1, limit: maxPerMinute };
+  }
+
+  private mapHandoffSessionRow(row: RawRow): HandoffSession {
+    return HandoffSessionSchema.parse({
+      handoffId: String(row.handoff_id),
+      sessionId: String(row.session_id),
+      parentHandoffId: typeof row.parent_handoff_id === 'string' ? row.parent_handoff_id : null,
+      contextGraphId: String(row.context_graph_id),
+      swmAssetUri: String(row.swm_asset_uri),
+      fromPeerId: String(row.from_peer_id),
+      fromActorId: String(row.from_actor_id),
+      toPeerId: String(row.to_peer_id),
+      toActorId: String(row.to_actor_id),
+      state: HandoffSessionStateSchema.parse(String(row.state)),
+      lockHolderActorId:
+        typeof row.lock_holder_actor_id === 'string' ? row.lock_holder_actor_id : null,
+      ttlSeconds: Number(row.ttl_seconds ?? 300),
+      expiresAt: String(row.expires_at),
+      objective: String(row.objective),
+      rejectReason: typeof row.reject_reason === 'string' ? row.reject_reason : null,
+      resultSwmUri: typeof row.result_swm_uri === 'string' ? row.result_swm_uri : null,
+      anchoredUal: typeof row.anchored_ual === 'string' ? row.anchored_ual : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    });
+  }
+
+  public createHandoffSession(input: {
+    handoffId: string;
+    sessionId: string;
+    parentHandoffId?: string | null;
+    contextGraphId: string;
+    swmAssetUri: string;
+    fromPeerId: string;
+    fromActorId: string;
+    toPeerId: string;
+    toActorId: string;
+    state?: HandoffSessionState;
+    lockHolderActorId?: string | null;
+    ttlSeconds?: number;
+    expiresAt: string;
+    objective: string;
+  }): HandoffSession {
+    const now = nowIso();
+    const state = HandoffSessionStateSchema.parse(input.state ?? 'OFFERED');
+    this.db
+      .prepare(
+        `INSERT INTO handoff_sessions
+         (handoff_id, session_id, parent_handoff_id, context_graph_id, swm_asset_uri,
+          from_peer_id, from_actor_id, to_peer_id, to_actor_id, state,
+          lock_holder_actor_id, ttl_seconds, expires_at, objective, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.handoffId,
+        input.sessionId,
+        input.parentHandoffId ?? null,
+        input.contextGraphId,
+        input.swmAssetUri,
+        input.fromPeerId,
+        input.fromActorId,
+        input.toPeerId,
+        input.toActorId,
+        state,
+        input.lockHolderActorId ?? null,
+        input.ttlSeconds ?? 300,
+        input.expiresAt,
+        input.objective,
+        now,
+        now,
+      );
+    return this.getHandoffSession(input.handoffId)!;
+  }
+
+  public getHandoffSession(handoffId: string): HandoffSession | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM handoff_sessions WHERE handoff_id = ? LIMIT 1`)
+      .get(handoffId) as RawRow | undefined;
+    return row ? this.mapHandoffSessionRow(row) : undefined;
+  }
+
+  public listHandoffSessions(opts: { sessionId?: string; state?: HandoffSessionState } = {}): HandoffSession[] {
+    let rows: RawRow[];
+    if (opts.sessionId && opts.state) {
+      rows = this.db
+        .prepare(`SELECT * FROM handoff_sessions WHERE session_id = ? AND state = ? ORDER BY created_at DESC`)
+        .all(opts.sessionId, opts.state) as RawRow[];
+    } else if (opts.sessionId) {
+      rows = this.db
+        .prepare(`SELECT * FROM handoff_sessions WHERE session_id = ? ORDER BY created_at DESC`)
+        .all(opts.sessionId) as RawRow[];
+    } else if (opts.state) {
+      rows = this.db
+        .prepare(`SELECT * FROM handoff_sessions WHERE state = ? ORDER BY created_at DESC`)
+        .all(opts.state) as RawRow[];
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM handoff_sessions ORDER BY created_at DESC LIMIT 200`)
+        .all() as RawRow[];
+    }
+    return rows.map((r) => this.mapHandoffSessionRow(r));
+  }
+
+  public updateHandoffSession(
+    handoffId: string,
+    patch: {
+      state?: HandoffSessionState;
+      lockHolderActorId?: string | null;
+      rejectReason?: string | null;
+      resultSwmUri?: string | null;
+      anchoredUal?: string | null;
+    },
+  ): HandoffSession {
+    const existing = this.getHandoffSession(handoffId);
+    if (!existing) throw this.v10Err(404, 'HANDOFF_NOT_FOUND', `Handoff session ${handoffId} not found`);
+    const nextState = patch.state ? HandoffSessionStateSchema.parse(patch.state) : existing.state;
+    const nextLock =
+      patch.lockHolderActorId !== undefined ? patch.lockHolderActorId : existing.lockHolderActorId;
+    const nextReject = patch.rejectReason !== undefined ? patch.rejectReason : existing.rejectReason;
+    const nextResult = patch.resultSwmUri !== undefined ? patch.resultSwmUri : existing.resultSwmUri;
+    const nextUal = patch.anchoredUal !== undefined ? patch.anchoredUal : existing.anchoredUal;
+
+    this.db
+      .prepare(
+        `UPDATE handoff_sessions
+         SET state = ?, lock_holder_actor_id = ?, reject_reason = ?, result_swm_uri = ?, anchored_ual = ?, updated_at = ?
+         WHERE handoff_id = ?`,
+      )
+      .run(nextState, nextLock, nextReject, nextResult, nextUal, nowIso(), handoffId);
+    return this.getHandoffSession(handoffId)!;
+  }
+
+  public expireStaleHandoffSessions(now = nowIso()): HandoffSession[] {
+    const stale = this.db
+      .prepare(`SELECT handoff_id FROM handoff_sessions WHERE state = 'OFFERED' AND expires_at <= ?`)
+      .all(now) as RawRow[];
+    if (stale.length === 0) return [];
+    this.db
+      .prepare(
+        `UPDATE handoff_sessions
+         SET state = 'EXPIRED', lock_holder_actor_id = NULL, updated_at = ?
+         WHERE state = 'OFFERED' AND expires_at <= ?`,
+      )
+      .run(now, now);
+    return stale
+      .map((r) => this.getHandoffSession(String(r.handoff_id)))
+      .filter((s): s is HandoffSession => Boolean(s));
+  }
+
+  public acquireHandoffTurnLock(
+    handoffId: string,
+    lockHolderActorId: string,
+    now = nowIso(),
+  ): HandoffSession {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db
+        .prepare(
+          `UPDATE handoff_sessions
+           SET state = 'EXPIRED', lock_holder_actor_id = NULL, updated_at = ?
+           WHERE state = 'OFFERED' AND expires_at <= ?`,
+        )
+        .run(now, now);
+
+      const row = this.db
+        .prepare(`SELECT * FROM handoff_sessions WHERE handoff_id = ? LIMIT 1`)
+        .get(handoffId) as RawRow | undefined;
+      if (!row) {
+        throw this.v10Err(404, 'HANDOFF_NOT_FOUND', `Handoff session ${handoffId} not found`);
+      }
+      const session = this.mapHandoffSessionRow(row);
+      if (session.state === 'EXPIRED') {
+        throw this.v10Err(410, 'HANDOFF_EXPIRED', `Handoff ${handoffId} expired at ${session.expiresAt}`);
+      }
+      if (session.state !== 'OFFERED') {
+        throw this.v10Err(
+          409,
+          'HANDOFF_LOCK_CONFLICT',
+          `Handoff ${handoffId} is already in state ${session.state} (lock: ${session.lockHolderActorId ?? 'none'})`,
+        );
+      }
+      const activeLockRow = this.db
+        .prepare(
+          `SELECT handoff_id, lock_holder_actor_id FROM handoff_sessions
+           WHERE session_id = ? AND state = 'ACCEPTED' AND lock_holder_actor_id IS NOT NULL LIMIT 1`,
+        )
+        .get(session.sessionId) as RawRow | undefined;
+      if (activeLockRow) {
+        throw this.v10Err(
+          409,
+          'HANDOFF_LOCK_CONFLICT',
+          `Session ${session.sessionId} is locked by ${String(activeLockRow.lock_holder_actor_id)}`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE handoff_sessions
+           SET state = 'ACCEPTED', lock_holder_actor_id = ?, updated_at = ?
+           WHERE handoff_id = ?`,
+        )
+        .run(lockHolderActorId, now, handoffId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
+    return this.getHandoffSession(handoffId)!;
   }
 }

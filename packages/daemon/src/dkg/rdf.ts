@@ -137,3 +137,50 @@ export function sameQuadSet(a: DkgQuad[], b: DkgQuad[]): boolean {
   const keys = new Set(a.map(quadKey));
   return b.every((quad) => keys.has(quadKey(quad)));
 }
+
+export const HANDOFF_PREDICATES = {
+  jsonLd: 'urn:dkg-msg:handoff:v1#jsonLd',
+  handoffId: 'urn:dkg-msg:handoff:v1#handoffId',
+  sessionId: 'urn:dkg-msg:handoff:v1#sessionId',
+  docType: 'urn:dkg-msg:handoff:v1#docType',
+  createdAt: 'urn:dkg-msg:handoff:v1#createdAt',
+} as const;
+
+export function buildHandoffJsonLdQuads(doc: Record<string, unknown>): DkgQuad[] {
+  const subject = typeof doc['@id'] === 'string' && doc['@id'].trim()
+    ? doc['@id'].trim()
+    : `urn:dkg-msg:handoff:${String(doc.handoffId ?? Date.now())}`;
+  const docType = String(doc['@type'] ?? 'HandoffContext');
+  const handoffId = String(doc.handoffId ?? '');
+  const sessionId = String(doc.sessionId ?? '');
+  const timestamp = String(doc.createdAt ?? doc.completedAt ?? new Date().toISOString());
+  const serialized = JSON.stringify(doc);
+
+  return [
+    q(subject, RDF_TYPE, `urn:dkg-msg:handoff:v1:${docType}`),
+    q(subject, HANDOFF_PREDICATES.docType, rdfLiteral(docType)),
+    q(subject, HANDOFF_PREDICATES.handoffId, rdfLiteral(handoffId)),
+    q(subject, HANDOFF_PREDICATES.sessionId, rdfLiteral(sessionId)),
+    q(subject, HANDOFF_PREDICATES.createdAt, rdfLiteral(timestamp)),
+    q(subject, HANDOFF_PREDICATES.jsonLd, rdfLiteral(serialized)),
+  ];
+}
+
+export function extractHandoffJsonLdFromQuads(
+  quads: DkgQuad[],
+): Record<string, unknown> | undefined {
+  for (const quad of quads) {
+    if (quad.predicate !== HANDOFF_PREDICATES.jsonLd) continue;
+    const raw = parseRdfLiteral(quad.object);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed JSON literal
+    }
+  }
+  return undefined;
+}

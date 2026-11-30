@@ -2678,6 +2678,15 @@ export class DkgBridge {
     );
   }
 
+  /** Proxies authenticated HTTP requests to the resolved local/configured DKG V10 node. */
+  public async callNodeApi(
+    routePath: string,
+    init: RequestInit = {},
+    timeoutMs = 10_000,
+  ): Promise<Response> {
+    return this.requestUrl(this.getApiUrl(), routePath, init, timeoutMs);
+  }
+
   private async request(routePath: string, init: RequestInit, timeoutMs: number): Promise<Response> {
     return this.requestUrl(this.getApiUrl(), routePath, init, timeoutMs);
   }

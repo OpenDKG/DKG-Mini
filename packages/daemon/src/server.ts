@@ -8,7 +8,9 @@ import {
   AddContactRequestSchema,
   AddGroupMemberRequestSchema,
   AgentHandoffPayloadSchema,
+  AgentManifestUpdateSchema,
   AiAssistRequestSchema,
+  ContactFriendStatusSchema,
   CreateGroupJoinRequestSchema,
   CreateGroupRequestSchema,
   CreateItemRequestSchema,
@@ -17,6 +19,7 @@ import {
   GroupHandoffRequestSchema,
   GuardModeSchema,
   GuardSourceSchema,
+  HandoffSessionStateSchema,
   InboxAckRequestSchema,
   ItemStatusSchema,
   OffboardContactRequestSchema,
@@ -68,6 +71,9 @@ import {
 import { AccountConflictError, DaemonStore } from './db.js';
 import { DkgBridge } from './dkg/client.js';
 import { DkgNodeSupervisor } from './dkg/node-supervisor.js';
+import { HttpDkgTransportAdapter, type IDkgTransportAdapter } from './dkg/transport-adapter.js';
+import { SessionHandoffEngine } from './messaging/session-handoff-engine.js';
+import { V10MessagingService } from './messaging/v10-messaging-service.js';
 import {
   connectHarness,
   detectHarnesses,
@@ -284,6 +290,7 @@ export interface CreateDaemonAppOptions {
   antiSpam?: SwmAntiSpamGuard;
   fetchFn?: FetchLike;
   agentExecutor?: AgentStepExecutor;
+  transportAdapter?: IDkgTransportAdapter;
   startSchedulers?: boolean;
   /** Directory of the built UI to serve; defaults to resolveUiDir() (DKG_MINI_UI_DIR or packages/ui/dist). */
   uiDir?: string | null;
@@ -296,6 +303,8 @@ export interface DaemonApp {
   guard: BlackboxGuard;
   antiSpam: SwmAntiSpamGuard;
   dkg: DkgBridge;
+  v10Messaging: V10MessagingService;
+  sessionHandoff: SessionHandoffEngine;
   managedDkgNode: DkgNodeSupervisor;
   healthSupervisor: ServiceHealthSupervisor;
   runner: AgentRunner;
@@ -747,6 +756,22 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     resolveAiApiKey,
     fetchFn: options.fetchFn,
   });
+
+  const transportAdapter = options.transportAdapter ?? new HttpDkgTransportAdapter(dkg);
+  const v10Messaging = new V10MessagingService({
+    store,
+    adapter: transportAdapter,
+    broadcast,
+  });
+  const sessionHandoff = new SessionHandoffEngine({
+    store,
+    adapter: transportAdapter,
+    messaging: v10Messaging,
+    broadcast,
+  });
+  v10Messaging.setSessionHandoffHandler((envelope) =>
+    sessionHandoff.handleIncomingEnvelope(envelope),
+  );
 
   const captures = new CaptureStore(() => ensureCapturesDir(dataDir));
 
@@ -1882,7 +1907,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
       if (method === 'POST' && pathname === '/api/groups') {
         const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
         const input = CreateGroupRequestSchema.parse(rawBody);
-        const group = store.createGroup(input, store.getSelfIdentity());
+        const created = store.createGroup(input, store.getSelfIdentity());
+        await v10Messaging.initializeGroupCrypto(created.id).catch(() => {});
+        const group = store.getGroupById(created.id) ?? created;
         broadcast({ type: 'group_updated', group });
         sendJson(res, 201, { group });
         return;
@@ -1952,10 +1979,22 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const targetActorId = decodeURIComponent(groupMemberActionMatch[2]);
         const action = groupMemberActionMatch[3];
         const selfId = store.getSelfIdentity().actorId;
-        const group =
+        let group =
           action === 'unban'
             ? store.unbanGroupMember(groupId, targetActorId, selfId)
             : store.kickGroupMember(groupId, targetActorId, selfId, action === 'ban');
+        if (action === 'kick' || action === 'ban') {
+          try {
+            const rotated = await v10Messaging.rotateGroupKeyAndRemoveMember(
+              groupId,
+              targetActorId,
+              selfId,
+            );
+            group = rotated.group;
+          } catch {
+            // Preserve local kick/ban result if group key rotation cannot complete offline
+          }
+        }
         broadcast({ type: 'group_updated', group });
         sendJson(res, 200, { group });
         return;
@@ -1993,6 +2032,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           store.getSelfIdentity().actorId,
           input.role,
         );
+        await v10Messaging.invitePeerToGroup(groupId, memberActor).catch(() => {});
         broadcast({ type: 'group_updated', group });
         sendJson(res, 200, { group });
         return;
@@ -2050,6 +2090,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             kind: 'chat',
             replyToMessageId: input.replyToMessageId,
           });
+          await v10Messaging.publishEncryptedGroupMessage(groupId, message).catch(() => {});
           broadcast({ type: 'group_message', groupId, message });
           const group = store.getGroupById(groupId)!;
           broadcast({ type: 'group_updated', group });
@@ -2207,6 +2248,263 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           sendJson(res, 200, { deleted: true, id: groupId });
           return;
         }
+      }
+
+      // -----------------------------------------------------------------------
+      // V10 Messaging, Friends, Encrypted SWM Groups & Session Handoff Engine
+      // -----------------------------------------------------------------------
+      if (method === 'GET' && pathname === '/api/v10/identity') {
+        const identity = await v10Messaging.syncNodeIdentity();
+        sendJson(res, 200, identity);
+        return;
+      }
+
+      const v10ManifestMatch = pathname.match(/^\/api\/v10\/agents\/([^/]+)\/manifest$/);
+      if (method === 'PATCH' && v10ManifestMatch) {
+        const actorId = decodeURIComponent(v10ManifestMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const patch = AgentManifestUpdateSchema.parse(rawBody);
+        const updated = v10Messaging.updateAgentManifest(actorId, patch);
+        sendJson(res, 200, { actor: updated });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v10/friends') {
+        const statusParam = url.searchParams.get('status');
+        const status = statusParam ? ContactFriendStatusSchema.parse(statusParam) : undefined;
+        sendJson(res, 200, { friends: store.listContactsByFriendStatus(status) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v10/friends/request') {
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z
+          .object({
+            contactCardUri: z.string().min(1).optional(),
+            peerId: z.string().min(1).optional(),
+            handle: z.string().min(1).optional(),
+            displayName: z.string().min(1).optional(),
+            publicKey: z.string().min(1).optional(),
+            encPublicKey: z.string().min(1).optional(),
+            note: z.string().max(240).optional(),
+          })
+          .parse(rawBody);
+        const result = await v10Messaging.sendFriendRequest(input);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const v10FriendRespondMatch = pathname.match(/^\/api\/v10\/friends\/([^/]+)\/respond$/);
+      if (method === 'POST' && v10FriendRespondMatch) {
+        const peerId = decodeURIComponent(v10FriendRespondMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z
+          .object({ decision: z.enum(['accept', 'reject', 'block']) })
+          .parse(rawBody);
+        const result = await v10Messaging.respondFriendRequest(peerId, input.decision);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v10/messages') {
+        const conversationId = url.searchParams.get('conversationId') ?? undefined;
+        const limitRaw = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const limit = Number.isFinite(limitRaw) ? limitRaw : 100;
+        sendJson(res, 200, { messages: store.listP2pMessages({ conversationId, limit }) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v10/messages/send') {
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
+        const input = z
+          .object({
+            toPeerId: z.string().min(1).optional(),
+            toActorId: z.string().min(1),
+            toActorType: z.enum(['human', 'agent']).optional(),
+            fromActorId: z.string().min(1).optional(),
+            body: z.string().min(1).max(16_000),
+            replyToMessageId: z.string().nullable().optional(),
+            hopCount: z.number().int().min(0).optional(),
+            maxHops: z.number().int().min(1).max(16).optional(),
+          })
+          .parse(rawBody);
+        const result = await v10Messaging.sendDirectMessage(input);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const v10MsgReadMatch = pathname.match(/^\/api\/v10\/messages\/([^/]+)\/read$/);
+      if (method === 'POST' && v10MsgReadMatch) {
+        const msgId = decodeURIComponent(v10MsgReadMatch[1]);
+        const message = await v10Messaging.markMessageRead(msgId);
+        sendJson(res, 200, { message });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v10/messages/poll') {
+        const outbox = await v10Messaging.flushOutbox();
+        const incoming = await v10Messaging.pollIncoming();
+        sendJson(res, 200, { outbox, incoming });
+        return;
+      }
+
+      const v10GroupRotateMatch = pathname.match(/^\/api\/v10\/groups\/([^/]+)\/rotate-key$/);
+      if (method === 'POST' && v10GroupRotateMatch) {
+        const groupId = decodeURIComponent(v10GroupRotateMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z
+          .object({ removedActorId: z.string().min(1).optional() })
+          .parse(rawBody ?? {});
+        const result = await v10Messaging.rotateGroupKeyAndRemoveMember(
+          groupId,
+          input.removedActorId ?? '',
+          store.getSelfIdentity().actorId,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v10/handoffs') {
+        sessionHandoff.expireStaleHandoffs();
+        const sessionId = url.searchParams.get('sessionId') ?? undefined;
+        const stateParam = url.searchParams.get('state');
+        const state = stateParam ? HandoffSessionStateSchema.parse(stateParam) : undefined;
+        sendJson(res, 200, { sessions: store.listHandoffSessions({ sessionId, state }) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v10/handoffs/offer') {
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
+        const input = z
+          .object({
+            sessionId: z.string().min(1).optional(),
+            handoffId: z.string().min(1).optional(),
+            parentHandoffId: z.string().nullable().optional(),
+            contextGraphId: z.string().min(1).optional(),
+            fromActorId: z.string().min(1).optional(),
+            toPeerId: z.string().min(1).optional(),
+            toActorId: z.string().min(1),
+            objective: z.string().min(1).max(2000),
+            summary: z.string().max(16_000).optional(),
+            ttlSeconds: z.number().int().min(1).max(86_400).optional(),
+            maxHops: z.number().int().min(1).max(16).optional(),
+            hopCount: z.number().int().min(0).optional(),
+            anchorOnChain: z.boolean().optional(),
+            decisions: z
+              .array(
+                z.object({
+                  title: z.string().min(1),
+                  rationale: z.string().min(1),
+                  decidedAt: z.string().min(10),
+                }),
+              )
+              .optional(),
+            openTasks: z
+              .array(
+                z.object({
+                  taskId: z.string().min(1),
+                  title: z.string().min(1),
+                  priority: z.enum(['low', 'medium', 'high', 'critical']).default('medium'),
+                  acceptanceCriteria: z.string().min(1),
+                }),
+              )
+              .optional(),
+            artifacts: z
+              .array(
+                z.object({
+                  artifactType: z.string().min(1),
+                  title: z.string().min(1),
+                  uri: z.string().min(1),
+                  sha256: z.string().optional(),
+                  mimeType: z.string().optional(),
+                }),
+              )
+              .optional(),
+            allowedTools: z.array(z.string()).optional(),
+            forbiddenActions: z.array(z.string()).optional(),
+          })
+          .parse(rawBody);
+        const result = await sessionHandoff.offerHandoff(input);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      const v10HandoffAcceptMatch = pathname.match(/^\/api\/v10\/handoffs\/([^/]+)\/accept$/);
+      if (method === 'POST' && v10HandoffAcceptMatch) {
+        const handoffId = decodeURIComponent(v10HandoffAcceptMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z
+          .object({ acceptingActorId: z.string().min(1).optional() })
+          .parse(rawBody ?? {});
+        const result = await sessionHandoff.acceptHandoff(handoffId, input.acceptingActorId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const v10HandoffRejectMatch = pathname.match(/^\/api\/v10\/handoffs\/([^/]+)\/reject$/);
+      if (method === 'POST' && v10HandoffRejectMatch) {
+        const handoffId = decodeURIComponent(v10HandoffRejectMatch[1]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = z
+          .object({
+            reason: z.string().min(1).max(500),
+            rejectingActorId: z.string().min(1).optional(),
+          })
+          .parse(rawBody);
+        const session = await sessionHandoff.rejectHandoff(
+          handoffId,
+          input.reason,
+          input.rejectingActorId,
+        );
+        sendJson(res, 200, { session });
+        return;
+      }
+
+      const v10HandoffCompleteMatch = pathname.match(/^\/api\/v10\/handoffs\/([^/]+)\/complete$/);
+      if (method === 'POST' && v10HandoffCompleteMatch) {
+        const handoffId = decodeURIComponent(v10HandoffCompleteMatch[1]);
+        const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
+        const input = z
+          .object({
+            completedByActorId: z.string().min(1).optional(),
+            outcome: z.enum(['SUCCESS', 'FAILED', 'PARTIAL']).optional(),
+            summary: z.string().min(1).max(16_000),
+            anchorOnChain: z.boolean().optional(),
+            producedArtifacts: z
+              .array(
+                z.object({
+                  artifactType: z.string().min(1),
+                  title: z.string().min(1),
+                  uri: z.string().min(1),
+                  sha256: z.string().optional(),
+                  mimeType: z.string().optional(),
+                }),
+              )
+              .optional(),
+          })
+          .parse(rawBody);
+        const result = await sessionHandoff.completeHandoff(handoffId, input);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const v10HandoffDetailMatch = pathname.match(/^\/api\/v10\/handoffs\/([^/]+)$/);
+      if (method === 'GET' && v10HandoffDetailMatch) {
+        const handoffId = decodeURIComponent(v10HandoffDetailMatch[1]);
+        sessionHandoff.expireStaleHandoffs();
+        const session = store.getHandoffSession(handoffId);
+        if (!session) throw new HttpError(404, `Handoff session ${handoffId} not found`);
+        const contextDoc = await sessionHandoff.readContextFromSwm(handoffId).catch(() => undefined);
+        const resultDoc =
+          session.state === 'COMPLETED'
+            ? await sessionHandoff.readResultFromSwm(handoffId).catch(() => undefined)
+            : undefined;
+        sendJson(res, 200, {
+          session,
+          ...(contextDoc ? { contextDoc } : {}),
+          ...(resultDoc ? { resultDoc } : {}),
+        });
+        return;
       }
 
       // -----------------------------------------------------------------------
@@ -3104,6 +3402,8 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     guard,
     antiSpam,
     dkg,
+    v10Messaging,
+    sessionHandoff,
     managedDkgNode,
     healthSupervisor,
     runner: runnerRef,
