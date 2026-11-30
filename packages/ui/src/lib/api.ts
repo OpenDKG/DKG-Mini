@@ -9,6 +9,7 @@ import type {
   ChatGroup,
   ClipboardEntry,
   CreateGroupJoinRequest,
+  CreateGroupReportRequest,
   CreateGroupRequest,
   CreateItemRequest,
   CreateTeamRequest,
@@ -19,6 +20,8 @@ import type {
   GroupHandoffRequest,
   GroupJoinRequest,
   GroupMessage,
+  GroupReport,
+  GroupReportStatus,
   GuardMode,
   GuardScanResult,
   GuardSource,
@@ -30,6 +33,7 @@ import type {
   ParseIntentResult,
   RegisterAgentRequest,
   ReorderItemsRequest,
+  ResolveGroupReportRequest,
   ReviewGroupJoinRequest,
   SandboxPolicy,
   SecurityEvent,
@@ -1113,6 +1117,16 @@ export const daemonApi = {
       discussionRunning: boolean;
     }>(`/api/groups/${encodeURIComponent(groupId)}`),
 
+  getGroupMessages: (groupId: string, opts?: { limit?: number; before?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    if (opts?.before) params.set('before', opts.before);
+    const qs = params.toString();
+    return apiFetch<{ messages: GroupMessage[]; hasMore?: boolean }>(
+      `/api/groups/${encodeURIComponent(groupId)}/messages${qs ? `?${qs}` : ''}`,
+    );
+  },
+
   updateGroup: (groupId: string, payload: UpdateGroupRequest) =>
     apiFetch<{ group: ChatGroup }>(`/api/groups/${encodeURIComponent(groupId)}`, {
       method: 'PATCH',
@@ -1225,6 +1239,41 @@ export const daemonApi = {
       {
         method: 'POST',
         body: JSON.stringify({}),
+      },
+    ),
+
+  deleteGroupMessage: (groupId: string, messageId: string) =>
+    apiFetch<{ deleted: boolean; messageId: string; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  getGroupReports: (groupId: string, status?: GroupReportStatus) =>
+    apiFetch<{ reports: GroupReport[] }>(
+      `/api/groups/${encodeURIComponent(groupId)}/reports${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+
+  reportGroupMessage: (groupId: string, payload: CreateGroupReportRequest) =>
+    apiFetch<{ report: GroupReport; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/reports`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  resolveGroupReport: (
+    groupId: string,
+    reportId: string,
+    payload: ResolveGroupReportRequest,
+  ) =>
+    apiFetch<{ report: GroupReport; group: ChatGroup }>(
+      `/api/groups/${encodeURIComponent(groupId)}/reports/${encodeURIComponent(reportId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
       },
     ),
 
