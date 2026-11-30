@@ -12,11 +12,13 @@ import {
   AiAssistRequestSchema,
   ContactFriendStatusSchema,
   CreateGroupJoinRequestSchema,
+  CreateGroupReportRequestSchema,
   CreateGroupRequestSchema,
   CreateItemRequestSchema,
   CreateTeamRequestSchema,
   GroupDiscussRequestSchema,
   GroupHandoffRequestSchema,
+  GroupReportStatusSchema,
   GuardModeSchema,
   GuardSourceSchema,
   HandoffSessionStateSchema,
@@ -26,6 +28,7 @@ import {
   ParseIntentRequestSchema,
   RegisterAgentRequestSchema,
   ReorderItemsRequestSchema,
+  ResolveGroupReportRequestSchema,
   ReviewGroupJoinRequestSchema,
   SendGroupMessageRequestSchema,
   TrustLevelSchema,
@@ -39,6 +42,7 @@ import {
   type CreateItemRequest,
   type DaemonWsEvent,
   type GuardScanResult,
+  type GuardSeverity,
   type GuardSource,
   type ManagedDkgNodeStatus,
   type RecipientRef,
@@ -111,6 +115,7 @@ import {
   maxFindingSeverity,
   sanitizeUntrustedContext,
 } from './security/blackbox.js';
+import { GroupFloodLimiter, evaluateGroupContentSafety } from './security/group-safety.js';
 import { UpdateChecker, type UpdateStatus as CheckerUpdateStatus } from './updater.js';
 import { DkgWikiBridge } from './wiki.js';
 import { WsHub, type WsHubOptions } from './ws.js';
@@ -635,6 +640,45 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     return event;
   };
 
+  /**
+   * Record a security event for a blocked group action. Policy-rule blocks (regex based) come
+   * back from evaluateGroupContentSafety without a guard scan, so synthesize a minimal scan so
+   * the block still lands in the security_events log.
+   */
+  const recordGroupSafetyBlock = (
+    source: GuardSource,
+    safety: {
+      reason: string;
+      severity: string;
+      category: string;
+      scan?: GuardScanResult;
+    },
+    actorHandle?: string,
+  ): void => {
+    if (safety.scan) {
+      recordSecurityEvent(source, safety.scan, actorHandle ? { actorHandle } : undefined);
+      return;
+    }
+    const synthetic: GuardScanResult = {
+      safe: false,
+      action: 'block',
+      riskScore: safety.severity === 'critical' ? 100 : safety.severity === 'high' ? 80 : 60,
+      mode: store.getRuntimeSettings(config).guardMode,
+      engineUsed: 'local_heuristic',
+      findings: [
+        {
+          ruleId: `group_policy:${safety.category}`,
+          category: 'dangerous_command',
+          severity: (safety.severity as GuardSeverity) ?? 'high',
+          message: safety.reason,
+          engine: 'local_heuristic',
+        },
+      ],
+      checkedAt: new Date().toISOString(),
+    };
+    recordSecurityEvent(source, synthetic, actorHandle ? { actorHandle } : undefined);
+  };
+
   const secretVault = new LocalSecretVault(dataDir);
 
   const resolveAiApiKey = (): string => {
@@ -756,6 +800,7 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     resolveAiApiKey,
     fetchFn: options.fetchFn,
   });
+  const groupFloodLimiter = new GroupFloodLimiter();
 
   const transportAdapter = options.transportAdapter ?? new HttpDkgTransportAdapter(dkg);
   const v10Messaging = new V10MessagingService({
@@ -1925,7 +1970,41 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         if (!targetGroup) {
           throw new HttpError(404, `No group found for invite code ${input.inviteCode}`);
         }
-        const result = store.createGroupJoinRequest(targetGroup.id, input);
+        const targetGroupId = targetGroup.id;
+        const flood = groupFloodLimiter.checkJoinRequest({
+          groupId: targetGroupId,
+          actorKey:
+            input.requesterActorId ?? input.requesterHandle ?? store.getSelfIdentity().actorId,
+        });
+        if (!flood.allowed) {
+          sendJson(res, 429, {
+            error: flood.error,
+            code: flood.code,
+            retryAfterSeconds: flood.retryAfterSeconds,
+          });
+          return;
+        }
+        const joinSafety = await evaluateGroupContentSafety({
+          text: `${input.intro ?? ''}\n${input.reason ?? ''}`,
+          guard,
+          guardMode: store.getRuntimeSettings(config).guardMode,
+          source: 'swm_inbound',
+          actorHandle: input.requesterHandle ?? store.getSelfIdentity().handle,
+        });
+        if (!joinSafety.allowed) {
+          recordGroupSafetyBlock(
+            'swm_inbound',
+            joinSafety,
+            input.requesterHandle ?? store.getSelfIdentity().handle,
+          );
+          sendJson(res, 403, {
+            error: joinSafety.reason,
+            code: joinSafety.code,
+            category: joinSafety.category,
+          });
+          return;
+        }
+        const result = store.createGroupJoinRequest(targetGroupId, input);
         broadcast({ type: 'group_join_request', groupId: targetGroup.id, request: result.request });
         broadcast({ type: 'group_updated', group: result.group });
         sendJson(res, 201, result);
@@ -1963,6 +2042,39 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         if (method === 'POST') {
           const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
           const input = CreateGroupJoinRequestSchema.parse(rawBody);
+          const flood = groupFloodLimiter.checkJoinRequest({
+            groupId,
+            actorKey:
+              input.requesterActorId ?? input.requesterHandle ?? store.getSelfIdentity().actorId,
+          });
+          if (!flood.allowed) {
+            sendJson(res, 429, {
+              error: flood.error,
+              code: flood.code,
+              retryAfterSeconds: flood.retryAfterSeconds,
+            });
+            return;
+          }
+          const joinSafety = await evaluateGroupContentSafety({
+            text: `${input.intro ?? ''}\n${input.reason ?? ''}`,
+            guard,
+            guardMode: store.getRuntimeSettings(config).guardMode,
+            source: 'swm_inbound',
+            actorHandle: input.requesterHandle ?? store.getSelfIdentity().handle,
+          });
+          if (!joinSafety.allowed) {
+            recordGroupSafetyBlock(
+              'swm_inbound',
+              joinSafety,
+              input.requesterHandle ?? store.getSelfIdentity().handle,
+            );
+            sendJson(res, 403, {
+              error: joinSafety.reason,
+              code: joinSafety.code,
+              category: joinSafety.category,
+            });
+            return;
+          }
           const result = store.createGroupJoinRequest(groupId, input);
           broadcast({ type: 'group_join_request', groupId, request: result.request });
           broadcast({ type: 'group_updated', group: result.group });
@@ -2067,20 +2179,77 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         return;
       }
 
+      const groupMsgDeleteMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages\/([^/]+)$/);
+      if (method === 'DELETE' && groupMsgDeleteMatch) {
+        const groupId = decodeURIComponent(groupMsgDeleteMatch[1]);
+        const msgId = decodeURIComponent(groupMsgDeleteMatch[2]);
+        const result = store.deleteGroupMessage(groupId, msgId, store.getSelfIdentity().actorId);
+        broadcast({ type: 'group_updated', group: result.group });
+        sendJson(res, 200, { deleted: true, messageId: msgId, group: result.group });
+        return;
+      }
+
       const groupMessagesMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages$/);
       if (groupMessagesMatch) {
         const groupId = decodeURIComponent(groupMessagesMatch[1]);
         if (method === 'GET') {
           if (!store.getGroupById(groupId)) throw new HttpError(404, `Group ${groupId} not found`);
           const limitParam = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
-          const limit = Number.isFinite(limitParam) ? limitParam : 100;
-          sendJson(res, 200, { messages: store.listGroupMessages(groupId, limit) });
+          const limit = Math.max(
+            1,
+            Math.min(Number.isFinite(limitParam) ? limitParam : 100, 200),
+          );
+          const before = url.searchParams.get('before')?.trim() || undefined;
+          const fetched = store.listGroupMessages(groupId, limit + 1, before);
+          const hasMore = fetched.length > limit;
+          const messages = hasMore ? fetched.slice(fetched.length - limit) : fetched;
+          sendJson(res, 200, { messages, hasMore });
           return;
         }
         if (method === 'POST') {
           const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
           const input = SendGroupMessageRequestSchema.parse(rawBody);
           const self = store.getSelfIdentity();
+          const preGroup = store.getGroupById(groupId);
+          if (!preGroup) throw new HttpError(404, `Group ${groupId} not found`);
+          const selfMember = preGroup.members.find((m) => m.actorId === self.actorId);
+          if (!selfMember) {
+            throw new HttpError(403, 'You must be a group member to send messages');
+          }
+          if (selfMember.muted) {
+            throw new HttpError(403, `${selfMember.handle} is muted in this group`);
+          }
+          const flood = groupFloodLimiter.checkMessage({
+            groupId,
+            actorId: self.actorId,
+            isAdminOrOwner: selfMember.role === 'owner' || selfMember.role === 'admin',
+            slowModeSeconds: preGroup.slowModeSeconds ?? 0,
+            body: input.body,
+          });
+          if (!flood.allowed) {
+            sendJson(res, 429, {
+              error: flood.error,
+              code: flood.code,
+              retryAfterSeconds: flood.retryAfterSeconds,
+            });
+            return;
+          }
+          const messageSafety = await evaluateGroupContentSafety({
+            text: input.body,
+            guard,
+            guardMode: store.getRuntimeSettings(config).guardMode,
+            source: 'swm_inbound',
+            actorHandle: self.handle,
+          });
+          if (!messageSafety.allowed) {
+            recordGroupSafetyBlock('swm_inbound', messageSafety, self.handle);
+            sendJson(res, 403, {
+              error: messageSafety.reason,
+              code: messageSafety.code,
+              category: messageSafety.category,
+            });
+            return;
+          }
           const message = store.createGroupMessage(groupId, {
             senderActorId: self.actorId,
             senderHandle: self.handle,
@@ -2124,6 +2293,22 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const input = GroupHandoffRequestSchema.parse(rawBody);
         const self = store.getSelfIdentity();
+        const handoffSafety = await evaluateGroupContentSafety({
+          text: input.instructions,
+          guard,
+          guardMode: store.getRuntimeSettings(config).guardMode,
+          source: 'handoff_input',
+          actorHandle: self.handle,
+        });
+        if (!handoffSafety.allowed) {
+          recordGroupSafetyBlock('handoff_input', handoffSafety, self.handle);
+          sendJson(res, 403, {
+            error: handoffSafety.reason,
+            code: handoffSafety.code,
+            category: handoffSafety.category,
+          });
+          return;
+        }
         const senderMember = group.members.find((m) => m.actorId === self.actorId);
         if (!senderMember || senderMember.muted) {
           throw new HttpError(403, 'You must be an unmuted group member to send a group handoff');
@@ -2215,6 +2400,67 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           maxTurns,
         });
         sendJson(res, 202, { started: true, maxTurns });
+        return;
+      }
+
+      const groupReportsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/reports$/);
+      if (groupReportsMatch) {
+        const groupId = decodeURIComponent(groupReportsMatch[1]);
+        const group = store.getGroupById(groupId);
+        if (!group) throw new HttpError(404, `Group ${groupId} not found`);
+        if (method === 'GET') {
+          const selfId = store.getSelfIdentity().actorId;
+          const selfMember = group.members.find((m) => m.actorId === selfId);
+          if (!selfMember || (selfMember.role !== 'owner' && selfMember.role !== 'admin')) {
+            sendJson(res, 403, { error: 'Only group owners or admins can view reports' });
+            return;
+          }
+          const statusRaw = url.searchParams.get('status');
+          const status = statusRaw ? GroupReportStatusSchema.parse(statusRaw) : undefined;
+          sendJson(res, 200, { reports: store.listGroupReports(groupId, status) });
+          return;
+        }
+        if (method === 'POST') {
+          const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+          const input = CreateGroupReportRequestSchema.parse(rawBody);
+          const result = store.createGroupReport(groupId, input, store.getSelfIdentity());
+          broadcast({ type: 'group_updated', group: result.group });
+          sendJson(res, 201, result);
+          return;
+        }
+      }
+
+      const groupReportResolveMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/reports\/([^/]+)\/resolve$/,
+      );
+      if (method === 'POST' && groupReportResolveMatch) {
+        const groupId = decodeURIComponent(groupReportResolveMatch[1]);
+        const reportId = decodeURIComponent(groupReportResolveMatch[2]);
+        const rawBody = await readJsonBody(req, SMALL_JSON_BODY_BYTES);
+        const input = ResolveGroupReportRequestSchema.parse(rawBody);
+        const selfId = store.getSelfIdentity().actorId;
+        const result = store.resolveGroupReport(
+          groupId,
+          reportId,
+          input.action,
+          selfId,
+          input.note,
+        );
+        let group = result.group;
+        if (input.action === 'ban' && result.targetActorId) {
+          try {
+            const rotated = await v10Messaging.rotateGroupKeyAndRemoveMember(
+              groupId,
+              result.targetActorId,
+              selfId,
+            );
+            group = rotated.group;
+          } catch {
+            // Keep the local moderation result when group key rotation cannot complete offline.
+          }
+        }
+        broadcast({ type: 'group_updated', group });
+        sendJson(res, 200, { report: result.report, group });
         return;
       }
 
@@ -3227,6 +3473,11 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           res.setHeader('Connection', 'close');
         }
         sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err instanceof Error && err.name === 'GroupError') {
+        const e = err as Error & { status: number; code: string };
+        sendJson(res, e.status, { error: e.message, code: e.code });
         return;
       }
       if (err instanceof AccountConflictError) {
