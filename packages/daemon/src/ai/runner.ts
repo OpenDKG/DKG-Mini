@@ -15,6 +15,7 @@ import type {
   HandoffRunStatus,
   TrustLevel,
   WorkspaceItem,
+  WorkspaceMode,
 } from '@dkg-mini/shared';
 import type { DaemonConfig } from '../config.js';
 import { ActiveHandoffRunError, type DaemonStore } from '../db.js';
@@ -135,7 +136,7 @@ function buildHandoffFromItem(item: WorkspaceItem, store: DaemonStore): AgentHan
     instructions: item.body || item.title,
     contextNotes: [],
     maxSteps: 15,
-    stepTimeoutMs: 60_000,
+    stepTimeoutMs: 180_000,
     requireApproval: true,
   };
 }
@@ -795,7 +796,7 @@ export class AgentRunner {
     loopOptions: { startStep: number; approvedStep?: number; skipInputScan?: boolean },
   ): Promise<HandoffRun> {
     const maxSteps = Math.max(1, Math.min(handoff.maxSteps ?? 15, 50));
-    const stepTimeoutMs = Math.max(1000, Math.min(handoff.stepTimeoutMs ?? 60_000, 300_000));
+    const stepTimeoutMs = Math.max(1000, Math.min(handoff.stepTimeoutMs ?? 180_000, 600_000));
     const previousErrors: string[] = [];
     let lastErrorNorm = '';
     let consecutiveSameErrors = 0;
@@ -1161,7 +1162,7 @@ export class AgentRunner {
   }
 
   private emitPeekNotification(input: {
-    mode: 'note' | 'sticky' | 'reminder' | 'plan' | 'message' | 'handoff';
+    mode: WorkspaceMode;
     title: string;
     body: string;
     itemId?: string;

@@ -881,8 +881,8 @@ export async function runAiAssist(
       }
       const prompt = `${SYSTEM_PROMPT}\n\n${buildUserPrompt(request, now)}`;
       const rawText = options.opencodeCliRunner
-        ? await options.opencodeCliRunner(prompt, 55_000)
-        : await runOpenCodeCliPrompt(prompt, { timeoutMs: 55_000 });
+        ? await options.opencodeCliRunner(prompt, 90_000)
+        : await runOpenCodeCliPrompt(prompt, { timeoutMs: 90_000 });
       return parseOpenCodeAssistText(rawText, request);
     }
   };

@@ -25,6 +25,7 @@
  * OpenCode 2.x serves a different API under `/api/…`; it is detected and
  * reported as unsupported instead of silently falling back.
  */
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FetchLike } from './parser.js';
@@ -169,6 +170,14 @@ export class OpenCodeExecution implements AgentExecution {
   private submitted = false;
   private cliMode = false;
   private cliController?: AbortController;
+  private cliChild?: ChildProcess;
+  private cliClosed = false;
+  private readonly cliQueue: AgentStepResult[] = [];
+  private readonly cliWaiters: Array<{
+    resolve: (res: AgentStepResult) => void;
+    reject: (err: Error) => void;
+    cleanup: () => void;
+  }> = [];
   private pending?: OpenCodePermissionRequest;
   private readonly answered = new Set<string>();
   private readonly reportedCalls = new Set<string>();
@@ -220,7 +229,202 @@ export class OpenCodeExecution implements AgentExecution {
     return Boolean(await discoverLocalOpenCodeBinary());
   }
 
+  private pushCliEvent(res: AgentStepResult): void {
+    const waiter = this.cliWaiters.shift();
+    if (waiter) {
+      waiter.cleanup();
+      waiter.resolve(res);
+    } else {
+      this.cliQueue.push(res);
+    }
+  }
+
+  private pullCliEvent(signal: AbortSignal): Promise<AgentStepResult> {
+    if (signal.aborted || this.aborted) {
+      return Promise.reject(new Error('aborted'));
+    }
+    const next = this.cliQueue.shift();
+    if (next) {
+      return Promise.resolve(next);
+    }
+    if (this.cliClosed) {
+      return Promise.resolve({
+        done: false,
+        fatal: true,
+        endReason: 'executor_error',
+        error: 'OpenCode CLI closed without a final result.',
+      });
+    }
+    return new Promise<AgentStepResult>((resolve, reject) => {
+      const entry = {
+        resolve,
+        reject,
+        cleanup: () => {
+          signal.removeEventListener('abort', onAbort);
+        },
+      };
+      const onAbort = () => {
+        const idx = this.cliWaiters.indexOf(entry);
+        if (idx !== -1) this.cliWaiters.splice(idx, 1);
+        entry.cleanup();
+        reject(new Error('aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.cliWaiters.push(entry);
+    });
+  }
+
+  private async startStreamingCli(signal: AbortSignal): Promise<AgentStepResult> {
+    const binary = await discoverLocalOpenCodeBinary();
+    if (!binary) {
+      return {
+        done: false,
+        fatal: true,
+        endReason: 'executor_unavailable',
+        error: 'OpenCode CLI binary not found.',
+      };
+    }
+
+    const safePrompt =
+      this.opts.prompt.length > 24_000 ? this.opts.prompt.slice(0, 24_000) : this.opts.prompt;
+
+    this.cliClosed = false;
+    const child = spawn(binary, ['run', '--format', 'json', safePrompt], {
+      cwd: this.opts.directory,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: /\.(?:cmd|bat)$/i.test(binary),
+    });
+    this.cliChild = child;
+
+    let lineBuf = '';
+    let stderr = '';
+    const cliTextChunks: string[] = [];
+    const plainLines: string[] = [];
+    let fatalSent = false;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      if (line.startsWith('{')) {
+        try {
+          const obj = JSON.parse(line) as {
+            type?: string;
+            text?: string;
+            message?: string;
+            part?: {
+              text?: string;
+              tool?: string;
+              reason?: string;
+              state?: {
+                title?: string;
+                input?: { command?: string; filePath?: string };
+              };
+            };
+            error?: { message?: string };
+          };
+          if (obj.type === 'text') {
+            const chunk = typeof obj.part?.text === 'string' ? obj.part.text : obj.text;
+            if (typeof chunk === 'string' && chunk.trim()) {
+              cliTextChunks.push(chunk);
+            }
+            return;
+          }
+          if (obj.type === 'tool_use') {
+            const tool = obj.part?.tool ?? 'tool';
+            const detail =
+              obj.part?.state?.title ||
+              obj.part?.state?.input?.command ||
+              obj.part?.state?.input?.filePath ||
+              '';
+            this.pushCliEvent({
+              done: false,
+              output: detail ? `[opencode] ${tool}: ${detail}` : `[opencode] ${tool}`,
+            });
+            return;
+          }
+          if (obj.type === 'step_finish' && obj.part?.reason && obj.part.reason !== 'stop') {
+            this.pushCliEvent({
+              done: false,
+              output: `[opencode] step (${obj.part.reason})`,
+            });
+            return;
+          }
+          if (obj.type === 'error') {
+            fatalSent = true;
+            this.pushCliEvent({
+              done: false,
+              fatal: true,
+              endReason: 'executor_error',
+              error: obj.error?.message || obj.message || 'OpenCode CLI error',
+            });
+            return;
+          }
+          return;
+        } catch {
+          // non-JSON line falls through to plainLines
+        }
+      }
+      plainLines.push(line);
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      lineBuf += chunk;
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (err) => {
+      this.cliClosed = true;
+      if (this.cliChild === child) this.cliChild = undefined;
+      if (!fatalSent) {
+        fatalSent = true;
+        this.pushCliEvent({
+          done: false,
+          fatal: true,
+          endReason: 'executor_error',
+          error: err.message,
+        });
+      }
+    });
+    child.on('close', (code) => {
+      if (lineBuf.trim()) {
+        processLine(lineBuf);
+        lineBuf = '';
+      }
+      this.cliClosed = true;
+      if (this.cliChild === child) this.cliChild = undefined;
+      if (fatalSent || this.aborted) return;
+      if (cliTextChunks.length > 0) {
+        this.pushCliEvent({ done: true, output: cliTextChunks.join('\n').trim() });
+        return;
+      }
+      if (plainLines.length > 0 && code === 0) {
+        this.pushCliEvent({ done: true, output: plainLines.join('\n').trim() });
+        return;
+      }
+      this.pushCliEvent({
+        done: false,
+        fatal: true,
+        endReason: 'executor_error',
+        error: stderr.trim() || `OpenCode CLI exited with code ${code ?? 'unknown'}`,
+      });
+    });
+
+    return this.pullCliEvent(signal);
+  }
+
   private async runViaCli(signal: AbortSignal): Promise<AgentStepResult> {
+    if (!this.opts.cliRunner) {
+      return this.startStreamingCli(signal);
+    }
     const controller = new AbortController();
     this.cliController = controller;
     const combined = AbortSignal.any([signal, controller.signal]);
@@ -282,7 +486,7 @@ export class OpenCodeExecution implements AgentExecution {
         permission: this.opts.rules,
       });
     } catch (err) {
-      if (signal.aborted) throw err;
+      if (signal?.aborted) throw err;
       if (await this.canUseCliFallback()) {
         this.cliMode = true;
         return this.runViaCli(signal);
@@ -343,7 +547,7 @@ export class OpenCodeExecution implements AgentExecution {
       if (!prompt.ok) failure = `HTTP ${prompt.status}`;
       if (prompt.status === 404) failure = 'this OpenCode has no prompt_async endpoint; please update OpenCode';
     } catch (err) {
-      if (signal.aborted) throw err;
+      if (signal?.aborted) throw err;
       failure = err instanceof Error ? err.message : String(err);
     }
     if (!accepted) {
@@ -367,6 +571,9 @@ export class OpenCodeExecution implements AgentExecution {
 
   public async step(input: AgentStepInput): Promise<AgentStepResult> {
     const signal = input.signal;
+    if (this.cliMode) {
+      return this.pullCliEvent(signal);
+    }
     if (!this.sessionId) {
       const failed = await this.start(signal);
       if (failed) return failed;
@@ -505,6 +712,19 @@ export class OpenCodeExecution implements AgentExecution {
     if (this.aborted) return;
     this.aborted = true;
     this.cliController?.abort(reason);
+    if (this.cliChild) {
+      try {
+        this.cliChild.kill();
+      } catch {
+        // ignore
+      }
+      this.cliChild = undefined;
+    }
+    while (this.cliWaiters.length > 0) {
+      const waiter = this.cliWaiters.shift()!;
+      waiter.cleanup();
+      waiter.reject(new Error('aborted'));
+    }
     await this.rejectPending(reason);
     if (!this.sessionId) return;
     const signal = AbortSignal.timeout(this.opts.requestTimeoutMs);

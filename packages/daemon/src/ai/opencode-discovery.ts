@@ -163,6 +163,13 @@ export async function discoverLocalOpenCodeBinary(options?: {
   allowProcessScan?: boolean;
   commandExistsFn?: (cmd: string) => boolean;
 }): Promise<string | undefined> {
+  const env = options?.env ?? process.env;
+  const home = options?.homeDir ?? os.homedir();
+  const explicit = env.OPENCODE_BIN?.trim();
+  if (explicit && isExistingFile(explicit)) {
+    return explicit;
+  }
+
   const customMode = Boolean(options?.env || options?.homeDir || options?.commandExistsFn);
   if (!customMode && cachedBinary && Date.now() - cachedBinary.discoveredAt < BINARY_CACHE_TTL_MS) {
     if (isExistingFile(cachedBinary.path)) {
@@ -171,19 +178,12 @@ export async function discoverLocalOpenCodeBinary(options?: {
     cachedBinary = undefined;
   }
 
-  const env = options?.env ?? process.env;
-  const home = options?.homeDir ?? os.homedir();
   const remember = (found: string): string => {
     if (!customMode) {
       cachedBinary = { path: found, discoveredAt: Date.now() };
     }
     return found;
   };
-
-  const explicit = env.OPENCODE_BIN?.trim();
-  if (explicit && isExistingFile(explicit)) {
-    return remember(explicit);
-  }
 
   if (options?.commandExistsFn) {
     if (options.commandExistsFn('opencode')) {
