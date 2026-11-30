@@ -21,6 +21,13 @@ import {
   type ActorInviteCardPayload,
 } from './identity.js';
 import { ActorKindSchema, WorkspaceItemSchema, WorkspaceModeSchema } from './schema.js';
+import {
+  GroupEncryptedPayloadSchema,
+  UnifiedMessageEnvelopeSchema,
+  type GroupEncryptedPayload,
+  type UnifiedMessageEnvelope,
+  type UnsignedUnifiedMessageEnvelope,
+} from './v10-protocol.js';
 
 /** Known public default/example passphrases that must never be used as SWM keys (#3). */
 export const KNOWN_DEFAULT_TEAM_PASSPHRASES = new Set<string>([
@@ -717,4 +724,108 @@ export function verifyLoginAssertion(
   }
 
   return { valid: true, payload };
+}
+
+/** Deterministic sorted-key JSON serialization for Ed25519 envelope signing. */
+export function canonicalJsonString(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonString(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(obj[k])}`).join(',')}}`;
+}
+
+/** Deterministic 1-on-1 DM conversation identifier from either pair of peer/actor IDs. */
+export function computeDmConversationId(peerOrActorA: string, peerOrActorB: string): string {
+  const sorted = [peerOrActorA.trim(), peerOrActorB.trim()].sort();
+  const digest = createHash('sha256')
+    .update('dkg-v10-dm:')
+    .update(sorted[0])
+    .update('\0')
+    .update(sorted[1])
+    .digest('hex');
+  return `dm:${digest.slice(0, 24)}`;
+}
+
+function envelopeSigningBytes(unsigned: UnsignedUnifiedMessageEnvelope): Buffer {
+  return Buffer.from(`dkg-v10-envelope-v1\n${canonicalJsonString(unsigned)}`, 'utf8');
+}
+
+export function signUnifiedEnvelope(
+  unsigned: UnsignedUnifiedMessageEnvelope,
+  signingKey: SwmKeypair,
+): UnifiedMessageEnvelope {
+  const privateKey = createPrivateKey({
+    key: decodePrivateKeyPkcs8B64(signingKey.privateKeyPkcs8B64),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const sig = edSign(null, envelopeSigningBytes(unsigned), privateKey).toString('base64url');
+  return UnifiedMessageEnvelopeSchema.parse({ ...unsigned, signature: sig });
+}
+
+export function verifyUnifiedEnvelopeSignature(
+  envelope: UnifiedMessageEnvelope,
+  senderPublicKeyB64: string,
+): boolean {
+  try {
+    const parsed = UnifiedMessageEnvelopeSchema.parse(envelope);
+    const pubKey = ed25519PublicKeyFromRawB64(senderPublicKeyB64);
+    const sigBytes = Buffer.from(parsed.signature, 'base64url');
+    if (sigBytes.length !== 64) return false;
+    const { signature: _sig, ...unsigned } = parsed;
+    return edVerify(null, envelopeSigningBytes(unsigned), pubKey, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+export function encryptGroupPayload(
+  plaintext: Record<string, unknown>,
+  keyBytes: Buffer,
+  groupId: string,
+  keyVersion: number,
+): GroupEncryptedPayload {
+  if (keyBytes.length !== 32) {
+    throw new Error('Group AES-256-GCM key must be 32 bytes');
+  }
+  const nonce = randomBytes(12);
+  const aad = Buffer.from(JSON.stringify(['dkg-v10-group-v1', groupId, keyVersion]), 'utf8');
+  const cipher = createCipheriv('aes-256-gcm', keyBytes, nonce);
+  cipher.setAAD(aad);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(plaintext), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return GroupEncryptedPayloadSchema.parse({
+    keyVersion,
+    alg: 'AES-256-GCM',
+    nonce: nonce.toString('base64url'),
+    tag: tag.toString('base64url'),
+    ct: ct.toString('base64url'),
+  });
+}
+
+export function decryptGroupPayload<T extends Record<string, unknown> = Record<string, unknown>>(
+  encrypted: GroupEncryptedPayload,
+  keyBytes: Buffer,
+  groupId: string,
+): T {
+  const parsed = GroupEncryptedPayloadSchema.parse(encrypted);
+  if (keyBytes.length !== 32) {
+    throw new Error('Group AES-256-GCM key must be 32 bytes');
+  }
+  const aad = Buffer.from(JSON.stringify(['dkg-v10-group-v1', groupId, parsed.keyVersion]), 'utf8');
+  const decipher = createDecipheriv('aes-256-gcm', keyBytes, Buffer.from(parsed.nonce, 'base64url'));
+  decipher.setAAD(aad);
+  decipher.setAuthTag(Buffer.from(parsed.tag, 'base64url'));
+  const plainBuf = Buffer.concat([
+    decipher.update(Buffer.from(parsed.ct, 'base64url')),
+    decipher.final(),
+  ]);
+  return JSON.parse(plainBuf.toString('utf8')) as T;
 }

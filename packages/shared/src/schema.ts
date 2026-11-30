@@ -361,6 +361,8 @@ export const ChatGroupSchema = z.object({
   allowAgentDiscussion: z.boolean().default(true),
   maxAgentTurns: z.number().int().min(1).max(6).default(3),
   inviteCode: z.string().min(4),
+  contextGraphId: z.string().optional(),
+  currentKeyVersion: z.number().int().min(1).optional(),
   members: z.array(GroupMemberSchema).default([]),
   bannedActorIds: z.array(z.string()).default([]),
   pinnedMessageId: z.string().optional(),

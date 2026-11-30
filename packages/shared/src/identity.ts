@@ -32,6 +32,13 @@ export const ActorIdentitySchema = z.object({
   trustLevel: TrustLevelSchema.default('known'),
   autoAcceptHandoffs: z.boolean().default(false),
   blocked: z.boolean().optional(),
+  allowedSenders: z.enum(['owner_only', 'friends', 'specific_groups', 'allowlist']).optional(),
+  allowlist: z.array(z.string()).optional(),
+  canInitiateHandoff: z.boolean().optional(),
+  autoReplyEnabled: z.boolean().optional(),
+  maxRepliesPerMinute: z.number().int().min(1).max(120).optional(),
+  friendStatus: z.enum(['PENDING_OUT', 'PENDING_IN', 'ACCEPTED', 'REJECTED', 'BLOCKED']).optional(),
+  relayMultiaddrs: z.array(z.string()).optional(),
   createdAt: z.string(),
 });
 export type ActorIdentity = z.infer<typeof ActorIdentitySchema>;
