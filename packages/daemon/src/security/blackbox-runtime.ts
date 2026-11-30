@@ -13,7 +13,6 @@ export const UMANITEK_TARBALL_URL = 'https://github.com/umanitek/agent-blackbox/
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const TRUNCATION_MARKER = '\n...[truncated]';
-const FETCH_TIMEOUT_MS = 180_000;
 const MIN_PYTHON_MAJOR = 3;
 const MIN_PYTHON_MINOR = 10;
 
@@ -79,14 +78,14 @@ export interface PythonResolution {
   args: string[];
 }
 
-interface RunProcessResult {
+export interface RunProcessResult {
   code: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
 }
 
-interface RunProcessOptions {
+export interface RunProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
@@ -94,7 +93,7 @@ interface RunProcessOptions {
   maxOutputBytes?: number;
 }
 
-interface FetchReadableStream {
+export interface FetchReadableStream {
   getReader(): {
     read(): Promise<{ done: boolean; value?: Uint8Array }>;
     cancel(): Promise<void>;
@@ -118,7 +117,7 @@ function appendCapped(current: string, chunk: string, cap: number): string {
   return `${prefix}${TRUNCATION_MARKER}`;
 }
 
-function runProcess(bin: string, args: string[], options: RunProcessOptions = {}): Promise<RunProcessResult> {
+export function runProcess(bin: string, args: string[], options: RunProcessOptions = {}): Promise<RunProcessResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       cwd: options.cwd,
@@ -193,13 +192,11 @@ function runProcess(bin: string, args: string[], options: RunProcessOptions = {}
       });
     });
 
-    if (child.stdin) {
-      child.stdin.on('error', () => {});
-      if (options.input !== undefined) {
-        child.stdin.end(options.input);
-      } else {
-        child.stdin.end();
-      }
+    child.stdin?.on('error', () => {});
+    if (options.input !== undefined) {
+      child.stdin?.end(options.input);
+    } else {
+      child.stdin?.end();
     }
   });
 }
@@ -288,11 +285,21 @@ export class UmanitekBlackboxRuntime {
     this.managedUpstreamDir = dataDir ? path.join(path.resolve(dataDir), 'blackbox', 'upstream') : '';
   }
 
+  private resolveExplicitUpstreamDir(): string | undefined {
+    const explicit = this.options.upstreamDir?.trim() || process.env.BLACKBOX_UPSTREAM_DIR?.trim();
+    if (!explicit) return undefined;
+    try {
+      return path.resolve(explicit);
+    } catch {
+      return undefined;
+    }
+  }
+
   public getPaths(): RuntimePaths {
     const dataDir = this.options.dataDir?.trim();
     const rootDir = dataDir ? path.resolve(dataDir, 'blackbox') : undefined;
-    const upstreamOverride = this.options.upstreamDir?.trim() || process.env.BLACKBOX_UPSTREAM_DIR?.trim();
-    const upstreamDir = upstreamOverride ? path.resolve(upstreamOverride) : rootDir ? path.join(rootDir, 'upstream') : undefined;
+    const explicitUpstreamDir = this.resolveExplicitUpstreamDir();
+    const upstreamDir = explicitUpstreamDir ?? (rootDir ? path.join(rootDir, 'upstream') : undefined);
 
     return {
       ...(rootDir ? { rootDir } : {}),
@@ -399,7 +406,8 @@ export class UmanitekBlackboxRuntime {
   }
 
   public hasValidUpstream(dir?: string): boolean {
-    const explicitUpstream = this.options.upstreamDir?.trim() || process.env.BLACKBOX_UPSTREAM_DIR?.trim();
+    const paths = this.getPaths();
+    const explicitUpstream = this.resolveExplicitUpstreamDir();
     const candidates = new Set<string>();
     const addCandidate = (value: string | undefined) => {
       const trimmed = value?.trim();
@@ -424,13 +432,13 @@ export class UmanitekBlackboxRuntime {
       }
     }
 
-    const shimPath = this.options.shimPath?.trim();
-    if (shimPath && explicitUpstream) {
+    // An explicit override is valid when the resolved shim exists and the
+    // resolved upstream directory exists, even if the guard layout differs.
+    if (explicitUpstream) {
       try {
+        const resolvedShimPath = path.resolve(paths.shimPath);
         if (
-          fs.existsSync(shimPath)
-          && fs.statSync(shimPath).isFile()
-          && fs.existsSync(explicitUpstream)
+          fs.statSync(resolvedShimPath).isFile()
           && fs.statSync(explicitUpstream).isDirectory()
         ) {
           return true;
@@ -527,6 +535,7 @@ export class UmanitekBlackboxRuntime {
       }
       // Always install into the daemon-managed directory, never an external override.
       const targetUpstream = path.resolve(this.managedUpstreamDir);
+      this.assertManagedUpstreamTarget(targetUpstream);
       const python = await this.resolvePython();
       if (!python) {
         throw new Error('Python 3.10+ required to install Umanitek Blackbox');
@@ -534,7 +543,7 @@ export class UmanitekBlackboxRuntime {
 
       const downloadsDir = path.join(rootDir, 'downloads');
       const archivePath = path.join(downloadsDir, 'agent-blackbox.tar.gz');
-      const tempUpstream = path.join(rootDir, 'upstream.tmp');
+      const tempUpstream = path.join(path.dirname(targetUpstream), 'upstream.tmp');
 
       await fsPromises.mkdir(downloadsDir, { recursive: true });
       if (paths.hermesHome) await fsPromises.mkdir(paths.hermesHome, { recursive: true });
@@ -620,6 +629,15 @@ export class UmanitekBlackboxRuntime {
     await this.writeManifestAtomic(manifestPath, manifest);
   }
 
+  private assertManagedUpstreamTarget(target: string): void {
+    if (!this.managedUpstreamDir) {
+      throw new Error('dataDir is required to install Umanitek Blackbox');
+    }
+    if (path.resolve(target) !== path.resolve(this.managedUpstreamDir)) {
+      throw new Error(`Refusing to install outside managed upstream directory: ${target}`);
+    }
+  }
+
   private async writeManifestAtomic(manifestPath: string, manifest: BlackboxManifest): Promise<void> {
     await fsPromises.mkdir(path.dirname(manifestPath), { recursive: true });
     const tmpPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
@@ -640,7 +658,7 @@ export class UmanitekBlackboxRuntime {
 
     const response = await fetchFn(UMANITEK_TARBALL_URL, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(60_000),
     });
     if (!response.ok) {
       throw new Error(`Failed to download Umanitek Blackbox: HTTP ${response.status}`);
