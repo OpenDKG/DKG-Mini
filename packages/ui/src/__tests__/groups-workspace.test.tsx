@@ -56,7 +56,6 @@ const self: ActorIdentity = {
   trustLevel: 'self',
   autoAcceptHandoffs: true,
   createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
 const bobContact: ActorIdentity = {
@@ -68,7 +67,6 @@ const bobContact: ActorIdentity = {
   trustLevel: 'trusted',
   autoAcceptHandoffs: true,
   createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
 const agentBot: ActorIdentity = {
@@ -81,7 +79,6 @@ const agentBot: ActorIdentity = {
   trustLevel: 'trusted',
   autoAcceptHandoffs: true,
   createdAt: '2026-01-01T00:00:00.000Z',
-  updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
 const sampleGroup: ChatGroup = {
@@ -118,7 +115,6 @@ const sampleGroup: ChatGroup = {
       handle: agentBot.handle,
       displayName: agentBot.displayName,
       kind: 'agent',
-      agentRuntime: 'opencode',
       role: 'agent',
       muted: false,
       joinedAt: '2026-01-01T00:10:00.000Z',
@@ -126,6 +122,7 @@ const sampleGroup: ChatGroup = {
   ],
   bannedActorIds: [],
   pendingRequestCount: 1,
+  messageCount: 1,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:10:00.000Z',
 };
@@ -149,9 +146,10 @@ const sampleRequests: GroupJoinRequest[] = [
   {
     id: 'greq_1',
     groupId: 'grp_1',
-    applicantActorId: 'dkgm_u_claire',
-    applicantHandle: '@claire',
-    applicantDisplayName: 'Claire',
+    requesterActorId: 'dkgm_u_claire',
+    requesterHandle: '@claire',
+    requesterDisplayName: 'Claire',
+    requesterKind: 'human',
     intro: 'QA Lead covering Windows installer verification',
     reason: 'Need to join release channel to report installer checks',
     status: 'pending',
@@ -206,6 +204,7 @@ describe('ModeBar placement & GroupWorkspace interactions', () => {
         body: '@helper Check test coverage',
         pinned: false,
       },
+      group: sampleGroup,
     });
     const discussSpy = vi.spyOn(daemonApi, 'startGroupDiscussion').mockResolvedValue({
       started: true,

@@ -123,11 +123,57 @@ describe('Handoff step timeout & OpenCode streaming CLI fallback', () => {
       allowProcessScan: true,
     });
 
+    const handoffPayload = AgentHandoffPayloadSchema.parse({
+      taskId: 'task_cli_stream',
+      sourceActorId: 'dkgm_u_self',
+      sourceHandle: '@owner',
+      targetHandle: '@owner/opencode',
+      instructions: 'Inspect workspace files',
+    });
+    const fakeItem = {
+      id: 'item_cli_stream',
+      mode: 'handoff' as const,
+      title: 'Streaming CLI Test',
+      body: 'Inspect workspace files',
+      senderId: 'dkgm_u_self',
+      senderHandle: '@owner',
+      senderKind: 'human' as const,
+      checklist: [],
+      visibility: 'private' as const,
+      recipientRefs: [],
+      handoff: handoffPayload,
+      status: 'active' as const,
+      syncState: 'local' as const,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      sortOrder: 0,
+    };
+    const fakeRun = {
+      runId: 'run_cli_stream',
+      itemId: fakeItem.id,
+      taskId: handoffPayload.taskId,
+      targetHandle: handoffPayload.targetHandle,
+      status: 'running' as const,
+      stepsUsed: 0,
+      maxSteps: 10,
+      startedAt: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
     const controller = new AbortController();
     const seenOutputs: string[] = [];
     let finalOutput = '';
     for (let i = 0; i < 6; i += 1) {
-      const res = await exec.step({ signal: controller.signal });
+      const res = await exec.step({
+        run: fakeRun,
+        item: fakeItem,
+        handoff: handoffPayload,
+        step: i + 1,
+        previousErrors: [],
+        workspaceDir: dir,
+        signal: controller.signal,
+      });
       if (res.output) seenOutputs.push(res.output);
       if (res.done) {
         finalOutput = res.output ?? '';
