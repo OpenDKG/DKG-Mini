@@ -2,7 +2,7 @@
 import { act, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ActorIdentity, ChatGroup, GroupJoinRequest, GroupMessage } from '@dkg-mini/shared';
+import type { ActorIdentity, ChatGroup, GroupJoinRequest, GroupMessage, HandoffRun } from '@dkg-mini/shared';
 import { ModeBar } from '../components/workspace/ModeBar';
 import { GroupWorkspace } from '../components/workspace/GroupWorkspace';
 import { daemonApi } from '../lib/api';
@@ -305,5 +305,115 @@ describe('ModeBar placement & GroupWorkspace interactions', () => {
       makeAdminBtn!.click();
     });
     expect(updateMemberSpy).toHaveBeenCalledWith('grp_1', bobContact.actorId, { role: 'admin' });
+  });
+
+  it('renders threaded conversation connections, expandable long handoff cards, Reader modal, and Focus Mode', async () => {
+    const longInstructions = Array.from({ length: 12 }, (_, idx) => `Line ${idx + 1}: verify protocol step`).join('\n');
+    const threadedMessages: GroupMessage[] = [
+      {
+        id: 'gmsg_h1',
+        groupId: 'grp_1',
+        senderActorId: self.actorId,
+        senderHandle: self.handle,
+        senderDisplayName: self.displayName,
+        senderKind: 'human',
+        kind: 'handoff',
+        handoffItemId: 'item_h1',
+        body: `Dispatched handoff to ${agentBot.handle}: ${longInstructions}`,
+        pinned: false,
+        createdAt: '2026-11-30T09:00:00.000Z',
+      },
+      {
+        id: 'gmsg_a1',
+        groupId: 'grp_1',
+        senderActorId: agentBot.actorId,
+        senderHandle: agentBot.handle,
+        senderDisplayName: agentBot.displayName,
+        senderKind: 'agent',
+        kind: 'chat',
+        replyToMessageId: 'gmsg_h1',
+        body: 'I finished step 1 through step 12 cleanly.',
+        pinned: false,
+        createdAt: '2026-11-30T09:01:00.000Z',
+      },
+    ];
+    const linkedRuns: HandoffRun[] = [
+      {
+        runId: 'run_h1',
+        itemId: 'item_h1',
+        taskId: 'task_h1',
+        targetHandle: agentBot.handle,
+        status: 'completed',
+        stepsUsed: 4,
+        maxSteps: 10,
+        output: 'Final structured summary of all 12 steps passed verification.',
+        startedAt: '2026-11-30T09:00:01.000Z',
+        updatedAt: '2026-11-30T09:01:00.000Z',
+      },
+    ];
+
+    vi.spyOn(daemonApi, 'getGroup').mockResolvedValue({
+      group: sampleGroup,
+      messages: threadedMessages,
+      joinRequests: [],
+      discussionRunning: false,
+    });
+
+    await act(async () => {
+      view = render(
+        <GroupWorkspace
+          groups={[sampleGroup]}
+          selfIdentity={self}
+          contacts={[bobContact, agentBot]}
+          localAgents={[agentBot]}
+          runs={linkedRuns}
+          discussionByGroup={{}}
+          onGroupsChanged={() => {}}
+        />,
+      );
+    });
+
+    // Threaded connection header + Handoff run output rendered
+    expect(view!.container.textContent).toContain('Handoff Result');
+    expect(view!.container.textContent).toContain('Final structured summary of all 12 steps passed verification.');
+    expect(view!.container.textContent).toContain('I finished step 1 through step 12 cleanly.');
+    expect(view!.container.textContent).toContain('Read full (12 lines)');
+
+    // Expand long handoff card inline
+    const expandBtn = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Read full (12 lines)'),
+    );
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    expect(view!.container.textContent).toContain('Line 12: verify protocol step');
+
+    // Open full Reader modal
+    const readerBtn = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Reader'),
+    );
+    expect(readerBtn).toBeTruthy();
+    await act(async () => {
+      readerBtn!.click();
+    });
+    const dialog = view!.container.querySelector('[role="dialog"][aria-label="Message Reader"]');
+    expect(dialog).toBeTruthy();
+    expect(dialog?.textContent).toContain('Handoff Run Output (completed');
+
+    // Close Reader modal & toggle Focus Mode
+    const closeReader = view!.container.querySelector<HTMLButtonElement>('button[title="Close reader"]');
+    expect(closeReader).toBeTruthy();
+    await act(async () => {
+      closeReader!.click();
+    });
+    expect(view!.container.querySelector('[role="dialog"][aria-label="Message Reader"]')).toBeNull();
+
+    const focusToggle = view!.container.querySelector<HTMLButtonElement>('[data-testid="group-focus-toggle"]');
+    expect(focusToggle?.textContent).toContain('Focus Mode');
+    await act(async () => {
+      focusToggle!.click();
+    });
+    expect(focusToggle?.textContent).toContain('Compact');
   });
 });

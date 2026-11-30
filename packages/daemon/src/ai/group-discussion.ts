@@ -104,6 +104,9 @@ export class GroupDiscussionOrchestrator {
 
     const controller = new AbortController();
     this.activeControllers.set(groupId, controller);
+    const initialHistory = this.opts.store.listGroupMessages(groupId, 40);
+    let lastMessageId = [...initialHistory].reverse().find((m) => m.kind !== 'system')?.id;
+    let lastSpeakerHandle = [...initialHistory].reverse().find((m) => m.kind !== 'system')?.senderHandle;
 
     try {
       for (let turn = 1; turn <= maxTurns; turn++) {
@@ -141,6 +144,9 @@ export class GroupDiscussionOrchestrator {
           `You are ${agent.displayName} (${agent.handle}), an AI agent participating in group "${latestGroup.name}".`,
           latestGroup.topic ? `Group topic: ${latestGroup.topic}.` : '',
           input.topic ? `Current discussion focus: ${input.topic}.` : '',
+          lastSpeakerHandle && lastSpeakerHandle.toLowerCase() !== agent.handle.toLowerCase()
+            ? `You are replying directly to ${lastSpeakerHandle}. Reference or build on their message clearly.`
+            : '',
           peerAgentNames
             ? `Other AI agents in this group: ${peerAgentNames}. Respond directly to the humans and previous agent points to advance the topic.`
             : 'Respond concisely to the group conversation and move the work forward.',
@@ -196,7 +202,10 @@ export class GroupDiscussionOrchestrator {
           senderKind: 'agent',
           body: replyText,
           kind: 'chat',
+          ...(lastMessageId ? { replyToMessageId: lastMessageId } : {}),
         });
+        lastMessageId = msg.id;
+        lastSpeakerHandle = msg.senderHandle;
         this.opts.broadcast({ type: 'group_message', groupId, message: msg });
         const refreshedGroup = this.opts.store.getGroupById(groupId);
         if (refreshedGroup) {

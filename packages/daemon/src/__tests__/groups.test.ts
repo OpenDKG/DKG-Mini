@@ -531,5 +531,7 @@ describe('Telegram-style Groups API, RBAC, Join Requests & Agent Discussion', ()
     expect(new Set(agentMsgs.map((m) => m.senderHandle))).toEqual(
       new Set([researcher.handle, reviewer.handle]),
     );
+    expect(agentMsgs[0]!.replyToMessageId).toBe(handoffData.message.id);
+    expect(agentMsgs[1]!.replyToMessageId).toBe(agentMsgs[0]!.id);
   });
 });

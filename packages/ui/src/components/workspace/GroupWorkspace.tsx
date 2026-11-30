@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  ArrowRight,
   Ban,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  CornerDownRight,
   Crown,
   Loader2,
+  Maximize2,
+  Minimize2,
   Pin,
   PinOff,
   Play,
@@ -24,11 +30,13 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type {
   ActorIdentity,
   ChatGroup,
   GroupJoinRequest,
+  GroupMember,
   GroupMessage,
   HandoffRun,
   UiCustomization,
@@ -37,6 +45,147 @@ import { daemonApi } from '../../lib/api';
 import { useResolvedModeTheme } from '../../lib/customizationContext';
 import { writeTauriClipboardText } from '../../lib/tauri';
 import { cn } from '../../lib/cn';
+
+const LONG_MSG_CHAR_LIMIT = 420;
+const LONG_MSG_LINE_LIMIT = 8;
+
+interface ParticipantAccent {
+  borderClass: string;
+  badgeClass: string;
+  handleClass: string;
+}
+
+const AGENT_ACCENTS: ParticipantAccent[] = [
+  {
+    borderClass: 'border-l-violet-400/80',
+    badgeClass: 'bg-violet-400/20 text-violet-200',
+    handleClass: 'text-violet-200',
+  },
+  {
+    borderClass: 'border-l-teal-400/80',
+    badgeClass: 'bg-teal-400/20 text-teal-200',
+    handleClass: 'text-teal-200',
+  },
+  {
+    borderClass: 'border-l-cyan-400/80',
+    badgeClass: 'bg-cyan-400/20 text-cyan-200',
+    handleClass: 'text-cyan-200',
+  },
+  {
+    borderClass: 'border-l-emerald-400/80',
+    badgeClass: 'bg-emerald-400/20 text-emerald-200',
+    handleClass: 'text-emerald-200',
+  },
+  {
+    borderClass: 'border-l-fuchsia-400/80',
+    badgeClass: 'bg-fuchsia-400/20 text-fuchsia-200',
+    handleClass: 'text-fuchsia-200',
+  },
+  {
+    borderClass: 'border-l-rose-400/80',
+    badgeClass: 'bg-rose-400/20 text-rose-200',
+    handleClass: 'text-rose-200',
+  },
+];
+
+function getParticipantAccent(
+  handle: string,
+  kind: 'human' | 'agent',
+  role?: GroupMember['role'],
+): ParticipantAccent {
+  if (role === 'owner') {
+    return {
+      borderClass: 'border-l-amber-400/80',
+      badgeClass: 'bg-amber-400/20 text-amber-200',
+      handleClass: 'text-amber-200',
+    };
+  }
+  if (role === 'admin') {
+    return {
+      borderClass: 'border-l-sky-400/80',
+      badgeClass: 'bg-sky-400/20 text-sky-200',
+      handleClass: 'text-sky-200',
+    };
+  }
+  if (kind === 'agent') {
+    let hash = 0;
+    const clean = handle.toLowerCase();
+    for (let i = 0; i < clean.length; i += 1) {
+      hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
+    }
+    return AGENT_ACCENTS[hash % AGENT_ACCENTS.length]!;
+  }
+  return {
+    borderClass: 'border-l-slate-400/60',
+    badgeClass: 'bg-slate-400/20 text-slate-200',
+    handleClass: 'text-white',
+  };
+}
+
+function parseHandoffMessage(body: string): { targetHandle?: string; instructions: string } {
+  const match = /^Dispatched handoff to\s+(@\S+):\s*([\s\S]*)$/i.exec(body.trim());
+  if (match) {
+    return { targetHandle: match[1], instructions: match[2].trim() || body };
+  }
+  return { instructions: body };
+}
+
+function extractPrimaryMention(
+  body: string,
+  members: GroupMember[],
+  senderHandle: string,
+): string | undefined {
+  const lower = body.toLowerCase();
+  const senderLower = senderHandle.toLowerCase();
+  for (const member of members) {
+    const h = member.handle.toLowerCase();
+    if (h !== senderLower && lower.includes(h)) {
+      return member.handle;
+    }
+  }
+  const regexMatch = /(^|[\s(])(@[a-z0-9][a-z0-9._:/-]{1,48})/i.exec(body);
+  if (regexMatch && regexMatch[2]!.toLowerCase() !== senderLower) {
+    return regexMatch[2];
+  }
+  return undefined;
+}
+
+function renderBodyWithMentions(text: string): ReactNode {
+  const parts = text.split(/(@[a-z0-9][a-z0-9._:/-]{1,48})/gi);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) =>
+    part.startsWith('@') ? (
+      <span
+        key={idx}
+        className="rounded bg-violet-400/15 px-1 py-0.2 font-semibold text-violet-200"
+      >
+        {part}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
+function formatTimeShort(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getPreviewState(text: string): { isLong: boolean; preview: string; lineCount: number } {
+  const lines = text.split(/\r?\n/);
+  const lineCount = lines.length;
+  const tooManyLines = lineCount > LONG_MSG_LINE_LIMIT;
+  const tooManyChars = text.length > LONG_MSG_CHAR_LIMIT;
+  if (!tooManyLines && !tooManyChars) {
+    return { isLong: false, preview: text, lineCount };
+  }
+  const sliced = tooManyLines ? lines.slice(0, LONG_MSG_LINE_LIMIT).join('\n') : text;
+  const preview =
+    sliced.length > LONG_MSG_CHAR_LIMIT ? `${sliced.slice(0, LONG_MSG_CHAR_LIMIT).trimEnd()}…` : `${sliced}…`;
+  return { isLong: true, preview, lineCount };
+}
 
 export interface GroupDiscussionState {
   running: boolean;
@@ -105,7 +254,7 @@ export function GroupWorkspace({
   const [joinReason, setJoinReason] = useState('');
   const [joining, setJoining] = useState(false);
 
-  // Composer + handoff drawer
+  // Composer + handoff drawer + readability controls
   const [chatText, setChatText] = useState('');
   const [replyTo, setReplyTo] = useState<GroupMessage | null>(null);
   const [sendingMsg, setSendingMsg] = useState(false);
@@ -113,6 +262,32 @@ export function GroupWorkspace({
   const [handoffTargetId, setHandoffTargetId] = useState('');
   const [handoffText, setHandoffText] = useState('');
   const [dispatchingHandoff, setDispatchingHandoff] = useState(false);
+  const [focusReading, setFocusReading] = useState(false);
+  const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({});
+  const [readerMsg, setReaderMsg] = useState<GroupMessage | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const el = msgRefs.current[messageId];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setHighlightedMsgId(messageId);
+    setTimeout(() => {
+      setHighlightedMsgId((prev) => (prev === messageId ? null : prev));
+    }, 1500);
+  }, []);
+
+  useEffect(() => {
+    if (!readerMsg) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setReaderMsg(null);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [readerMsg]);
 
   // Add member picker
   const [addActorId, setAddActorId] = useState('');
@@ -347,67 +522,69 @@ export function GroupWorkspace({
   return (
     <div className="flex min-w-0 flex-col gap-2.5 select-text">
       {/* Top Group Selector & Quick Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-          {groups.map((grp) => {
-            const active = grp.id === activeGroup?.id;
-            return (
-              <button
-                key={grp.id}
-                type="button"
-                onClick={() => {
-                  setSelectedGroupId(grp.id);
-                  setCreateOpen(false);
-                  setJoinOpen(false);
-                }}
-                className={cn(
-                  'inline-flex max-w-[160px] cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition',
-                  active ? 'text-slate-950' : 'bg-white/[0.06] text-slate-300 hover:bg-white/[0.1]',
-                )}
-                style={
-                  active
-                    ? { background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})` }
-                    : undefined
-                }
-              >
-                <Users size={11} className="shrink-0" />
-                <span className="truncate">{grp.name}</span>
-                {grp.pendingRequestCount > 0 && (
-                  <span className="rounded-full bg-amber-400 px-1 text-[9px] font-bold text-slate-950">
-                    {grp.pendingRequestCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+      {!focusReading && (
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            {groups.map((grp) => {
+              const active = grp.id === activeGroup?.id;
+              return (
+                <button
+                  key={grp.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedGroupId(grp.id);
+                    setCreateOpen(false);
+                    setJoinOpen(false);
+                  }}
+                  className={cn(
+                    'inline-flex max-w-[160px] cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-semibold transition',
+                    active ? 'text-slate-950' : 'bg-white/[0.06] text-slate-300 hover:bg-white/[0.1]',
+                  )}
+                  style={
+                    active
+                      ? { background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})` }
+                      : undefined
+                  }
+                >
+                  <Users size={11} className="shrink-0" />
+                  <span className="truncate">{grp.name}</span>
+                  {grp.pendingRequestCount > 0 && (
+                    <span className="rounded-full bg-amber-400 px-1 text-[9px] font-bold text-slate-950">
+                      {grp.pendingRequestCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              setJoinOpen((v) => !v);
-              setCreateOpen(false);
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.1]"
-          >
-            <UserCheck size={11} />
-            <span>Join</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setCreateOpen((v) => !v);
-              setJoinOpen(false);
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1 text-[10px] font-bold text-slate-950"
-            style={{ background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})` }}
-          >
-            <Plus size={11} />
-            <span>New Group</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setJoinOpen((v) => !v);
+                setCreateOpen(false);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.1]"
+            >
+              <UserCheck size={11} />
+              <span>Join</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreateOpen((v) => !v);
+                setJoinOpen(false);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-2.5 py-1 text-[10px] font-bold text-slate-950"
+              style={{ background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})` }}
+            >
+              <Plus size={11} />
+              <span>New Group</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {errorMsg && (
         <div className="select-text cursor-text flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-500/12 px-2.5 py-1.5 text-[11px] text-rose-200">
@@ -626,27 +803,40 @@ export function GroupWorkspace({
                   {activeGroup.members.length} members ({groupAgents.length} AI)
                 </span>
               </div>
-              {activeGroup.topic && (
+              {activeGroup.topic && !focusReading && (
                 <p className="select-text cursor-text text-[11px] text-[var(--text-secondary)]">
                   Topic: {activeGroup.topic}
                 </p>
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                void writeTauriClipboardText(activeGroup.inviteCode).then(() => {
-                  setCopiedInvite(true);
-                  setTimeout(() => setCopiedInvite(false), 1600);
-                });
-              }}
-              className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/[0.12]"
-              title="Copy group invite code"
-            >
-              {copiedInvite ? <Check size={10} /> : <Copy size={10} />}
-              <span>{activeGroup.inviteCode}</span>
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="group-focus-toggle"
+                onClick={() => setFocusReading((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.12]"
+                title={focusReading ? 'Exit focus reading mode' : 'Expand chat area for reading'}
+              >
+                {focusReading ? <Minimize2 size={10} /> : <Maximize2 size={10} />}
+                <span>{focusReading ? 'Compact' : 'Focus Mode'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  void writeTauriClipboardText(activeGroup.inviteCode).then(() => {
+                    setCopiedInvite(true);
+                    setTimeout(() => setCopiedInvite(false), 1600);
+                  });
+                }}
+                className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/[0.12]"
+                title="Copy group invite code"
+              >
+                {copiedInvite ? <Check size={10} /> : <Copy size={10} />}
+                <span>{activeGroup.inviteCode}</span>
+              </button>
+            </div>
           </div>
 
           {pinnedMessage && (
@@ -699,12 +889,17 @@ export function GroupWorkspace({
 
           {/* CHAT VIEW */}
           {subView === 'chat' && (
-            <div className="space-y-2">
-              <div className="cozy-scroll select-text cursor-text max-h-[260px] space-y-1.5 overflow-y-auto rounded-xl bg-[#0d0f16] p-2 border border-white/[0.06]">
+            <div className="space-y-2.5">
+              <div
+                className={cn(
+                  'cozy-scroll select-text cursor-text space-y-2.5 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0d0f16] p-3',
+                  focusReading ? 'min-h-[420px] max-h-[72vh]' : 'min-h-[340px] max-h-[56vh]',
+                )}
+              >
                 {loadingDetail && messages.length === 0 ? (
-                  <p className="text-[11px] text-slate-400">Loading group messages…</p>
+                  <p className="text-[12px] text-slate-400">Loading group messages…</p>
                 ) : messages.length === 0 ? (
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-[12px] text-slate-400">
                     No messages yet. Say hello, mention an @agent, or dispatch a handoff.
                   </p>
                 ) : (
@@ -723,101 +918,246 @@ export function GroupWorkspace({
                       return (
                         <div
                           key={msg.id}
-                          className="select-text cursor-text text-center text-[10px] italic text-slate-400 py-0.5"
+                          className="select-text cursor-text py-0.5 text-center text-[10.5px] italic text-slate-400"
                         >
                           {msg.body}
                         </div>
                       );
                     }
 
+                    const accent = getParticipantAccent(
+                      msg.senderHandle,
+                      msg.senderKind,
+                      senderMember?.role,
+                    );
+                    const handoffInfo =
+                      msg.kind === 'handoff' ? parseHandoffMessage(msg.body) : undefined;
+                    const displayBody = handoffInfo ? handoffInfo.instructions : msg.body;
+                    const targetHandle =
+                      replyParent?.senderHandle ??
+                      handoffInfo?.targetHandle ??
+                      extractPrimaryMention(msg.body, activeGroup.members, msg.senderHandle);
+                    const previewState = getPreviewState(displayBody);
+                    const isExpanded = Boolean(expandedMsgIds[msg.id]);
+                    const visibleBody =
+                      previewState.isLong && !isExpanded ? previewState.preview : displayBody;
+                    const runOutputState = linkedRun?.output
+                      ? getPreviewState(linkedRun.output)
+                      : undefined;
+                    const timeLabel = formatTimeShort(msg.createdAt);
+
                     return (
                       <div
                         key={msg.id}
-                        className="group rounded-xl border border-white/[0.06] bg-white/[0.03] px-2.5 py-1.5"
+                        ref={(el) => {
+                          msgRefs.current[msg.id] = el;
+                        }}
+                        className={cn('relative', replyParent && 'ml-3 pl-2.5 border-l border-teal-400/30')}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[11px] font-bold text-white">
-                              {msg.senderHandle}
-                            </span>
-                            {senderMember?.role === 'owner' && (
-                              <span className="rounded bg-amber-400/20 px-1 text-[9px] font-bold text-amber-300">
-                                Owner
+                        <div
+                          className={cn(
+                            'group space-y-1.5 rounded-xl border border-white/[0.07] border-l-2 bg-white/[0.035] px-3 py-2.5 transition',
+                            accent.borderClass,
+                            highlightedMsgId === msg.id && 'ring-2 ring-teal-400/70 bg-teal-500/10',
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={cn('text-[12px] font-bold', accent.handleClass)}>
+                                {msg.senderHandle}
                               </span>
-                            )}
-                            {senderMember?.role === 'admin' && (
-                              <span className="rounded bg-sky-400/20 px-1 text-[9px] font-bold text-sky-300">
-                                Admin
-                              </span>
-                            )}
-                            {msg.senderKind === 'agent' && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-violet-400/20 px-1 text-[9px] font-bold text-violet-300">
-                                <Bot size={9} /> AI Agent
-                              </span>
-                            )}
-                            {msg.kind === 'handoff' && (
-                              <span className="rounded bg-teal-400/20 px-1 text-[9px] font-bold text-teal-300">
-                                Handoff
-                              </span>
-                            )}
+                              {senderMember?.role === 'owner' && (
+                                <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-bold text-amber-300">
+                                  Owner
+                                </span>
+                              )}
+                              {senderMember?.role === 'admin' && (
+                                <span className="rounded bg-sky-400/20 px-1.5 py-0.5 text-[9px] font-bold text-sky-300">
+                                  Admin
+                                </span>
+                              )}
+                              {msg.senderKind === 'agent' && (
+                                <span
+                                  className={cn(
+                                    'inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold',
+                                    accent.badgeClass,
+                                  )}
+                                >
+                                  <Bot size={9} /> AI Agent
+                                </span>
+                              )}
+                              {msg.kind === 'handoff' && (
+                                <span className="rounded bg-teal-400/20 px-1.5 py-0.5 text-[9px] font-bold text-teal-300">
+                                  Handoff
+                                </span>
+                              )}
+                              {targetHandle && (
+                                <button
+                                  type="button"
+                                  disabled={!replyParent}
+                                  onClick={() => replyParent && jumpToMessage(replyParent.id)}
+                                  className={cn(
+                                    'inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200',
+                                    replyParent && 'cursor-pointer hover:border-teal-400/40 hover:text-teal-200',
+                                  )}
+                                  title={
+                                    replyParent
+                                      ? `Jump to ${replyParent.senderHandle}'s message`
+                                      : `Directed to ${targetHandle}`
+                                  }
+                                >
+                                  <ArrowRight size={9} className="text-teal-300" />
+                                  <span>{targetHandle}</span>
+                                </button>
+                              )}
+                              {timeLabel && (
+                                <span className="font-mono-axiom text-[9.5px] text-slate-500">
+                                  {timeLabel}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1 opacity-85 group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void writeTauriClipboardText(msg.body).then(() => {
+                                    setCopiedMsgId(msg.id);
+                                    setTimeout(() => {
+                                      setCopiedMsgId((prev) => (prev === msg.id ? null : prev));
+                                    }, 1400);
+                                  });
+                                }}
+                                title="Copy message text"
+                                className="cursor-pointer rounded px-1.5 py-0.5 text-[9.5px] text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                              >
+                                {copiedMsgId === msg.id ? 'Copied' : 'Copy'}
+                              </button>
+                              {(previewState.isLong || msg.kind === 'handoff') && (
+                                <button
+                                  type="button"
+                                  onClick={() => setReaderMsg(msg)}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-300 hover:bg-teal-500/15"
+                                  title="Open full message reader"
+                                >
+                                  <Maximize2 size={9} />
+                                  <span>Reader</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setReplyTo(msg)}
+                                className="cursor-pointer rounded px-1.5 py-0.5 text-[9.5px] text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                              >
+                                Reply
+                              </button>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void daemonApi
+                                      .togglePinGroupMessage(activeGroup.id, msg.id)
+                                      .then(async () => {
+                                        await onGroupsChanged();
+                                        await loadGroupDetail(activeGroup.id);
+                                      })
+                                  }
+                                  title={msg.pinned ? 'Unpin' : 'Pin'}
+                                  className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                                >
+                                  {msg.pinned ? <PinOff size={10} /> : <Pin size={10} />}
+                                </button>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                          {replyParent && (
                             <button
                               type="button"
-                              onClick={() => setReplyTo(msg)}
-                              className="cursor-pointer rounded px-1 py-0.5 text-[9px] text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                              onClick={() => jumpToMessage(replyParent.id)}
+                              className="flex w-full cursor-pointer items-start gap-1.5 rounded-lg border border-white/[0.06] bg-black/25 px-2.5 py-1.5 text-left text-[11px] text-slate-300 hover:border-teal-400/35 hover:bg-black/40"
                             >
-                              Reply
+                              <CornerDownRight size={11} className="mt-0.5 shrink-0 text-teal-300" />
+                              <span className="min-w-0 flex-1 truncate">
+                                <strong className="text-teal-200">{replyParent.senderHandle}:</strong>{' '}
+                                {replyParent.body}
+                              </span>
                             </button>
-                            {isAdmin && (
+                          )}
+
+                          <p className="select-text cursor-text whitespace-pre-wrap break-words text-[12.5px] leading-[1.6] text-slate-100">
+                            {renderBodyWithMentions(visibleBody)}
+                          </p>
+
+                          {previewState.isLong && (
+                            <div className="flex items-center gap-2 pt-0.5">
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void daemonApi
-                                    .togglePinGroupMessage(activeGroup.id, msg.id)
-                                    .then(async () => {
-                                      await onGroupsChanged();
-                                      await loadGroupDetail(activeGroup.id);
-                                    })
+                                  setExpandedMsgIds((prev) => ({
+                                    ...prev,
+                                    [msg.id]: !prev[msg.id],
+                                  }))
                                 }
-                                title={msg.pinned ? 'Unpin' : 'Pin'}
-                                className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.07] px-2 py-0.5 text-[10.5px] font-semibold text-teal-200 hover:bg-white/[0.14]"
                               >
-                                {msg.pinned ? <PinOff size={10} /> : <Pin size={10} />}
+                                {isExpanded ? (
+                                  <>
+                                    <ChevronUp size={11} />
+                                    <span>Collapse</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronDown size={11} />
+                                    <span>Read full ({previewState.lineCount} lines)</span>
+                                  </>
+                                )}
                               </button>
-                            )}
-                          </div>
+                            </div>
+                          )}
+
+                          {(msg.kind === 'handoff' || linkedRun) && (
+                            <div className="mt-1.5 space-y-1.5 rounded-xl border border-teal-400/20 bg-black/35 p-2.5 text-[11px] text-slate-200">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="rounded bg-teal-400/20 px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide text-teal-200">
+                                    {linkedRun ? linkedRun.status : 'dispatched'}
+                                  </span>
+                                  {linkedRun && (
+                                    <span className="font-mono-axiom text-[10.5px] text-slate-300">
+                                      Steps {linkedRun.stepsUsed}/{linkedRun.maxSteps}
+                                    </span>
+                                  )}
+                                  {linkedRun?.lastError && (
+                                    <span className="text-rose-300">· {linkedRun.lastError}</span>
+                                  )}
+                                </span>
+                                {onFocusHandoff && msg.handoffItemId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onFocusHandoff(msg.handoffItemId!)}
+                                    className="cursor-pointer font-semibold text-teal-300 hover:underline"
+                                  >
+                                    Open Handoff
+                                  </button>
+                                )}
+                              </div>
+
+                              {linkedRun?.output && runOutputState && (
+                                <div className="rounded-lg border border-white/[0.06] bg-[#0a0c12] p-2">
+                                  <div className="mb-1 text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
+                                    Handoff Result
+                                  </div>
+                                  <pre className="select-text cursor-text whitespace-pre-wrap break-words font-sans text-[11.5px] leading-relaxed text-slate-200">
+                                    {runOutputState.isLong && !isExpanded
+                                      ? runOutputState.preview
+                                      : linkedRun.output}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-
-                        {replyParent && (
-                          <div className="mt-1 border-l-2 border-teal-400/50 pl-2 text-[10px] text-slate-400">
-                            Replying to {replyParent.senderHandle}: {replyParent.body.slice(0, 80)}
-                          </div>
-                        )}
-
-                        <p className="select-text cursor-text mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-100">
-                          {msg.body}
-                        </p>
-
-                        {linkedRun && (
-                          <div className="mt-1.5 flex items-center justify-between rounded-lg bg-black/30 px-2 py-1 text-[10px] text-slate-300">
-                            <span>
-                              Run: <strong>{linkedRun.status}</strong> ({linkedRun.stepsUsed}/
-                              {linkedRun.maxSteps})
-                              {linkedRun.lastError ? ` · ${linkedRun.lastError}` : ''}
-                            </span>
-                            {onFocusHandoff && msg.handoffItemId && (
-                              <button
-                                type="button"
-                                onClick={() => onFocusHandoff(msg.handoffItemId!)}
-                                className="cursor-pointer font-semibold text-teal-300 hover:underline"
-                              >
-                                Open Handoff
-                              </button>
-                            )}
-                          </div>
-                        )}
                       </div>
                     );
                   })
@@ -907,22 +1247,24 @@ export function GroupWorkspace({
                       ))}
                     </select>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
+                  <div className="space-y-1.5">
+                    <textarea
+                      rows={3}
                       value={handoffText}
                       onChange={(e) => setHandoffText(e.target.value)}
                       placeholder="Handoff instructions for this group task…"
-                      className="flex-1 rounded-xl bg-[#111216] px-2.5 py-1.5 text-[11px] text-white border border-white/10 focus:outline-none"
+                      className="w-full resize-y rounded-xl border border-white/10 bg-[#111216] px-2.5 py-1.5 text-[12px] leading-relaxed text-white focus:outline-none"
                     />
-                    <button
-                      type="button"
-                      disabled={dispatchingHandoff || !handoffText.trim()}
-                      onClick={() => void handleDispatchGroupHandoff()}
-                      className="cursor-pointer rounded-xl bg-violet-400 px-2.5 py-1.5 text-[10px] font-bold text-slate-950 disabled:opacity-40"
-                    >
-                      {dispatchingHandoff ? 'Sending…' : 'Dispatch'}
-                    </button>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={dispatchingHandoff || !handoffText.trim()}
+                        onClick={() => void handleDispatchGroupHandoff()}
+                        className="cursor-pointer rounded-xl bg-violet-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 disabled:opacity-40"
+                      >
+                        {dispatchingHandoff ? 'Sending…' : 'Dispatch'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1389,6 +1731,109 @@ export function GroupWorkspace({
           )}
         </div>
       )}
+
+      {readerMsg && (() => {
+        const readerReplyParent = readerMsg.replyToMessageId
+          ? messages.find((m) => m.id === readerMsg.replyToMessageId)
+          : undefined;
+        const readerRun = readerMsg.handoffItemId
+          ? runs.find((r) => r.itemId === readerMsg.handoffItemId)
+          : undefined;
+        const readerHandoff =
+          readerMsg.kind === 'handoff' ? parseHandoffMessage(readerMsg.body) : undefined;
+        const readerTarget =
+          readerReplyParent?.senderHandle ??
+          readerHandoff?.targetHandle ??
+          (activeGroup
+            ? extractPrimaryMention(readerMsg.body, activeGroup.members, readerMsg.senderHandle)
+            : undefined);
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Message Reader"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            onClick={() => setReaderMsg(null)}
+          >
+            <div
+              className="flex max-h-[82vh] w-full max-w-2xl flex-col gap-3 rounded-2xl border border-white/15 bg-[#12141c] p-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-bold text-white">{readerMsg.senderHandle}</span>
+                  {readerTarget && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-[10.5px] font-semibold text-teal-200">
+                      <ArrowRight size={10} />
+                      <span>{readerTarget}</span>
+                    </span>
+                  )}
+                  <span className="font-mono-axiom text-[10px] text-slate-400">
+                    {formatTimeShort(readerMsg.createdAt)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReaderMsg(null)}
+                  className="cursor-pointer rounded-lg p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                  title="Close reader"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              {readerReplyParent && (
+                <div className="rounded-xl border border-teal-400/25 bg-black/30 px-3 py-2 text-[11px] text-slate-300">
+                  <span className="font-semibold text-teal-200">
+                    Replying to {readerReplyParent.senderHandle}:
+                  </span>{' '}
+                  {readerReplyParent.body}
+                </div>
+              )}
+
+              <div className="cozy-scroll select-text cursor-text flex-1 space-y-3 overflow-y-auto pr-1">
+                <pre className="whitespace-pre-wrap break-words font-sans text-[13px] leading-[1.65] text-slate-100">
+                  {readerHandoff ? readerHandoff.instructions : readerMsg.body}
+                </pre>
+
+                {readerRun?.output && (
+                  <div className="rounded-xl border border-teal-400/25 bg-[#0a0c12] p-3">
+                    <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-teal-300">
+                      Handoff Run Output ({readerRun.status} · {readerRun.stepsUsed}/{readerRun.maxSteps})
+                    </div>
+                    <pre className="whitespace-pre-wrap break-words font-sans text-[12.5px] leading-relaxed text-slate-200">
+                      {readerRun.output}
+                    </pre>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-white/10 pt-2.5">
+                <button
+                  type="button"
+                  onClick={() => void writeTauriClipboardText(readerMsg.body)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-white/[0.06] px-3 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/[0.12]"
+                >
+                  <Copy size={11} />
+                  <span>Copy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTo(readerMsg);
+                    setReaderMsg(null);
+                  }}
+                  className="cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-bold text-slate-950"
+                  style={{ background: `linear-gradient(135deg, ${theme.accentHex}, ${theme.secondaryHex})` }}
+                >
+                  Reply
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
