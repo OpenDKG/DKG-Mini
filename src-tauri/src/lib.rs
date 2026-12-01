@@ -816,12 +816,6 @@ fn perform_snap_after_drag(
     let wa_w = work_area.size.width as i32;
     let wa_h = work_area.size.height as i32;
     let win_w = size.width as i32;
-    let win_h = size.height as i32;
-
-    let anchor_y_ratio =
-        ((pos.y - wa_y) as f64 / (wa_h - win_h).max(1) as f64).clamp(0.0, 1.0);
-    let center_x = pos.x + (win_w / 2);
-    let wa_mid_x = wa_x + (wa_w / 2);
 
     let mode = state
         .window_mode
@@ -837,6 +831,13 @@ fn perform_snap_after_drag(
         .pill_size
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
+
+    let (_, target_h) = mode_logical_size(&mode, pill_size);
+    let expected_h = (target_h * scale).round() as i32;
+    let anchor_y_ratio =
+        ((pos.y - wa_y) as f64 / (wa_h - expected_h).max(1) as f64).clamp(0.0, 1.0);
+    let center_x = pos.x + (win_w / 2);
+    let wa_mid_x = wa_x + (wa_w / 2);
 
     let (next_dock_side, next_snapped, next_custom_pos) = if mode == "pill" || mode == "micro" {
         let side = if center_x < wa_mid_x {
@@ -1834,7 +1835,7 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 if now_epoch_ms().saturating_sub(
                     state.last_programmatic_move_ms.load(Ordering::SeqCst),
-                ) < 200
+                ) < 450
                 {
                     return;
                 }
