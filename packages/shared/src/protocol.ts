@@ -118,7 +118,7 @@ export const MODE_THEMES: Record<WorkspaceMode, ModeThemeToken> = {
 
 export const OPENDKG_LINKS = {
   website: 'https://opendkg.org/',
-  githubRepo: 'https://github.com/OpenDKG/DKG-Mini',
+  githubRepo: 'https://github.com/OpenDKG/DKG-Sidekick',
   githubOrg: 'https://github.com/OpenDKG',
   donateUrl: 'https://opendkg.org/donate/',
   ethAddress: '0xFac745f39D832BC6A7B6D7F306928aBDC2C6a8ED',

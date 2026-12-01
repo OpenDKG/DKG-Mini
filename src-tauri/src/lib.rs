@@ -1811,7 +1811,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("DKG Mini — Pocket Bot")
+                .tooltip("DKG Sidekick — Pocket Bot")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => toggle_from_shell(app),
@@ -1891,7 +1891,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building DKG Mini Tauri application")
+        .expect("error while building DKG Sidekick Tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Stop the daemon before the process ends, so nothing is orphaned.

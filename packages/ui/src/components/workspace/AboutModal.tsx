@@ -208,7 +208,7 @@ export function AboutModal({
             <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 id="about-modal-title" className="text-base font-extrabold tracking-tight text-white">DKG-Mini</h2>
+                  <h2 id="about-modal-title" className="text-base font-extrabold tracking-tight text-white">DKG Sidekick</h2>
                   <span
                     className="font-mono-axiom rounded-full border px-2 py-0.5 text-[10px] font-bold"
                     style={{

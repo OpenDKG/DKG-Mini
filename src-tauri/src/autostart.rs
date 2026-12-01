@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-platform sign-in autostart support (#151):
-//! - Windows: HKCU\Software\Microsoft\Windows\CurrentVersion\Run ("DKG Mini")
+//! - Windows: HKCU\Software\Microsoft\Windows\CurrentVersion\Run ("DKG Sidekick")
 //! - macOS:   ~/Library/LaunchAgents/org.origintrail.dkgmini.plist
 //! - Linux:   ~/.config/autostart/dkg-mini.desktop
 
@@ -11,7 +11,7 @@ use std::path::Path;
 fn render_linux_desktop_entry(exe: &Path) -> String {
     let escaped = exe.display().to_string().replace('"', "\\\"");
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=DKG Mini\nComment=OriginTrail DKG Mini Pocket Bot\nExec=\"{escaped}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=DKG Sidekick\nComment=OriginTrail DKG Sidekick Pocket Bot\nExec=\"{escaped}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
@@ -37,7 +37,7 @@ pub fn is_enabled() -> Result<bool, String> {
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "/v",
-            "DKG Mini",
+            "DKG Sidekick",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -58,7 +58,7 @@ pub fn set_enabled(enabled: bool) -> Result<bool, String> {
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                 "/v",
-                "DKG Mini",
+                "DKG Sidekick",
                 "/t",
                 "REG_SZ",
                 "/d",
@@ -81,7 +81,7 @@ pub fn set_enabled(enabled: bool) -> Result<bool, String> {
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                 "/v",
-                "DKG Mini",
+                "DKG Sidekick",
                 "/f",
             ])
             .creation_flags(CREATE_NO_WINDOW)

@@ -1,7 +1,7 @@
 {
-  "name": "DKG Mini — Pocket Bot",
-  "short_name": "Pocket Bot",
-  "description": "Cozy AI Sidecar & OriginTrail DKG V10 SWM Companion",
+  "name": "DKG Sidekick — Pocket Bot",
+  "short_name": "DKG Sidekick",
+  "description": "Floating AI Sidekick & OriginTrail DKG V10 Working Memory Companion",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

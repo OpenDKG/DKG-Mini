@@ -2,8 +2,8 @@
 import type { DaemonStore } from './db.js';
 
 export const DEFAULT_GITHUB_RELEASE_ENDPOINT =
-  'https://api.github.com/repos/OpenDKG/DKG-Mini/releases/latest';
-export const ALLOWED_RELEASE_URL_PREFIX = 'https://github.com/OpenDKG/DKG-Mini/';
+  'https://api.github.com/repos/OpenDKG/DKG-Sidekick/releases/latest';
+export const ALLOWED_RELEASE_URL_PREFIX = 'https://github.com/OpenDKG/DKG-Sidekick/';
 const DEFAULT_COOLDOWN_MS = 15 * 60 * 1000;
 
 const SETTING_ENABLED = 'updateCheckEnabled';

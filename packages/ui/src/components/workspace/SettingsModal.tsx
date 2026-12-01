@@ -1724,7 +1724,7 @@ export function SettingsModal({
               <label className="flex cursor-pointer items-center justify-between gap-2">
                 <div>
                   <p className="text-xs font-bold text-[var(--text-primary)]">
-                    Start DKG Mini when I sign in
+                    Start DKG Sidekick when I sign in
                   </p>
                   <p className="text-[10px] text-[var(--text-muted)]">
                     Keeps reminders, inbox sync, and team messages running after a reboot.

@@ -63,7 +63,7 @@ export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeP
       >
         <AlertTriangle size={20} className="text-amber-300/90" />
         <p className="text-xs font-bold text-white">
-          Can&apos;t reach DKG Mini&apos;s background service
+          Can&apos;t reach DKG Sidekick&apos;s background service
         </p>
         <p className="text-[11px] leading-relaxed text-amber-100/80">
           Your saved items can&apos;t be shown right now. Nothing new is saved until the service is back.
@@ -80,7 +80,7 @@ export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeP
       className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-400/[0.07] px-2.5 py-2"
     >
       <p className="min-w-0 text-[11px] leading-snug text-amber-100/90">
-        <span className="font-bold">Can&apos;t reach DKG Mini&apos;s background service.</span> This
+        <span className="font-bold">Can&apos;t reach DKG Sidekick&apos;s background service.</span> This
         list may be out of date, and changes are not saved.
       </p>
       <RetryButton retrying={retrying} onRetry={onRetry} />

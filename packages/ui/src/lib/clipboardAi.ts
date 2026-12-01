@@ -53,7 +53,7 @@ export async function runClipboardAi(
       source,
       status: 'error',
       message: unreachable
-        ? "Can't reach DKG Mini's background service. Nothing was created."
+        ? "Can't reach DKG Sidekick's background service. Nothing was created."
         : `${err instanceof Error ? err.message : 'The AI request failed'}. Nothing was created.`,
     };
   }

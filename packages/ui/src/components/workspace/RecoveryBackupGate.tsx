@@ -180,7 +180,7 @@ export function RecoveryBackupGate({
           <>
             <p className="text-xs leading-relaxed">
               Write these 12 words down on paper and keep them offline. They are the only way to restore this
-              account on another device. DKG Mini will not show them again.
+              account on another device. DKG Sidekick will not show them again.
             </p>
             <div className="grid grid-cols-3 gap-1.5" data-testid="recovery-backup-words">
               {words.map((w, i) => (
@@ -290,7 +290,7 @@ export function RecoveryBackupGate({
         {step.kind === 'done' && (
           <>
             <p className="text-xs leading-relaxed">
-              Backup confirmed.{step.erased ? ' DKG Mini removed the old copy from its active local database files.' : ''}
+              Backup confirmed.{step.erased ? ' DKG Sidekick removed the old copy from its active local database files.' : ''}
             </p>
             <button
               type="button"

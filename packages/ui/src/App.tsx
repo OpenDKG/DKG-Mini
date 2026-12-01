@@ -2124,7 +2124,7 @@ export function App() {
         );
         return res.deletedCount;
       }
-      const message = "Nothing was cleared: DKG Mini's background service can't be reached.";
+      const message = "Nothing was cleared: DKG Sidekick's background service can't be reached.";
       showBanner(message, 'warning');
       throw new Error(message);
     },
@@ -2446,7 +2446,7 @@ export function App() {
     if (!daemonOnline) {
       // Anchoring needs the daemon and a DKG node; never show a VM badge or UAL that does not exist (#100).
       flashMood('error', 2400);
-      showBanner('VM anchor needs the DKG Mini daemon and a DKG node. Nothing was anchored.');
+      showBanner('VM anchor needs the DKG Sidekick daemon and a DKG node. Nothing was anchored.');
       return;
     }
     showBanner('Requesting a Verifiable Memory anchor…');

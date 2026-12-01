@@ -478,7 +478,7 @@ export function SecurityGuardCard({
       label: 'Local Rules Only',
       pill: PILL_AMBER,
       dot: 'bg-amber-400',
-      title: `Umanitek Blackbox not installed — DKG Mini local rules only${summarySuffix}`,
+      title: `Umanitek Blackbox not installed — DKG Sidekick local rules only${summarySuffix}`,
     };
   })();
 
@@ -543,7 +543,7 @@ export function SecurityGuardCard({
                 Local heuristic rules only
               </p>
               <p className="font-mono-axiom mt-0.5 text-[9px] leading-snug text-slate-400">
-                Umanitek Agent Blackbox is not installed — only DKG Mini built-in fast-path rules
+                Umanitek Agent Blackbox is not installed — only DKG Sidekick built-in fast-path rules
                 run. Install it to activate the upstream threat rules, agent hooks and threat-graph
                 sync (requires Python 3.10+).
               </p>
@@ -595,7 +595,7 @@ export function SecurityGuardCard({
               <p className="font-mono-axiom mt-0.5 min-w-0 break-words text-[9px] text-slate-400">{rulesetSummary}</p>
               {!uma.umanitekRuntimeReady && (
                 <p className="font-mono-axiom mt-1 min-w-0 break-words text-[9px] leading-snug text-amber-300">
-                  Installed, but the live shim health probe has not succeeded yet — DKG Mini local
+                  Installed, but the live shim health probe has not succeeded yet — DKG Sidekick local
                   rules keep enforcing until it recovers. Try Repair.
                 </p>
               )}

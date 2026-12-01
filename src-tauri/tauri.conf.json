@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DKG Mini",
+  "productName": "DKG Sidekick",
   "version": "1.2.0",
   "identifier": "org.origintrail.dkgmini",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DKG Mini — Pocket Bot",
+        "title": "DKG Sidekick — Pocket Bot",
         "width": 76,
         "height": 128,
         "resizable": false,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { classifySaveError, type PendingSave, type SaveFailedError, type SavedLate } from './drafts';
 
-const SERVICE = "DKG Mini's background service";
+const SERVICE = "DKG Sidekick's background service";
 
 const MODE_PLACE: Record<PendingSave['mode'], string> = {
   note: 'Notes',

@@ -108,7 +108,7 @@ fn choose(
         return base(
             None,
             Some(
-                "Global shortcuts are not available in this Wayland session. Open DKG Mini from its tray icon."
+                "Global shortcuts are not available in this Wayland session. Open DKG Sidekick from its tray icon."
                     .to_string(),
             ),
         );
@@ -126,7 +126,7 @@ fn choose(
             return base(
                 Some(candidate.to_string()),
                 Some(format!(
-                    "{requested} is used by another app, so DKG Mini uses {candidate}. Change it in the tray menu under Shortcut."
+                    "{requested} is used by another app, so DKG Sidekick uses {candidate}. Change it in the tray menu under Shortcut."
                 )),
             );
         }
@@ -134,7 +134,7 @@ fn choose(
     base(
         None,
         Some(format!(
-            "{requested} and the other shortcuts are used by other apps. Open DKG Mini from its tray icon, or pick another shortcut in the tray menu."
+            "{requested} and the other shortcuts are used by other apps. Open DKG Sidekick from its tray icon, or pick another shortcut in the tray menu."
         )),
     )
 }
@@ -171,7 +171,7 @@ pub(crate) fn apply(app: &AppHandle, requested: &str) -> Status {
             if let Err(err) = app
                 .notification()
                 .builder()
-                .title("DKG Mini shortcut")
+                .title("DKG Sidekick shortcut")
                 .body(message)
                 .show()
             {

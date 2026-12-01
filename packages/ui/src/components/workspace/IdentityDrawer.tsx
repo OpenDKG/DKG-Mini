@@ -1036,7 +1036,7 @@ export function IdentityDrawer({
                   <KeyRound size={12} className="mt-0.5 shrink-0 text-slate-400" />
                   <span>
                     {recoveryStatus?.message ??
-                      'DKG Mini shows the recovery phrase only once, when the account is created, and does not store it.'}
+                      'DKG Sidekick shows the recovery phrase only once, when the account is created, and does not store it.'}
                   </span>
                 </div>
               )}

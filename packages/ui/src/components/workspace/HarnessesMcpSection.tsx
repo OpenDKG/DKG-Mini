@@ -310,8 +310,8 @@ export function HarnessesMcpSection({
                           title={
                             h.tosNote ??
                             (h.connected
-                              ? `Remove DKG Mini from ${h.name} official MCP config`
-                              : `Add DKG Mini to ${h.name} official MCP config`)
+                              ? `Remove DKG Sidekick from ${h.name} official MCP config`
+                              : `Add DKG Sidekick to ${h.name} official MCP config`)
                           }
                           className={cn(
                             'inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold transition disabled:cursor-not-allowed disabled:opacity-45',
