@@ -427,9 +427,28 @@ fn apply_window_geometry(
 
     let (target_w, target_h) = mode_logical_size(mode, pill_size);
 
+    #[cfg(target_os = "linux")]
+    {
+        // GTK/X11 clamps non-resizable windows to >=200x200 and can keep stale 496x696 WM_NORMAL_HINTS
+        // when shrinking (#188, #209). Unlock size hints around set_size, then re-lock at target size.
+        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(32.0, 32.0))));
+        let _ = window.set_max_size(None::<Size>);
+        let _ = window.set_resizable(true);
+    }
+
     window
         .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
         .map_err(|e| format!("Failed to resize window: {e}"))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(
+            target_w.min(32.0),
+            target_h.min(32.0),
+        ))));
+        let _ = window.set_max_size(Some(Size::Logical(LogicalSize::new(target_w, target_h))));
+        let _ = window.set_resizable(false);
+    }
 
     let free_pos = if snapped { None } else { custom_pos };
     if let Some(monitor) = placement_monitor(window, free_pos, state)? {
