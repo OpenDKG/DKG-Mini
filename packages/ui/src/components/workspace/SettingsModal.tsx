@@ -43,7 +43,13 @@ import {
   type DetectedApiKeyProvider,
   type ManagedDkgNodeStatus,
 } from '../../lib/api';
-import type { DockSide } from '../../lib/tauri';
+import {
+  getTauriAutostart,
+  isTauriRuntime,
+  setTauriAutostart,
+  writeTauriClipboardText,
+  type DockSide,
+} from '../../lib/tauri';
 import {
   ACCENT_PRESETS,
   DEFAULT_UI_CUSTOMIZATION,
@@ -184,6 +190,16 @@ export function SettingsModal({
   const [sandboxPolicy, setSandboxPolicy] = useState<SandboxPolicy | null>(null);
   const [copiedEth, setCopiedEth] = useState(false);
   const [selectedKeyHint, setSelectedKeyHint] = useState<string | null>(null);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
+  const [pairingCode, setPairingCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [copiedPairingCode, setCopiedPairingCode] = useState(false);
+  const [pairedDevices, setPairedDevices] = useState<
+    Array<{ id: string; name: string; origin: string | null; host: string | null; createdAt: string }>
+  >([]);
   const [bodyReady, setBodyReady] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useDialogFocusTrap(open, dialogRef, onClose);
@@ -215,6 +231,32 @@ export function SettingsModal({
       timersRef.current = [];
     };
   }, []);
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime()) return;
+    let cancelled = false;
+    void getTauriAutostart().then((enabled) => {
+      if (!cancelled) setAutostartEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !daemonOnline || activeSection !== 'connections') return;
+    if (typeof daemonApi.listPairedDevices !== 'function') return;
+    let cancelled = false;
+    void daemonApi
+      .listPairedDevices()
+      .then((devices) => {
+        if (!cancelled && Array.isArray(devices)) setPairedDevices(devices);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, daemonOnline, activeSection]);
 
   useEffect(() => {
     if (!open || !daemonOnline) return;
@@ -1167,6 +1209,147 @@ export function SettingsModal({
             </div>
           </div>
 
+          {/* Connect a Phone / Paired Devices (#164) */}
+          <div
+            className="rounded-2xl p-3 space-y-2"
+            style={{
+              background: 'var(--surface-card)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                <Smartphone size={13} style={{ color: modeTheme.accentHex }} />
+                <span>Connect a Phone (PWA Pairing)</span>
+              </span>
+              <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                {pairedDevices.length} paired
+              </span>
+            </div>
+
+            <ol className="list-decimal space-y-0.5 pl-4 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+              <li>
+                Expose this desktop over HTTPS with Tailscale Serve or Cloudflare Tunnel (loopback
+                default stays protected).
+              </li>
+              <li>Generate a one-time pairing code below.</li>
+              <li>
+                Open the tunnel URL on your phone, paste the code into <strong>Access Token</strong>,
+                and tap <strong>Save &amp; Reconnect</strong>.
+              </li>
+            </ol>
+
+            {pairingError && (
+              <p role="alert" className="rounded-lg bg-rose-500/12 px-2 py-1 text-[10px] text-rose-300">
+                {pairingError}
+              </p>
+            )}
+
+            {pairingCode ? (
+              <div className="space-y-1.5 rounded-xl border border-teal-400/35 bg-teal-500/10 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-axiom text-sm font-bold tracking-widest text-teal-200 select-all">
+                    {pairingCode.code}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void writeTauriClipboardText(pairingCode.code).then(() => {
+                          setCopiedPairingCode(true);
+                          scheduleTimeout(() => setCopiedPairingCode(false), 1600);
+                        });
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold text-white hover:bg-white/20"
+                    >
+                      {copiedPairingCode ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedPairingCode ? 'Copied' : 'Copy Code'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pairingBusy}
+                      onClick={() => {
+                        setPairingBusy(true);
+                        setPairingError(null);
+                        void daemonApi
+                          .cancelDevicePairing()
+                          .then(() => setPairingCode(null))
+                          .catch((err) =>
+                            setPairingError(
+                              err instanceof Error ? err.message : 'Failed to cancel pairing code',
+                            ),
+                          )
+                          .finally(() => setPairingBusy(false));
+                      }}
+                      className="cursor-pointer rounded-lg bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+                <p className="font-mono-axiom text-[9.5px] text-teal-200/80">
+                  One-time code · expires {new Date(pairingCode.expiresAt).toLocaleTimeString()}
+                </p>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={!daemonOnline || pairingBusy}
+                onClick={() => {
+                  setPairingBusy(true);
+                  setPairingError(null);
+                  void daemonApi
+                    .startDevicePairing()
+                    .then((res) => setPairingCode(res))
+                    .catch((err) =>
+                      setPairingError(
+                        err instanceof Error ? err.message : 'Failed to generate pairing code',
+                      ),
+                    )
+                    .finally(() => setPairingBusy(false));
+                }}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.06] py-1.5 text-[11px] font-bold text-[var(--text-primary)] hover:bg-white/[0.12] disabled:opacity-45"
+              >
+                <Smartphone size={12} />
+                <span>{pairingBusy ? 'Generating…' : 'Generate Pairing Code'}</span>
+              </button>
+            )}
+
+            {pairedDevices.length > 0 && (
+              <div className="space-y-1 pt-1">
+                {pairedDevices.map((dev) => (
+                  <div
+                    key={dev.id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.04] px-2 py-1 text-[10px]"
+                  >
+                    <span className="truncate text-[var(--text-secondary)]">
+                      {dev.name || dev.host || dev.id}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPairingError(null);
+                        void daemonApi
+                          .revokePairedDevice(dev.id)
+                          .then(() =>
+                            setPairedDevices((prev) => prev.filter((item) => item.id !== dev.id)),
+                          )
+                          .catch((err) =>
+                            setPairingError(
+                              err instanceof Error ? err.message : 'Failed to revoke device',
+                            ),
+                          );
+                      }}
+                      className="cursor-pointer rounded bg-rose-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-rose-200 hover:bg-rose-500/35"
+                    >
+                      Revoke
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* DKG V10 Bridge Status */}
           <div
             className="rounded-2xl p-3"
@@ -1528,6 +1711,51 @@ export function SettingsModal({
               <span>Dock Right</span>
             </button>
           </div>
+
+          {/* Sign-in Autostart (#151) */}
+          {isTauriRuntime() && (
+            <div
+              className="rounded-2xl p-3"
+              style={{
+                background: 'var(--surface-card)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-[var(--text-primary)]">
+                    Start DKG Mini when I sign in
+                  </p>
+                  <p className="text-[10px] text-[var(--text-muted)]">
+                    Keeps reminders, inbox sync, and team messages running after a reboot.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={autostartBusy}
+                  checked={autostartEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutostartBusy(true);
+                    setAutostartError(null);
+                    void setTauriAutostart(next)
+                      .then((applied) => setAutostartEnabled(applied))
+                      .catch((err) =>
+                        setAutostartError(
+                          err instanceof Error ? err.message : 'Failed to update sign-in autostart',
+                        ),
+                      )
+                      .finally(() => setAutostartBusy(false));
+                  }}
+                />
+              </label>
+              {autostartError && (
+                <p role="alert" className="mt-1.5 text-[10px] text-rose-300">
+                  {autostartError}
+                </p>
+              )}
+            </div>
+          )}
 
           <div
             className="rounded-2xl p-3"
