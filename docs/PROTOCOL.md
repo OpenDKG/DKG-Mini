@@ -1,4 +1,4 @@
-# DKG Mini Protocol Specification (`v0.2.0`)
+# DKG Sidekick Protocol Specification (`v0.2.0`)
 
 This document defines the wire formats, identity rules, inbox semantics, handoff approval and execution guardrails, staging & clipboard contracts, encrypted DKG V10 Shared Working Memory (`SWM`) packet layout, WebSocket stream, and Tauri v2 desktop IPC contracts implemented in `@dkg-mini/shared`, `@dkg-mini/daemon`, `@dkg-mini/ui`, and `src-tauri` (licensed under `GPL-3.0-or-later`).
 
@@ -6,7 +6,7 @@ This document defines the wire formats, identity rules, inbox semantics, handoff
 
 ## 1. Human & Agent Identity (`ActorIdentity`)
 
-DKG Mini models both humans and AI agents as first-class actors using a unified `ActorIdentity` schema (`packages/shared/src/identity.ts`):
+DKG Sidekick models both humans and AI agents as first-class actors using a unified `ActorIdentity` schema (`packages/shared/src/identity.ts`):
 
 | Field | Type | Description |
 | :--- | :--- | :--- |

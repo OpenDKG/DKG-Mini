@@ -1,4 +1,4 @@
-# DKG Edge V10 Messaging, Groups, and Session Handoff Guide
+# DKG Sidekick — OriginTrail DKG V10 Messaging, Groups, and Session Handoff Guide
 
 Zero-gas P2P messaging, encrypted Shared Working Memory groups, and Session Handoff architecture built over the OriginTrail DKG V10 HTTP adapter.
 

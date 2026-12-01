@@ -1,6 +1,6 @@
-# Vault key placement
+# Vault key placement (DKG Sidekick)
 
-`packages/daemon/src/vault.ts` encrypts the daemon's saved secrets (AI API key, Wiki token, team passphrase, actor keys, recovery phrases in older databases) with AES-256-GCM. This page describes where its 256-bit key lives (#20) and why.
+`packages/daemon/src/vault.ts` encrypts the DKG Sidekick daemon's saved secrets (AI API key, Wiki token, team passphrase, actor keys, recovery phrases in older databases) with AES-256-GCM. This page describes where its 256-bit key lives (#20) and why.
 
 ## Where the key is
 

@@ -1,6 +1,6 @@
 # Desktop app: bundled daemon
 
-How the installed DKG Mini app runs `@dkg-mini/daemon` with no setup. Code: `src-tauri/src/daemon/`, `src-tauri/src/paths.rs`, `scripts/prepare-sidecar.mjs`.
+How the installed **DKG Sidekick** app runs `@dkg-mini/daemon` with no setup. Code: `src-tauri/src/daemon/`, `src-tauri/src/paths.rs`, `scripts/prepare-sidecar.mjs`.
 
 ## What ships
 

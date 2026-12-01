@@ -2,7 +2,7 @@
 
 ## Primary License
 
-All first-party source files in **DKG Mini** (`packages/shared`, `packages/daemon`, `packages/ui`, `packages/auth-worker`, `src-tauri`, `scripts`, `e2e`) are distributed under **`GPL-3.0-or-later`** (GNU General Public License v3.0 or any later version; see [LICENSE](../LICENSE) and [NOTICE](../NOTICE)).
+All first-party source files in **DKG Sidekick** (`packages/shared`, `packages/daemon`, `packages/ui`, `packages/auth-worker`, `src-tauri`, `scripts`, `e2e`, `website`) are distributed under **`GPL-3.0-or-later`** (GNU General Public License v3.0 or any later version; see [LICENSE](../LICENSE) and [NOTICE](../NOTICE)).
 
 New tracked `.ts`, `.tsx`, `.rs`, and `.mjs` files must carry the standard SPDX header on line 1 (or line 2 below a shebang):
 
