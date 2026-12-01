@@ -10,7 +10,7 @@ export default defineConfig({
     hookTimeout: 180_000,
     retry: 0, // a retry would hide flakiness and could hide a row that started passing
     pool: 'forks',
-    poolOptions: { forks: { maxForks: 4, minForks: 1 } },
+    maxWorkers: 4,
     reporters: ['verbose'],
   },
 });

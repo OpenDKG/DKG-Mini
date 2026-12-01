@@ -603,6 +603,18 @@ function normalizeProviderResponse(
     }
   }
 
+  if (!checklist && (request.mode === 'plan' || request.action === 'checklist')) {
+    const fromReply = parseChecklistSteps(rawText);
+    if (fromReply.length >= 2) {
+      checklist = fromReply;
+    } else {
+      const source = [request.prompt, request.currentBody].filter(Boolean).join('\n');
+      const fromPrompt = parseChecklistSteps(source);
+      checklist =
+        fromPrompt.length >= 2 ? fromPrompt : generateDefaultChecklist(request.prompt);
+    }
+  }
+
   let stickyColor: StickyColor | undefined;
   if (typeof rawObj.stickyColor === 'string') {
     const parsedColor = StickyColorSchema.safeParse(rawObj.stickyColor.trim().toLowerCase());
