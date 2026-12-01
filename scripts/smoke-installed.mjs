@@ -247,9 +247,8 @@ function requestQuit(pid) {
   }
 }
 
-function sidecarPids() {
-  const t = processTable();
-  return [...t].filter(([, i]) => i.name.toLowerCase().startsWith('dkg-mini-daemon')).map(([pid]) => pid);
+function sidecarPids(table = processTable()) {
+  return [...table].filter(([, i]) => i.name.toLowerCase().startsWith('dkg-mini-daemon')).map(([pid]) => pid);
 }
 
 // ---------------------------------------------------------------- app probes
@@ -566,8 +565,15 @@ async function main() {
   const second = launch(inst.exe, 'second-instance');
   const secondExited = await until(() => second.child.exitCode !== null || !alive(second.child.pid), 20_000, 250);
   await sleep(1000);
-  const daemons = sidecarPids();
-  check('second launch exits, one instance', secondExited && alive(shell) && daemons.length === 1, `daemons: ${daemons.join(', ')}`);
+  const table = processTable();
+  // The daemon also launches Node helpers with its own bundled executable.
+  const helpers = descendants(table, daemonPid);
+  const daemons = sidecarPids(table).filter((pid) => !helpers.has(pid));
+  check(
+    'second launch exits, one instance',
+    secondExited && alive(shell) && daemons.length === 1 && daemons[0] === daemonPid,
+    `expected daemon ${daemonPid}, found: ${daemons.join(', ')}`,
+  );
 
   // ---- quit, no orphans
   const before = roles(processTable(), shell, daemonPid);
