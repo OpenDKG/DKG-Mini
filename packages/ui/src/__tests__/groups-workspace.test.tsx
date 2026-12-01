@@ -628,4 +628,72 @@ describe('ModeBar placement & GroupWorkspace interactions', () => {
     });
     expect(resolveSpy).toHaveBeenCalledWith('grp_1', 'grep_1', { action: 'ban' });
   });
+
+  it('surfaces group mutation errors in the UI banner instead of unhandled rejections', async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+
+    try {
+      const pinnedGroup: ChatGroup = { ...sampleGroup, pinnedMessageId: 'gmsg_1' };
+      vi.spyOn(daemonApi, 'getGroup').mockResolvedValue({
+        group: pinnedGroup,
+        messages: sampleMessages,
+        joinRequests: [],
+        discussionRunning: false,
+      });
+      vi.spyOn(daemonApi, 'getGroupReports').mockResolvedValue({ reports: [] });
+      vi.spyOn(daemonApi, 'togglePinGroupMessage').mockRejectedValue(
+        new Error('Pin failed intentionally'),
+      );
+      vi.spyOn(daemonApi, 'updateGroup').mockRejectedValue(
+        new Error('Update failed intentionally'),
+      );
+
+      await act(async () => {
+        view = render(
+          <GroupWorkspace
+            groups={[pinnedGroup]}
+            selfIdentity={self}
+            contacts={[bobContact, agentBot]}
+            localAgents={[agentBot]}
+            runs={[]}
+            discussionByGroup={{}}
+            onGroupsChanged={() => {}}
+          />,
+        );
+      });
+
+      const unpinBtn = Array.from(view!.container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Unpin',
+      );
+      expect(unpinBtn).toBeTruthy();
+      await act(async () => {
+        unpinBtn!.click();
+      });
+      expect(view!.container.textContent).toContain('Pin failed intentionally');
+
+      const settingsTab = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+        b.textContent?.trim().startsWith('Settings'),
+      );
+      expect(settingsTab).toBeTruthy();
+      await act(async () => {
+        settingsTab!.click();
+      });
+
+      const saveBtn = Array.from(view!.container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Save Settings'),
+      ) as HTMLButtonElement | undefined;
+      expect(saveBtn).toBeTruthy();
+      await act(async () => {
+        saveBtn!.click();
+      });
+      expect(view!.container.textContent).toContain('Update failed intentionally');
+      expect(saveBtn!.textContent).toContain('Save Settings');
+      expect(saveBtn!.disabled).toBe(false);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
+  });
 });

@@ -310,6 +310,19 @@ export function GroupWorkspace({
   const [memberSearch, setMemberSearch] = useState('');
   const [memberFilter, setMemberFilter] = useState<MemberFilter>('all');
 
+  const runGroupAction = useCallback(
+    (action: () => Promise<unknown>, fallbackMessage: string): Promise<void> => {
+      setErrorMsg(null);
+      return Promise.resolve()
+        .then(action)
+        .then(() => undefined)
+        .catch((err) => {
+          setErrorMsg(err instanceof Error ? err.message : fallbackMessage);
+        });
+    },
+    [],
+  );
+
   const jumpToMessage = useCallback((messageId: string) => {
     setExpandedMsgIds((prev) => ({ ...prev, [messageId]: true }));
     const el = msgRefs.current[messageId];
@@ -1099,10 +1112,11 @@ export function GroupWorkspace({
               <button
                 type="button"
                 onClick={() => {
-                  void writeTauriClipboardText(activeGroup.inviteCode).then(() => {
+                  void runGroupAction(async () => {
+                    await writeTauriClipboardText(activeGroup.inviteCode);
                     setCopiedInvite(true);
                     setTimeout(() => setCopiedInvite(false), 1600);
-                  });
+                  }, 'Failed to copy invite code');
                 }}
                 className="font-mono-axiom inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/[0.12]"
                 title="Copy group invite code"
@@ -1123,9 +1137,10 @@ export function GroupWorkspace({
                 <button
                   type="button"
                   onClick={() =>
-                    void daemonApi
-                      .togglePinGroupMessage(activeGroup.id, pinnedMessage.id)
-                      .then(() => loadGroupDetail(activeGroup.id))
+                    void runGroupAction(async () => {
+                      await daemonApi.togglePinGroupMessage(activeGroup.id, pinnedMessage.id);
+                      await loadGroupDetail(activeGroup.id);
+                    }, 'Failed to update pin')
                   }
                   className="shrink-0 cursor-pointer text-[9px] text-teal-300 hover:text-white"
                 >
@@ -1549,12 +1564,13 @@ export function GroupWorkspace({
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      void writeTauriClipboardText(msg.body).then(() => {
+                                      void runGroupAction(async () => {
+                                        await writeTauriClipboardText(msg.body);
                                         setCopiedMsgId(msg.id);
                                         setTimeout(() => {
                                           setCopiedMsgId((prev) => (prev === msg.id ? null : prev));
                                         }, 1400);
-                                      });
+                                      }, 'Failed to copy message');
                                     }}
                                     title="Copy message text"
                                     className="cursor-pointer rounded px-1.5 py-0.5 text-[9.5px] text-slate-400 hover:bg-white/[0.08] hover:text-white"
@@ -1593,12 +1609,11 @@ export function GroupWorkspace({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void daemonApi
-                                          .togglePinGroupMessage(activeGroup.id, msg.id)
-                                          .then(async () => {
-                                            await onGroupsChanged();
-                                            await loadGroupDetail(activeGroup.id);
-                                          })
+                                        void runGroupAction(async () => {
+                                          await daemonApi.togglePinGroupMessage(activeGroup.id, msg.id);
+                                          await onGroupsChanged();
+                                          await loadGroupDetail(activeGroup.id);
+                                        }, 'Failed to update pin')
                                       }
                                       title={msg.pinned ? 'Unpin' : 'Pin'}
                                       className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-white/[0.08] hover:text-white"
@@ -1948,11 +1963,12 @@ export function GroupWorkspace({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void daemonApi
-                                    .updateGroupMember(activeGroup.id, member.actorId, {
+                                  void runGroupAction(async () => {
+                                    await daemonApi.updateGroupMember(activeGroup.id, member.actorId, {
                                       role: member.role === 'admin' ? 'member' : 'admin',
-                                    })
-                                    .then(() => onGroupsChanged())
+                                    });
+                                    await onGroupsChanged();
+                                  }, 'Failed to update member role')
                                 }
                                 title={member.role === 'admin' ? 'Demote to Member' : 'Make Admin'}
                                 className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-sky-200 hover:bg-sky-500/30"
@@ -1970,9 +1986,10 @@ export function GroupWorkspace({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void daemonApi
-                                    .transferGroupOwner(activeGroup.id, member.actorId)
-                                    .then(() => onGroupsChanged())
+                                  void runGroupAction(async () => {
+                                    await daemonApi.transferGroupOwner(activeGroup.id, member.actorId);
+                                    await onGroupsChanged();
+                                  }, 'Failed to transfer ownership')
                                 }
                                 title="Transfer Ownership"
                                 className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 hover:bg-amber-500/30"
@@ -1984,11 +2001,12 @@ export function GroupWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              void daemonApi
-                                .updateGroupMember(activeGroup.id, member.actorId, {
+                              void runGroupAction(async () => {
+                                await daemonApi.updateGroupMember(activeGroup.id, member.actorId, {
                                   muted: !member.muted,
-                                })
-                                .then(() => onGroupsChanged())
+                                });
+                                await onGroupsChanged();
+                              }, 'Failed to update mute state')
                             }
                             title={member.muted ? 'Unmute' : 'Mute'}
                             className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/[0.14]"
@@ -1999,9 +2017,10 @@ export function GroupWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              void daemonApi
-                                .kickGroupMember(activeGroup.id, member.actorId)
-                                .then(() => onGroupsChanged())
+                              void runGroupAction(async () => {
+                                await daemonApi.kickGroupMember(activeGroup.id, member.actorId);
+                                await onGroupsChanged();
+                              }, 'Failed to kick member')
                             }
                             className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-rose-200 hover:bg-rose-500/30"
                           >
@@ -2010,9 +2029,10 @@ export function GroupWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              void daemonApi
-                                .banGroupMember(activeGroup.id, member.actorId)
-                                .then(() => onGroupsChanged())
+                              void runGroupAction(async () => {
+                                await daemonApi.banGroupMember(activeGroup.id, member.actorId);
+                                await onGroupsChanged();
+                              }, 'Failed to ban member')
                             }
                             className="inline-flex cursor-pointer items-center gap-0.5 rounded bg-rose-600/30 px-1.5 py-0.5 text-[9px] font-semibold text-rose-100 hover:bg-rose-600/45"
                           >
@@ -2040,9 +2060,10 @@ export function GroupWorkspace({
                       <button
                         type="button"
                         onClick={() =>
-                          void daemonApi
-                            .unbanGroupMember(activeGroup.id, bannedId)
-                            .then(() => onGroupsChanged())
+                          void runGroupAction(async () => {
+                            await daemonApi.unbanGroupMember(activeGroup.id, bannedId);
+                            await onGroupsChanged();
+                          }, 'Failed to unban member')
                         }
                         className="cursor-pointer rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-white hover:bg-white/20"
                       >
@@ -2146,14 +2167,13 @@ export function GroupWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              void daemonApi
-                                .reviewGroupJoinRequest(activeGroup.id, req.id, {
+                              void runGroupAction(async () => {
+                                await daemonApi.reviewGroupJoinRequest(activeGroup.id, req.id, {
                                   decision: 'approve',
-                                })
-                                .then(async () => {
-                                  await onGroupsChanged();
-                                  await loadGroupDetail(activeGroup.id);
-                                })
+                                });
+                                await onGroupsChanged();
+                                await loadGroupDetail(activeGroup.id);
+                              }, 'Failed to approve join request')
                             }
                             className="cursor-pointer rounded-lg bg-emerald-400 px-2.5 py-1 text-[10px] font-bold text-slate-950 hover:bg-emerald-300"
                           >
@@ -2162,14 +2182,13 @@ export function GroupWorkspace({
                           <button
                             type="button"
                             onClick={() =>
-                              void daemonApi
-                                .reviewGroupJoinRequest(activeGroup.id, req.id, {
+                              void runGroupAction(async () => {
+                                await daemonApi.reviewGroupJoinRequest(activeGroup.id, req.id, {
                                   decision: 'reject',
-                                })
-                                .then(async () => {
-                                  await onGroupsChanged();
-                                  await loadGroupDetail(activeGroup.id);
-                                })
+                                });
+                                await onGroupsChanged();
+                                await loadGroupDetail(activeGroup.id);
+                              }, 'Failed to reject join request')
                             }
                             className="cursor-pointer rounded-lg bg-rose-500/20 px-2.5 py-1 text-[10px] font-bold text-rose-200 hover:bg-rose-500/35"
                           >
@@ -2393,9 +2412,10 @@ export function GroupWorkspace({
                   <button
                     type="button"
                     onClick={() =>
-                      void daemonApi
-                        .deleteGroup(activeGroup.id)
-                        .then(() => onGroupsChanged())
+                      void runGroupAction(async () => {
+                        await daemonApi.deleteGroup(activeGroup.id);
+                        await onGroupsChanged();
+                      }, 'Failed to delete group')
                     }
                     className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-rose-500/20 px-2.5 py-1 text-[10px] font-bold text-rose-200 hover:bg-rose-500/35"
                   >
@@ -2410,8 +2430,8 @@ export function GroupWorkspace({
                     disabled={savingSettings || !editName.trim()}
                     onClick={() => {
                       setSavingSettings(true);
-                      void daemonApi
-                        .updateGroup(activeGroup.id, {
+                      void runGroupAction(async () => {
+                        await daemonApi.updateGroup(activeGroup.id, {
                           name: editName.trim(),
                           topic: editTopic.trim(),
                           description: editDesc.trim(),
@@ -2420,9 +2440,9 @@ export function GroupWorkspace({
                           maxAgentTurns: editMaxAgentTurns,
                           slowModeSeconds: editSlowModeSeconds,
                           maxMembers: editMaxMembers,
-                        })
-                        .then(() => onGroupsChanged())
-                        .finally(() => setSavingSettings(false));
+                        });
+                        await onGroupsChanged();
+                      }, 'Failed to save settings').finally(() => setSavingSettings(false));
                     }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-xl px-3 py-1 text-[10px] font-bold text-slate-950"
                     style={{ background: theme.accentHex }}
