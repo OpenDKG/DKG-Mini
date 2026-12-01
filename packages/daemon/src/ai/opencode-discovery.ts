@@ -168,9 +168,10 @@ export function unwrapWindowsCmdWrapper(
   }
 
   const cmdDir = path.dirname(cmdPath);
+  const normalizeRel = (raw: string): string => raw.replace(/\\/g, path.sep);
   const exeMatch = text.match(/["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+?\.exe)["']?[^\r\n]*%\*/i);
   if (exeMatch?.[1]) {
-    const resolved = path.resolve(cmdDir, exeMatch[1]);
+    const resolved = path.resolve(cmdDir, normalizeRel(exeMatch[1]));
     if (isExistingFile(resolved)) {
       return { command: resolved, prefixArgs: [] };
     }
@@ -178,7 +179,7 @@ export function unwrapWindowsCmdWrapper(
 
   const jsMatch = text.match(/["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+?\.(?:m?js|cjs))["']?[^\r\n]*%\*/i);
   if (jsMatch?.[1]) {
-    const resolved = path.resolve(cmdDir, jsMatch[1]);
+    const resolved = path.resolve(cmdDir, normalizeRel(jsMatch[1]));
     if (isExistingFile(resolved)) {
       return { command: options?.nodePath ?? process.execPath, prefixArgs: [resolved] };
     }
@@ -188,7 +189,7 @@ export function unwrapWindowsCmdWrapper(
     /(?:%_prog%|node(?:\.exe)?)\S*["']?\s+["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+)["']?[^\r\n]*%\*/i,
   );
   if (nodeBinMatch?.[1] && !/\.(?:exe|cmd|bat|com)$/i.test(nodeBinMatch[1])) {
-    const resolved = path.resolve(cmdDir, nodeBinMatch[1]);
+    const resolved = path.resolve(cmdDir, normalizeRel(nodeBinMatch[1]));
     if (isExistingFile(resolved)) {
       return { command: options?.nodePath ?? process.execPath, prefixArgs: [resolved] };
     }
