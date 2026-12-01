@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod autostart;
 mod daemon;
 mod paths;
 mod platform;
@@ -1135,6 +1136,16 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    autostart::is_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
+}
+
 /// Exits the desktop application cleanly.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
@@ -1588,7 +1599,9 @@ pub fn run() {
             write_clipboard_text,
             capture_screen,
             open_captures_folder,
-            notify_user
+            notify_user,
+            get_autostart_enabled,
+            set_autostart_enabled
         ])
         .setup(move |app| {
             // One data dir for shell and daemon (migrates old locations once), then the daemon.

@@ -295,6 +295,23 @@ export async function quitTauriApp(): Promise<void> {
   }
 }
 
+export async function getTauriAutostart(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('get_autostart_enabled');
+  } catch (err) {
+    console.warn('[tauri] get_autostart_enabled failed:', err);
+    return false;
+  }
+}
+
+export async function setTauriAutostart(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<boolean>('set_autostart_enabled', { enabled });
+}
+
 export async function getTauriWindowAnchorState(): Promise<WindowAnchorState | null> {
   if (!isTauriRuntime()) return null;
   try {
