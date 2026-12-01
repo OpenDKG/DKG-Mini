@@ -753,12 +753,11 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   // #219: post-install bootstrapper. Constructing it is side-effect free: nothing is spawned
   // and no network call is made until the owner enabled and installed the node.
-  const managedNodeApiUrl = resolveManagedNodeApiUrl();
   let healthSupervisor!: ServiceHealthSupervisor;
   const managedDkgNode = new DkgNodeSupervisor({
     dataDir,
     store,
-    ...(managedNodeApiUrl ? { apiUrl: managedNodeApiUrl } : {}),
+    resolveConfiguredApiUrl: resolveManagedNodeApiUrl,
     onReady: () => {
       void dkg
         .checkStatus({ force: true })

@@ -116,6 +116,7 @@ export class Daemon {
       DKG_API_URL: CLOSED_URL,
       DKG_AUTH_SERVICE_URL: CLOSED_URL,
       OPENCODE_URL: CLOSED_URL,
+      OPENCODE_BIN: 'none',
       OLLAMA_HOST: CLOSED_URL,
       E2E_NET_LOG: this.netLog,
       E2E_PARENT_PID: String(process.pid),
@@ -244,7 +245,7 @@ export class Daemon {
   async dispose(): Promise<void> {
     await this.stop();
     running.delete(this);
-    fs.rmSync(this.root, { recursive: true, force: true });
+    fs.rmSync(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 
   async api<T = any>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<ApiReply<T>> {

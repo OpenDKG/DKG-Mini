@@ -13,6 +13,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SCRIPT: &str = concat!(
     "$ErrorActionPreference = 'Stop'; ",
     "Add-Type -AssemblyName System.Drawing; ",
+    "try { ",
+    "$q = [char]34; ",
+    "$sig = '[System.Runtime.InteropServices.DllImport(' + $q + 'user32.dll' + $q + ')] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr c); [System.Runtime.InteropServices.DllImport(' + $q + 'user32.dll' + $q + ')] public static extern bool SetProcessDPIAware();'; ",
+    "$dpi = Add-Type -Name 'DkgDpi' -Namespace 'DkgCap' -PassThru -MemberDefinition $sig; ",
+    "if (-not $dpi::SetProcessDpiAwarenessContext([System.IntPtr]::new(-4))) { [void]$dpi::SetProcessDPIAware() } ",
+    "} catch { }; ",
     "$x = [int]$env:DKG_CAP_X; $y = [int]$env:DKG_CAP_Y; ",
     "$w = [int]$env:DKG_CAP_W; $h = [int]$env:DKG_CAP_H; ",
     "$bmp = New-Object System.Drawing.Bitmap($w, $h); ",
@@ -40,5 +46,21 @@ pub fn capture_png(rect: PhysRect, out: &Path) -> Result<(), CaptureError> {
         Err(CaptureError::Failed(
             stderr.trim().chars().take(300).collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SCRIPT;
+
+    #[test]
+    fn capture_script_enables_dpi_awareness_without_double_quotes() {
+        assert!(SCRIPT.contains("SetProcessDpiAwarenessContext"));
+        assert!(SCRIPT.contains("SetProcessDPIAware"));
+        assert!(SCRIPT.contains("CopyFromScreen"));
+        assert!(
+            !SCRIPT.contains('"'),
+            "PowerShell -Command script must not contain literal double quotes"
+        );
     }
 }
