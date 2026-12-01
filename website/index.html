@@ -1,0 +1,584 @@
+<!doctype html>
+<!-- Source: OpenDKG/DKG-Sidekick. Designed in the OpenDKG Axiom style for opendkg.org. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111317">
+  <meta name="description" content="DKG Sidekick is a local-first floating desktop companion for humans and AI agents on OriginTrail DKG V10 — unifying working memory, encrypted team groups, guarded agent handoffs, and screen capture.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DKG Sidekick — Your desktop Pocket Bot for humans &amp; AI agents">
+  <meta property="og:description" content="Local-first working memory, encrypted human + AI groups, guarded agent handoffs, and zero-setup OriginTrail DKG V10 sync.">
+  <meta property="og:image" content="screenshots/sidekick-expanded.png">
+  <title>DKG Sidekick — Floating Desktop Companion for Humans &amp; AI Agents</title>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell nav-bar">
+      <a class="logo-link" href="#top" aria-label="DKG Sidekick — back to top">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="6" width="16" height="12" rx="3"/>
+            <path d="M12 6V3"/>
+            <circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+            <circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+            <path d="M9 15.5h6"/>
+          </svg>
+        </span>
+        <span class="logo-text">
+          <strong>DKG Sidekick</strong>
+          <small>OpenDKG · Pocket Bot</small>
+        </span>
+      </a>
+
+      <nav class="desktop-nav" aria-label="Main navigation">
+        <a href="#preview">Live App</a>
+        <a href="#what-it-does">What it does</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#workflow">How it works</a>
+        <a href="#platforms">Platforms</a>
+        <a href="https://opendkg.org/donate/" target="_blank" rel="noopener noreferrer">Donate</a>
+      </nav>
+
+      <a class="nav-cta" href="#download">
+        Get Sidekick
+        <svg class="link-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 12 12 4M6 4h6v6"/>
+        </svg>
+      </a>
+
+      <button class="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
+        <span></span><span></span>
+      </button>
+    </div>
+
+    <nav class="mobile-nav" id="mobile-menu" aria-label="Mobile navigation" hidden>
+      <a href="#preview">Live App</a>
+      <a href="#what-it-does">What it does</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#workflow">How it works</a>
+      <a href="#platforms">Platforms</a>
+      <a href="#download">Get Sidekick</a>
+      <a href="https://opendkg.org/donate/" target="_blank" rel="noopener noreferrer">Donate</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="eyebrow-marker"></span> OPENDKG DESKTOP COMPANION</div>
+        <h1 id="hero-title">Your floating sidekick for<br><em>humans, notes &amp; AI agents.</em></h1>
+        <p class="hero-intro">
+          DKG Sidekick docks quietly to the edge of your screen as a compact pill and expands into a local-first workspace for working memory, encrypted human + AI groups, screen capture, and verifiable OriginTrail DKG V10 sync.
+        </p>
+        <div class="hero-actions">
+          <a href="https://github.com/OpenDKG/DKG-Sidekick/releases/latest" target="_blank" rel="noopener noreferrer" class="button button-primary">
+            Download v1.2.0
+            <svg class="link-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 12 12 4M6 4h6v6"/>
+            </svg>
+          </a>
+          <a href="#preview" class="text-link">See the live app <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="platform-line">
+          <span class="platform-dash"></span>
+          Windows Installer Ready <span class="dot">·</span>
+          <strong>macOS &amp; Linux</strong> source builds <span class="dot">·</span>
+          <strong>Phone PWA</strong> pairing
+        </div>
+      </div>
+
+      <div class="hero-visual">
+        <div class="dashboard-frame">
+          <div class="window-top">
+            <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>DKG SIDEKICK — EXPANDED WORKSPACE</span>
+            <span class="window-state">LOCAL-FIRST · LIVE</span>
+          </div>
+          <img src="screenshots/sidekick-expanded.png" alt="DKG Sidekick running in expanded dark workspace mode, showing working memory notes, left capture rail, Pocket Bot mascot, and composer" loading="eager">
+        </div>
+        <div class="visual-caption">
+          <span class="caption-pulse"></span>
+          Real desktop capture
+          <span class="caption-divider"></span>
+          Zero telemetry · GPL-3.0-or-later
+        </div>
+      </div>
+    </section>
+
+    <!-- Trust strip -->
+    <div class="trust-strip" aria-label="Design principles">
+      <div class="shell strip-inner">
+        <span>LOCAL-FIRST SQLITE + DKG V10</span>
+        <span>ENCRYPTED HUMAN + AI GROUPS</span>
+        <span>TOS-SAFE MCP HARNESS BRIDGE</span>
+        <span>ZERO TELEMETRY · OPEN SOURCE</span>
+      </div>
+    </div>
+
+    <!-- Live App Screenshots Showcase -->
+    <section class="section section-alt" id="preview" aria-labelledby="preview-title">
+      <div class="shell">
+        <div class="section-label">HOW IT LOOKS WHEN RUNNING</div>
+        <div class="section-head">
+          <h2 id="preview-title">Always one click away.<br><span>Never in your way.</span></h2>
+          <p>
+            When collapsed, DKG Sidekick rests on your screen edge as a minimal floating pill. Click it or press your global hotkey to open notes, stickies, encrypted team groups, AI chat, screen capture, and local DKG V10 controls.
+          </p>
+        </div>
+
+        <div class="gallery-tabs" role="tablist" aria-label="DKG Sidekick interface views">
+          <button class="gallery-tab" role="tab" aria-selected="true" data-slide="0" type="button">01 · Expanded Workspace</button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-slide="1" type="button">02 · Edge-Docked Floating Pill</button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-slide="2" type="button">03 · DKG V10, AI &amp; MCP Connections</button>
+        </div>
+
+        <div class="gallery-stage">
+          <div class="dashboard-frame">
+            <div class="window-top">
+              <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="stage-label">DKG SIDEKICK — EXPANDED WORKSPACE</span>
+              <span class="window-state" id="stage-badge">WORKING MEMORY</span>
+            </div>
+            <img id="stage-image" src="screenshots/sidekick-expanded.png" alt="DKG Sidekick expanded desktop workspace">
+          </div>
+
+          <div class="gallery-panel">
+            <div>
+              <span class="card-index" id="stage-eyebrow">MODE 01 · FULL PANEL</span>
+              <h3 id="stage-heading">Notes, Stickies, Reminders &amp; Plans in one keyboard-first feed.</h3>
+              <p id="stage-desc">
+                Capture thoughts, clipboard snippets, screenshots, and voice/AI replies without switching windows. Every item is saved immediately to your local SQLite vault and can be promoted to OriginTrail DKG V10 Working Memory.
+              </p>
+              <ul class="gallery-points" id="stage-points">
+                <li><strong>Left Capture Rail:</strong> One-click region screenshot, window capture, and timed screen/video capture.</li>
+                <li><strong>Slash Commands:</strong> Type <code>/note</code>, <code>/sticky</code>, <code>/remind</code>, <code>/plan</code>, or <code>/ask</code> directly in the composer.</li>
+                <li><strong>Themeable Glass UI:</strong> Axiom-inspired dark canvas with mode-tinted accents and zero visual clutter.</li>
+              </ul>
+            </div>
+            <div class="card-foot">
+              <span>Live desktop screenshot</span>
+              <span>Ctrl + Shift + Space</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="gallery-thumbs">
+          <button class="thumb-card is-active" type="button" data-slide="0">
+            <img src="screenshots/sidekick-expanded.png" alt="Thumbnail: Expanded workspace panel" loading="lazy">
+            <div class="thumb-meta">
+              <strong>Expanded Workspace</strong>
+              <span>Notes, capture rail, mascot &amp; composer</span>
+            </div>
+          </button>
+          <button class="thumb-card" type="button" data-slide="1">
+            <img src="screenshots/sidekick-pill.png" alt="Thumbnail: Collapsed edge-docked pill" loading="lazy">
+            <div class="thumb-meta">
+              <strong>Floating Edge Pill</strong>
+              <span>Minimal always-on-top screen dock</span>
+            </div>
+          </button>
+          <button class="thumb-card" type="button" data-slide="2">
+            <img src="screenshots/sidekick-settings.png" alt="Thumbnail: Connections and DKG settings" loading="lazy">
+            <div class="thumb-meta">
+              <strong>Connections &amp; DKG V10</strong>
+              <span>Local node, MCP harnesses &amp; Phone PWA</span>
+            </div>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- What DKG Sidekick is for -->
+    <section class="section shell" id="what-it-does" aria-labelledby="what-title">
+      <div class="section-label">WHAT IT IS &amp; WHAT IT SOLVES</div>
+      <div class="section-head">
+        <h2 id="what-title">One shared memory layer.<br><span>For you and your AI tools.</span></h2>
+        <p>
+          Today your notes live in one app, screenshots in another, team messages in a third, and every AI coding agent starts from scratch. DKG Sidekick unifies them locally — with optional verifiable sync over OriginTrail DKG V10.
+        </p>
+      </div>
+
+      <div class="card-grid-2">
+        <article class="titanium-card">
+          <div class="card-top">
+            <span class="line-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </span>
+            <span class="card-index">01 · WORKING MEMORY</span>
+          </div>
+          <h3>Capture once. Reuse everywhere.</h3>
+          <p>
+            Store notes, sticky cards, timed reminders, structured plans, clipboard snapshots, and annotated screen captures in a single fast local SQLite database. Search everything instantly and promote key artifacts to OriginTrail DKG V10.
+          </p>
+          <div class="card-foot">
+            <span>Local SQLite + DKG V10 WM / SWM</span>
+            <span>Zero cloud lock-in</span>
+          </div>
+        </article>
+
+        <article class="titanium-card">
+          <div class="card-top">
+            <span class="line-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+            </span>
+            <span class="card-index">02 · ENCRYPTED GROUPS</span>
+          </div>
+          <h3>Human + AI team rooms built for scale.</h3>
+          <p>
+            Telegram-style encrypted groups with compact collapsible message tabs, search, filters, thread view, Slow Mode, anti-abuse safety scanning, and Owner/Admin moderation queues — designed to stay readable even with 50+ teammates and agents.
+          </p>
+          <div class="card-foot">
+            <span>End-to-end encrypted SWM rooms</span>
+            <span>Zero-gas handoffs</span>
+          </div>
+        </article>
+
+        <article class="titanium-card">
+          <div class="card-top">
+            <span class="line-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+              </svg>
+            </span>
+            <span class="card-index">03 · MULTI-AGENT MCP</span>
+          </div>
+          <h3>ToS-safe bridge to your coding agents.</h3>
+          <p>
+            Connect Claude Code, Cursor, OpenCode, or any MCP-compatible AI harness to your local DKG Sidekick memory and guarded handoff queue via official MCP config — never scraping sessions or bypassing provider terms.
+          </p>
+          <div class="card-foot">
+            <span>Official MCP + Blackbox guard</span>
+            <span>1-click harness setup</span>
+          </div>
+        </article>
+
+        <article class="titanium-card">
+          <div class="card-top">
+            <span class="line-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>
+              </svg>
+            </span>
+            <span class="card-index">04 · SAFETY &amp; PRIVACY</span>
+          </div>
+          <h3>Guarded by default. Offline-capable.</h3>
+          <p>
+            Built-in fast-path safety guard plus optional Umanitek Agent Blackbox integration inspect commands, prompts, and group handoffs before execution. Your 12-word recovery identity and local database stay strictly on your machine.
+          </p>
+          <div class="card-foot">
+            <span>Pre-execution guardrails</span>
+            <span>100% local identity</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Architecture (Axiom section-os style) -->
+    <section class="section section-alt" id="architecture" aria-labelledby="arch-title">
+      <div class="shell split-layout">
+        <div class="split-copy">
+          <div class="section-label">LOCAL-FIRST ARCHITECTURE</div>
+          <h2 id="arch-title">Zero-setup desktop.<br><span>Verifiable graph underneath.</span></h2>
+          <p>
+            Install DKG Sidekick on a clean Windows machine and it works immediately. A native Tauri v2 desktop shell supervises a local Node daemon, SQLite vault, bundled npm runtime for one-click OriginTrail DKG V10 bootstrap, and an optional LAN-paired Phone PWA.
+          </p>
+
+          <ul class="feature-list">
+            <li>
+              <span class="mini-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+              </span>
+              <div>
+                <strong>Bundled DKG V10 Bootstrap</strong>
+                <span>Run a local OriginTrail DKG V10 node without pre-installing Node.js or npm globally.</span>
+              </div>
+            </li>
+            <li>
+              <span class="mini-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>
+              </span>
+              <div>
+                <strong>Connect a Phone (PWA Pairing)</strong>
+                <span>Pair your iPhone or Android browser on the same Wi-Fi via a 6-digit code or QR — no app store required.</span>
+              </div>
+            </li>
+            <li>
+              <span class="mini-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </span>
+              <div>
+                <strong>Per-Install Bearer Auth &amp; Vault Encryption</strong>
+                <span>Every daemon request is authenticated with a local per-install token and origin checks.</span>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div class="arch-panel">
+          <div class="arch-top">
+            <span>DKG SIDEKICK / RUNTIME STACK</span>
+            <span>● ● ●</span>
+          </div>
+          <div class="arch-stack">
+            <div class="arch-node">
+              <div>
+                <strong>Tauri v2 Floating Shell + React UI</strong>
+                <span>Edge-docked pill, global hotkey, tray controls, sign-in autostart</span>
+              </div>
+              <span class="arch-tag">Desktop UI</span>
+            </div>
+            <div class="arch-node">
+              <div>
+                <strong>Local Sidecar Daemon + SQLite Vault</strong>
+                <span>Notes, stickies, reminders, plans, captures, groups &amp; moderation</span>
+              </div>
+              <span class="arch-tag">127.0.0.1</span>
+            </div>
+            <div class="arch-node">
+              <div>
+                <strong>OriginTrail DKG V10 (WM / SWM / VM)</strong>
+                <span>Personal Working Memory, Encrypted Shared Groups &amp; Verified Anchors</span>
+              </div>
+              <span class="arch-tag">DKG V10</span>
+            </div>
+            <div class="arch-node">
+              <div>
+                <strong>ToS-Safe MCP + Umanitek Blackbox Guard</strong>
+                <span>Connects Claude Code, Cursor &amp; OpenCode with pre-execution checks</span>
+              </div>
+              <span class="arch-tag">Agents</span>
+            </div>
+          </div>
+          <div class="arch-stats">
+            <div><span>STORAGE</span><strong>Local-First</strong></div>
+            <div><span>TELEMETRY</span><strong>Zero</strong></div>
+            <div><span>LICENSE</span><strong>GPL-3.0</strong></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-step workflow -->
+    <section class="section shell" id="workflow" aria-labelledby="workflow-title">
+      <div class="section-label">HOW IT FITS YOUR DAY</div>
+      <div class="section-head">
+        <h2 id="workflow-title">Capture. Organize.<br><span>Sync &amp; delegate.</span></h2>
+        <p>
+          Designed to feel lightweight like a scratchpad, yet structured enough to feed real AI agents and multi-person engineering teams.
+        </p>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <span class="step-num">01</span>
+          <h3>Dock &amp; Capture</h3>
+          <p>Keep the floating pill on your monitor edge. Grab a note, clipboard snippet, or region screenshot in one click.</p>
+        </div>
+        <div class="step">
+          <span class="step-num">02</span>
+          <h3>Think with AI</h3>
+          <p>Ask your configured local or cloud AI model directly from the sidekick, or hand off tasks to OpenCode and MCP agents.</p>
+        </div>
+        <div class="step">
+          <span class="step-num">03</span>
+          <h3>Coordinate Teams</h3>
+          <p>Share encrypted group threads with humans and agents, complete with collapsible tabs, search, Slow Mode, and moderation.</p>
+        </div>
+        <div class="step">
+          <span class="step-num">04</span>
+          <h3>Sync to DKG V10</h3>
+          <p>Promote important artifacts to OriginTrail DKG V10 Working Memory or Shared Working Memory with cryptographic provenance.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Platforms -->
+    <section class="section section-alt" id="platforms" aria-labelledby="platforms-title">
+      <div class="shell">
+        <div class="section-label">PLATFORMS &amp; COMPANION ACCESS</div>
+        <div class="section-head">
+          <h2 id="platforms-title">Desktop native.<br><span>Mobile ready via PWA.</span></h2>
+          <p>
+            Signed-ready Windows installers are published on GitHub Releases today. macOS and Linux builds are supported from source via Tauri v2, and phones connect directly over LAN via the built-in PWA pairing flow.
+          </p>
+        </div>
+
+        <div class="platform-grid">
+          <div class="platform-card">
+            <span class="platform-badge ready">Installer Ready</span>
+            <strong>Windows 10 / 11 (x64)</strong>
+            <p>NSIS <code>-setup.exe</code> &amp; <code>.msi</code> installers with bundled daemon and npm runtime.</p>
+          </div>
+          <div class="platform-card">
+            <span class="platform-badge">Source / CI</span>
+            <strong>Linux (X11 &amp; Wayland)</strong>
+            <p>Full Tauri v2 GTK shell with desktop autostart and tray integration.</p>
+          </div>
+          <div class="platform-card">
+            <span class="platform-badge">Source / CI</span>
+            <strong>macOS (Apple Silicon / Intel)</strong>
+            <p>Tauri v2 shell with LaunchAgent sign-in autostart and native capture hooks.</p>
+          </div>
+          <div class="platform-card">
+            <span class="platform-badge ready">Built-In PWA</span>
+            <strong>Android &amp; iOS</strong>
+            <p>Installable web companion paired to your desktop over local Wi-Fi with a 6-digit code.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download / OpenDKG CTA -->
+    <section class="section shell" id="download" aria-labelledby="download-title">
+      <div class="download-box">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-marker"></span> OPENDKG · FREE &amp; OPEN SOURCE</div>
+          <h2 id="download-title">Ready on your desktop.<br><span>Owned completely by you.</span></h2>
+          <p>
+            Download the latest Windows installer from GitHub Releases, verify the SHA-256 checksum, or build from source. DKG Sidekick is an independent open-source project under OpenDKG licensed under GPL-3.0-or-later.
+          </p>
+        </div>
+        <div class="download-actions">
+          <a class="button button-primary" href="https://github.com/OpenDKG/DKG-Sidekick/releases/latest" target="_blank" rel="noopener noreferrer">
+            Download Latest Release
+            <svg class="link-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 12 12 4M6 4h6v6"/>
+            </svg>
+          </a>
+          <a class="text-link" href="https://github.com/OpenDKG/DKG-Sidekick" target="_blank" rel="noopener noreferrer">
+            View source on GitHub <span aria-hidden="true">→</span>
+          </a>
+          <span class="download-note">SHA256SUMS.txt published with every release · Zero telemetry</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-main">
+      <div class="footer-brand">
+        <a class="logo-link" href="#top" aria-label="DKG Sidekick — back to top">
+          <span class="logo-text">
+            <strong>DKG Sidekick</strong>
+            <small>OpenDKG · Pocket Bot</small>
+          </span>
+        </a>
+        <p>Local-first desktop companion for notes, encrypted human + AI groups, and OriginTrail DKG V10 working memory.</p>
+      </div>
+      <div class="footer-links">
+        <a href="#preview">Live App</a>
+        <a href="#what-it-does">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#platforms">Platforms</a>
+        <a href="https://opendkg.org/" target="_blank" rel="noopener noreferrer">OpenDKG</a>
+        <a href="https://opendkg.org/donate/" target="_blank" rel="noopener noreferrer">Donate</a>
+        <a href="https://github.com/OpenDKG/DKG-Sidekick" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+    <div class="shell footer-bottom">
+      <span>© 2026 DKG Sidekick contributors · Licensed under GPL-3.0-or-later.</span>
+      <span>Independent OpenDKG project · Optional integrations (OriginTrail DKG, Umanitek Blackbox) do not imply endorsement.</span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const slides = [
+        {
+          src: 'screenshots/sidekick-expanded.png',
+          alt: 'DKG Sidekick expanded desktop workspace with notes, capture rail, mascot, and composer',
+          label: 'DKG SIDEKICK — EXPANDED WORKSPACE',
+          badge: 'WORKING MEMORY',
+          eyebrow: 'MODE 01 · FULL PANEL',
+          heading: 'Notes, Stickies, Reminders & Plans in one keyboard-first feed.',
+          desc: 'Capture thoughts, clipboard snippets, screenshots, and AI replies without switching windows. Every item is saved immediately to your local SQLite vault and can be promoted to OriginTrail DKG V10 Working Memory.',
+          points: [
+            '<strong>Left Capture Rail:</strong> One-click region screenshot, window capture, and timed screen/video capture.',
+            '<strong>Slash Commands:</strong> Type <code>/note</code>, <code>/sticky</code>, <code>/remind</code>, <code>/plan</code>, or <code>/ask</code> directly in the composer.',
+            '<strong>Themeable Glass UI:</strong> Axiom-inspired dark canvas with mode-tinted accents and zero visual clutter.'
+          ]
+        },
+        {
+          src: 'screenshots/sidekick-pill.png',
+          alt: 'DKG Sidekick collapsed into a compact floating pill docked to the right edge of the desktop',
+          label: 'DKG SIDEKICK — FLOATING EDGE PILL',
+          badge: 'ALWAYS READY',
+          eyebrow: 'MODE 02 · COLLAPSED DOCK',
+          heading: 'Docks cleanly to the edge of your screen until you need it.',
+          desc: 'Keep your full desktop unobstructed while coding, browsing, or presenting. DKG Sidekick remembers your vertical anchor position and snaps open smoothly when clicked or summoned via global shortcut.',
+          points: [
+            '<strong>Edge-Docked Pill:</strong> Minimal transparent Tauri v2 window that stays on top without stealing focus.',
+            '<strong>Live Status Halo:</strong> Subtle indicator shows active sync, reminders, or incoming group handoffs.',
+            '<strong>Left or Right Side:</strong> Dock to either monitor edge and toggle sign-in autostart from Settings.'
+          ]
+        },
+        {
+          src: 'screenshots/sidekick-settings.png',
+          alt: 'DKG Sidekick Connections & Settings panel showing sidecar daemon, OriginTrail DKG V10 WM/SWM, and AI MCP harnesses',
+          label: 'DKG SIDEKICK — CONNECTIONS & DKG V10',
+          badge: 'MCP · DKG · PWA',
+          eyebrow: 'MODE 03 · CONNECTIONS',
+          heading: 'One dashboard for your local DKG node, AI harnesses, and phone.',
+          desc: 'Configure your local sidecar daemon, bootstrap an OriginTrail DKG V10 node in one click, register DKG Sidekick with Claude Code / Cursor / OpenCode via official MCP, and pair your mobile phone as a local PWA.',
+          points: [
+            '<strong>Zero-Setup DKG V10:</strong> Bundled npm runtime installs and starts a local DKG node without manual CLI work.',
+            '<strong>ToS-Safe MCP:</strong> Register or remove official MCP configs for supported coding agents in one click.',
+            '<strong>Phone Pairing:</strong> Generate a 6-digit pairing code to access your workspace from Android or iOS over Wi-Fi.'
+          ]
+        }
+      ];
+
+      const tabs = document.querySelectorAll('.gallery-tab');
+      const thumbs = document.querySelectorAll('.thumb-card');
+      const img = document.getElementById('stage-image');
+      const label = document.getElementById('stage-label');
+      const badge = document.getElementById('stage-badge');
+      const eyebrow = document.getElementById('stage-eyebrow');
+      const heading = document.getElementById('stage-heading');
+      const desc = document.getElementById('stage-desc');
+      const points = document.getElementById('stage-points');
+
+      function setSlide(idx) {
+        const s = slides[idx] || slides[0];
+        img.src = s.src;
+        img.alt = s.alt;
+        label.textContent = s.label;
+        badge.textContent = s.badge;
+        eyebrow.textContent = s.eyebrow;
+        heading.textContent = s.heading;
+        desc.textContent = s.desc;
+        points.innerHTML = s.points.map((p) => '<li>' + p + '</li>').join('');
+        tabs.forEach((t, i) => t.setAttribute('aria-selected', String(i === idx)));
+        thumbs.forEach((t, i) => t.classList.toggle('is-active', i === idx));
+      }
+
+      tabs.forEach((t) => t.addEventListener('click', () => setSlide(Number(t.dataset.slide))));
+      thumbs.forEach((t) => t.addEventListener('click', () => setSlide(Number(t.dataset.slide))));
+
+      const toggle = document.querySelector('.menu-toggle');
+      const mobileNav = document.getElementById('mobile-menu');
+      if (toggle && mobileNav) {
+        toggle.addEventListener('click', () => {
+          const open = toggle.getAttribute('aria-expanded') === 'true';
+          toggle.setAttribute('aria-expanded', String(!open));
+          mobileNav.hidden = open;
+        });
+        mobileNav.querySelectorAll('a').forEach((a) => {
+          a.addEventListener('click', () => {
+            toggle.setAttribute('aria-expanded', 'false');
+            mobileNav.hidden = true;
+          });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
