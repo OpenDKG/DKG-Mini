@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AiAssistResponse, DaemonWsEvent } from '@dkg-mini/shared';
-import { runAiAssistHeuristic } from '../ai/assist.js';
+import { runAiAssist, runAiAssistHeuristic } from '../ai/assist.js';
 import { loadConfig } from '../config.js';
 import type { DaemonApp } from '../server.js';
 import { createDaemonApp, fetch } from './helpers/authed-daemon.js';
@@ -381,5 +381,57 @@ describe('v0.4 AI Writing & Structuring Assist (/api/ai/assist & encrypted setti
     const clearJson = (await clearRes.json()) as { settings: { hasAiApiKey: boolean } };
     expect(clearJson.settings.hasAiApiKey).toBe(false);
     expect(app.store.getSetting('aiProviderApiKeyEnc')).toBeUndefined();
+  });
+
+  it('populates checklist steps when an AI provider returns plain text for plan/checklist', async () => {
+    const config = loadConfig({
+      AI_PROVIDER: 'opencode',
+      OPENCODE_URL: 'http://127.0.0.1:4096',
+    });
+
+    let replyText = '- Freeze branch\n- Verify installers\n- Publish release';
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/session')) {
+        return new Response(JSON.stringify({ id: 'ses_1' }), { status: 200 });
+      }
+      if (url.endsWith('/session/ses_1/message')) {
+        return new Response(
+          JSON.stringify({ parts: [{ type: 'text', text: replyText }] }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const bulletReply = await runAiAssist(
+      {
+        mode: 'plan',
+        action: 'checklist',
+        prompt: 'Ship release',
+        tone: 'concise',
+      },
+      { config, fetchFn: mockFetch },
+    );
+    expect(bulletReply.providerUsed).toBe('opencode');
+    expect(bulletReply.checklist?.map((s) => s.text)).toEqual([
+      'Freeze branch',
+      'Verify installers',
+      'Publish release',
+    ]);
+
+    replyText = 'Looks good, ready to ship.';
+    const proseReply = await runAiAssist(
+      {
+        mode: 'plan',
+        action: 'checklist',
+        prompt: 'Ship on Friday. Test installers.',
+        tone: 'concise',
+      },
+      { config, fetchFn: mockFetch },
+    );
+    expect(proseReply.providerUsed).toBe('opencode');
+    expect(proseReply.checklist).toBeDefined();
+    expect(proseReply.checklist!.length).toBeGreaterThan(1);
   });
 });
