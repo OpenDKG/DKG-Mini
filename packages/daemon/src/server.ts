@@ -418,10 +418,15 @@ const INSTALL_ONLY_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ['PUT', '/api/settings'],
   ['PATCH', '/api/wiki/settings'],
   ['PATCH', '/api/updates/settings'],
-  // #219: installing/starting/stopping the managed DKG node is a desktop-only action.
+  ['PUT', '/api/handoffs/policy'],
+  // #219: installing/starting/stopping/repairing managed services & host OS actions are desktop-only.
   ['POST', '/api/dkg/node/install'],
   ['POST', '/api/dkg/node/start'],
   ['POST', '/api/dkg/node/stop'],
+  ['POST', '/api/services/repair'],
+  ['POST', '/api/security/blackbox/install'],
+  ['DELETE', '/api/security/events'],
+  ['POST', '/api/tools/open-captures'],
 ];
 
 function isInstallOnlyRoute(method: string, pathname: string): boolean {
@@ -2293,6 +2298,25 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
         const rawBody = await readJsonBody(req, MEDIUM_JSON_BODY_BYTES);
         const input = GroupHandoffRequestSchema.parse(rawBody);
         const self = store.getSelfIdentity();
+        const senderMember = group.members.find((m) => m.actorId === self.actorId);
+        if (!senderMember || senderMember.muted) {
+          throw new HttpError(403, 'You must be an unmuted group member to send a group handoff');
+        }
+        const flood = groupFloodLimiter.checkMessage({
+          groupId,
+          actorId: self.actorId,
+          isAdminOrOwner: senderMember.role === 'owner' || senderMember.role === 'admin',
+          slowModeSeconds: group.slowModeSeconds ?? 0,
+          body: input.instructions,
+        });
+        if (!flood.allowed) {
+          sendJson(res, 429, {
+            error: flood.error,
+            code: flood.code,
+            retryAfterSeconds: flood.retryAfterSeconds,
+          });
+          return;
+        }
         const handoffSafety = await evaluateGroupContentSafety({
           text: input.instructions,
           guard,
@@ -2308,10 +2332,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
             category: handoffSafety.category,
           });
           return;
-        }
-        const senderMember = group.members.find((m) => m.actorId === self.actorId);
-        if (!senderMember || senderMember.muted) {
-          throw new HttpError(403, 'You must be an unmuted group member to send a group handoff');
         }
         const targetMember = group.members.find(
           (m) => m.actorId === input.targetActorId && m.kind === 'agent',

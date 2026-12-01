@@ -584,6 +584,23 @@ export class V10MessagingService {
     return { polled: rawList.length, processed };
   }
 
+  private findGroupMemberForSender(
+    group: ChatGroup,
+    senderPeerId: string,
+    senderActorId: string,
+    senderContact: ActorIdentity | undefined,
+    self: ActorIdentity,
+    isSelfSender: boolean,
+  ) {
+    return group.members.find((m) => {
+      if (m.actorId === senderActorId) return true;
+      if (senderContact && m.actorId === senderContact.actorId) return true;
+      if (isSelfSender && m.actorId === self.actorId) return true;
+      const actor = this.store.getActorById(m.actorId);
+      return Boolean(actor?.dkgPeerId && actor.dkgPeerId === senderPeerId);
+    });
+  }
+
   public async handleIncomingEnvelope(rawEnvelope: unknown): Promise<{
     accepted: boolean;
     duplicate?: boolean;
@@ -697,9 +714,23 @@ export class V10MessagingService {
       case 'FRIEND_ACCEPT':
       case 'FRIEND_REJECT': {
         if (senderContact) {
+          const acceptKeys =
+            envelope.type === 'FRIEND_ACCEPT'
+              ? {
+                  swmPublicKey:
+                    typeof envelope.payload.publicKey === 'string'
+                      ? envelope.payload.publicKey
+                      : undefined,
+                  swmEncPublicKey:
+                    typeof envelope.payload.encPublicKey === 'string'
+                      ? envelope.payload.encPublicKey
+                      : undefined,
+                }
+              : undefined;
           this.store.setContactFriendStatus(
             senderContact.actorId,
             envelope.type === 'FRIEND_ACCEPT' ? 'ACCEPTED' : 'REJECTED',
+            acceptKeys,
           );
         }
         this.saveIncomingMessageRecord(envelope, 'DELIVERED');
@@ -764,13 +795,40 @@ export class V10MessagingService {
         const contextGraphId = String(envelope.payload.contextGraphId ?? '');
         const name = String(envelope.payload.name ?? 'Shared Group');
         const keyVersion = Number(envelope.payload.keyVersion ?? 1);
+        if (!Number.isInteger(keyVersion) || keyVersion < 1) {
+          throw this.serviceErr(400, 'INVALID_GROUP_KEY_VERSION', 'keyVersion must be a positive integer');
+        }
         const rawGrant = envelope.payload.grant;
         if (groupId && contextGraphId && rawGrant) {
+          let group = this.store.getGroupById(groupId);
+          if (group) {
+            const senderMember = this.findGroupMemberForSender(
+              group,
+              envelope.from.peerId,
+              envelope.from.actorId,
+              senderContact,
+              self,
+              isSelfSender,
+            );
+            if (!senderMember || (senderMember.role !== 'owner' && senderMember.role !== 'admin')) {
+              throw this.serviceErr(
+                403,
+                'GROUP_INVITE_UNAUTHORIZED',
+                'Only group owners or admins can update an existing group',
+              );
+            }
+            if (keyVersion < (group.currentKeyVersion ?? 1)) {
+              throw this.serviceErr(
+                409,
+                'GROUP_KEY_VERSION_STALE',
+                `Stale group key version ${keyVersion}`,
+              );
+            }
+          }
           const grant = SwmKeyGrantSchema.parse(rawGrant);
           const encPriv = this.store.getActorSwmEncryptionPrivateKey(self.actorId);
           if (encPriv) {
             const groupKey = unsealTeamKeyFromPeer(grant, encPriv);
-            let group = this.store.getGroupById(groupId);
             if (!group) {
               group = this.store.createGroup(
                 {
@@ -798,17 +856,41 @@ export class V10MessagingService {
       case 'GROUP_KEY_ROTATE': {
         const groupId = String(envelope.payload.groupId ?? '');
         const keyVersion = Number(envelope.payload.keyVersion ?? 1);
+        const group = groupId ? this.store.getGroupById(groupId) : undefined;
+        if (!group) {
+          throw this.serviceErr(404, 'GROUP_NOT_FOUND', `Group ${groupId || '(missing)'} not found`);
+        }
+        const senderMember = this.findGroupMemberForSender(
+          group,
+          envelope.from.peerId,
+          envelope.from.actorId,
+          senderContact,
+          self,
+          isSelfSender,
+        );
+        if (!senderMember || (senderMember.role !== 'owner' && senderMember.role !== 'admin')) {
+          throw this.serviceErr(
+            403,
+            'GROUP_KEY_ROTATE_UNAUTHORIZED',
+            'Only group owners or admins can rotate group keys',
+          );
+        }
+        if (!Number.isInteger(keyVersion) || keyVersion <= (group.currentKeyVersion ?? 0)) {
+          throw this.serviceErr(
+            409,
+            'GROUP_KEY_VERSION_STALE',
+            `Stale group key version ${keyVersion}`,
+          );
+        }
         const rawGrant = envelope.payload.grant;
-        if (groupId && rawGrant) {
+        if (rawGrant) {
           const grant = SwmKeyGrantSchema.parse(rawGrant);
           const encPriv = this.store.getActorSwmEncryptionPrivateKey(self.actorId);
           if (encPriv) {
             const nextKey = unsealTeamKeyFromPeer(grant, encPriv);
             this.store.saveGroupKeyBytes(groupId, keyVersion, nextKey);
-            if (this.store.getGroupById(groupId)) {
-              const updated = this.store.setGroupKeyVersion(groupId, keyVersion);
-              this.broadcast({ type: 'group_updated', group: updated });
-            }
+            const updated = this.store.setGroupKeyVersion(groupId, keyVersion);
+            this.broadcast({ type: 'group_updated', group: updated });
           }
         }
         this.saveIncomingMessageRecord(envelope, 'DELIVERED');
@@ -819,9 +901,48 @@ export class V10MessagingService {
         const groupId = String(envelope.payload.groupId ?? '');
         const removedActorId = String(envelope.payload.removedActorId ?? '');
         const group = groupId ? this.store.getGroupById(groupId) : undefined;
-        if (group && removedActorId && removedActorId !== group.ownerActorId) {
+        if (!group) {
+          throw this.serviceErr(404, 'GROUP_NOT_FOUND', `Group ${groupId || '(missing)'} not found`);
+        }
+        const senderMember = this.findGroupMemberForSender(
+          group,
+          envelope.from.peerId,
+          envelope.from.actorId,
+          senderContact,
+          self,
+          isSelfSender,
+        );
+        if (!senderMember) {
+          throw this.serviceErr(
+            403,
+            'GROUP_MEMBER_REMOVE_UNAUTHORIZED',
+            'Only group members can signal removal',
+          );
+        }
+        const isAdminOrOwner = senderMember.role === 'owner' || senderMember.role === 'admin';
+        const isSelfLeave = Boolean(removedActorId && senderMember.actorId === removedActorId);
+        const targetMember = group.members.find((m) => m.actorId === removedActorId);
+        if (!isAdminOrOwner && !isSelfLeave) {
+          throw this.serviceErr(
+            403,
+            'GROUP_MEMBER_REMOVE_UNAUTHORIZED',
+            'Only group owners or admins can remove another member',
+          );
+        }
+        if (removedActorId === group.ownerActorId) {
+          throw this.serviceErr(403, 'GROUP_FORBIDDEN', 'Cannot remove the group owner');
+        }
+        if (!isSelfLeave && senderMember.role === 'admin' && targetMember?.role === 'admin') {
+          throw this.serviceErr(403, 'GROUP_FORBIDDEN', 'Admins cannot remove another admin');
+        }
+        if (removedActorId) {
           try {
-            const updated = this.store.kickGroupMember(groupId, removedActorId, group.ownerActorId, false);
+            const updated = this.store.kickGroupMember(
+              groupId,
+              removedActorId,
+              isAdminOrOwner ? senderMember.actorId : group.ownerActorId,
+              false,
+            );
             this.broadcast({ type: 'group_updated', group: updated });
           } catch {
             // already removed locally
@@ -835,10 +956,10 @@ export class V10MessagingService {
       case 'SESSION_HANDOFF_ACCEPT':
       case 'SESSION_HANDOFF_REJECT':
       case 'SESSION_HANDOFF_COMPLETE': {
-        this.saveIncomingMessageRecord(envelope, 'DELIVERED');
         if (this.onSessionHandoffEnvelope) {
           await this.onSessionHandoffEnvelope(envelope);
         }
+        this.saveIncomingMessageRecord(envelope, 'DELIVERED');
         return { accepted: true };
       }
     }

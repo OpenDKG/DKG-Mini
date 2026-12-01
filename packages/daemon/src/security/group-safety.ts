@@ -164,9 +164,35 @@ export class GroupFloodLimiter {
   private static readonly DUPLICATE_WINDOW_MS = 15_000;
   private static readonly JOIN_WINDOW_MS = 5 * 60_000;
   private static readonly JOIN_MAX_PER_WINDOW = 5;
+  private static readonly MESSAGE_STATE_TTL_MS = 5 * 60_000;
+  private static readonly PRUNE_THRESHOLD = 128;
+
+  private prune(now: number): void {
+    for (const [key, state] of this.messageState) {
+      const latest = Math.max(
+        state.lastMessageAt ?? 0,
+        state.lastBodyAt ?? 0,
+        state.timestamps[state.timestamps.length - 1] ?? 0,
+      );
+      if (latest === 0 || now - latest >= GroupFloodLimiter.MESSAGE_STATE_TTL_MS) {
+        this.messageState.delete(key);
+      }
+    }
+    for (const [key, timestamps] of this.joinState) {
+      const recent = timestamps.filter((ts) => now - ts < GroupFloodLimiter.JOIN_WINDOW_MS);
+      if (recent.length === 0) {
+        this.joinState.delete(key);
+      } else if (recent.length !== timestamps.length) {
+        this.joinState.set(key, recent);
+      }
+    }
+  }
 
   public checkMessage(input: CheckMessageFloodInput): GroupFloodCheckResult {
     const now = input.now ?? Date.now();
+    if (this.messageState.size >= GroupFloodLimiter.PRUNE_THRESHOLD || this.joinState.size >= GroupFloodLimiter.PRUNE_THRESHOLD) {
+      this.prune(now);
+    }
     const key = `${input.groupId}:${input.actorId}`;
     const state = this.messageState.get(key) ?? { timestamps: [] };
 
@@ -241,6 +267,9 @@ export class GroupFloodLimiter {
 
   public checkJoinRequest(input: CheckJoinRequestFloodInput): GroupFloodCheckResult {
     const now = input.now ?? Date.now();
+    if (this.messageState.size >= GroupFloodLimiter.PRUNE_THRESHOLD || this.joinState.size >= GroupFloodLimiter.PRUNE_THRESHOLD) {
+      this.prune(now);
+    }
     const key = `${input.groupId}:${input.actorKey}`;
     const recent = (this.joinState.get(key) ?? []).filter(
       (ts) => now - ts < GroupFloodLimiter.JOIN_WINDOW_MS,

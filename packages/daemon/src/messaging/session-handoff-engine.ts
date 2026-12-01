@@ -247,7 +247,17 @@ export class SessionHandoffEngine {
 
       case 'SESSION_HANDOFF_ACCEPT': {
         const accept = SessionHandoffAcceptPayloadSchema.parse(envelope.payload);
-        if (this.store.getHandoffSession(accept.handoffId)) {
+        const session = this.store.getHandoffSession(accept.handoffId);
+        if (session) {
+          if (envelope.from.peerId !== session.toPeerId) {
+            throw this.engineErr(403, 'HANDOFF_SENDER_MISMATCH', 'Only the target peer can accept this handoff');
+          }
+          if (session.sessionId !== accept.sessionId) {
+            throw this.engineErr(400, 'HANDOFF_SESSION_MISMATCH', 'Handoff sessionId does not match');
+          }
+          if (session.state !== 'OFFERED') {
+            throw this.engineErr(409, 'HANDOFF_INVALID_STATE', `Cannot accept handoff in state ${session.state}`);
+          }
           this.store.updateHandoffSession(accept.handoffId, {
             state: 'ACCEPTED',
             lockHolderActorId: accept.lockHolderActorId,
@@ -258,7 +268,17 @@ export class SessionHandoffEngine {
 
       case 'SESSION_HANDOFF_REJECT': {
         const reject = SessionHandoffRejectPayloadSchema.parse(envelope.payload);
-        if (this.store.getHandoffSession(reject.handoffId)) {
+        const session = this.store.getHandoffSession(reject.handoffId);
+        if (session) {
+          if (envelope.from.peerId !== session.toPeerId && envelope.from.peerId !== session.fromPeerId) {
+            throw this.engineErr(403, 'HANDOFF_SENDER_MISMATCH', 'Only a handoff participant can reject this handoff');
+          }
+          if (session.sessionId !== reject.sessionId) {
+            throw this.engineErr(400, 'HANDOFF_SESSION_MISMATCH', 'Handoff sessionId does not match');
+          }
+          if (session.state !== 'OFFERED' && session.state !== 'ACCEPTED') {
+            throw this.engineErr(409, 'HANDOFF_INVALID_STATE', `Cannot reject handoff in state ${session.state}`);
+          }
           this.store.updateHandoffSession(reject.handoffId, {
             state: 'REJECTED',
             lockHolderActorId: null,
@@ -270,7 +290,17 @@ export class SessionHandoffEngine {
 
       case 'SESSION_HANDOFF_COMPLETE': {
         const complete = SessionHandoffCompletePayloadSchema.parse(envelope.payload);
-        if (this.store.getHandoffSession(complete.handoffId)) {
+        const session = this.store.getHandoffSession(complete.handoffId);
+        if (session) {
+          if (envelope.from.peerId !== session.toPeerId) {
+            throw this.engineErr(403, 'HANDOFF_SENDER_MISMATCH', 'Only the target peer can complete this handoff');
+          }
+          if (session.sessionId !== complete.sessionId) {
+            throw this.engineErr(400, 'HANDOFF_SESSION_MISMATCH', 'Handoff sessionId does not match');
+          }
+          if (session.state !== 'ACCEPTED') {
+            throw this.engineErr(409, 'HANDOFF_INVALID_STATE', `Cannot complete handoff in state ${session.state}`);
+          }
           this.store.updateHandoffSession(complete.handoffId, {
             state: 'COMPLETED',
             lockHolderActorId: null,
