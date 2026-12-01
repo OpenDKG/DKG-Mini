@@ -204,13 +204,16 @@ function descendants(table, root) {
 }
 
 function roles(table, shellPid, daemonPid) {
+  const daemonKids = descendants(table, daemonPid);
   const webview = new Set();
-  for (const pid of descendants(table, shellPid)) if (pid !== daemonPid) webview.add(pid);
+  for (const pid of descendants(table, shellPid)) {
+    if (pid !== daemonPid && !daemonKids.has(pid)) webview.add(pid);
+  }
   if (isMac) {
     // WebKit runs as XPC services owned by launchd, not as our children.
     for (const [pid, info] of table) if (/^com\.apple\.WebKit\./.test(info.name)) webview.add(pid);
   }
-  return { shell: [shellPid], webview: [...webview], daemon: [daemonPid] };
+  return { shell: [shellPid], webview: [...webview], daemon: [daemonPid, ...daemonKids] };
 }
 
 function alive(pid) {
