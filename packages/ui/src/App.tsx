@@ -343,6 +343,8 @@ export function App() {
     setSettingsOpen(true);
   }, []);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [pendingClearTarget, setPendingClearTarget] = useState<string | null>(null);
+  const [clearingHistory, setClearingHistory] = useState(false);
   const [windowMenuOpen, setWindowMenuOpen] = useState(false);
   const [captureMenuOpen, setCaptureMenuOpen] = useState(false);
   const [capturePillMode, setCapturePillMode] = useState<CapturePillMode>('idle');
@@ -1641,6 +1643,20 @@ export function App() {
       .catch(() => {});
   }, []);
 
+  const formatCaptureError = useCallback((err: unknown, fallback: string): string => {
+    const name = err instanceof DOMException ? err.name : '';
+    const msg = err instanceof Error ? err.message : '';
+    if (
+      name === 'OverconstrainedError' ||
+      name === 'NotFoundError' ||
+      name === 'NotSupportedError' ||
+      /invalid constraint|no device|not found|not supported/i.test(msg)
+    ) {
+      return 'Screen capture is unavailable in this desktop session (no ScreenCast portal or display source found).';
+    }
+    return msg || fallback;
+  }, []);
+
   const handleCaptureFullScreen = useCallback(async () => {
     try {
       if (windowModeRef.current === 'capture_overlay') {
@@ -1669,9 +1685,16 @@ export function App() {
       flashMood('happy', 1500);
       playChimeIfAllowed(playSuccessChime);
     } catch (err) {
-      showBanner(err instanceof Error ? err.message : 'Screenshot failed');
+      showBanner(formatCaptureError(err, 'Screenshot failed'), 'warning');
     }
-  }, [flashMood, playChimeIfAllowed, registerNativeScreenshot, saveScreenshotBlob, showBanner]);
+  }, [
+    flashMood,
+    formatCaptureError,
+    playChimeIfAllowed,
+    registerNativeScreenshot,
+    saveScreenshotBlob,
+    showBanner,
+  ]);
 
   const restoreRecordingPrevMode = useCallback(async () => {
     if (skipRecordingRestoreRef.current) {
@@ -1784,12 +1807,13 @@ export function App() {
         flashMood('happy', 1500);
         playChimeIfAllowed(playSuccessChime);
       } catch (err) {
-        handleCancelAreaSelection();
-        showBanner(err instanceof Error ? err.message : 'Area capture failed');
+        setWindowMode('expanded');
+        showBanner(formatCaptureError(err, 'Area capture failed'), 'warning');
       }
     },
     [
       flashMood,
+      formatCaptureError,
       handleCancelAreaSelection,
       playChimeIfAllowed,
       registerNativeScreenshot,
@@ -2055,7 +2079,7 @@ export function App() {
       if (userCancelled) {
         showBanner('Screen recording cancelled');
       } else {
-        showBanner(err instanceof Error ? err.message : 'Screen recording canceled.');
+        showBanner(formatCaptureError(err, 'Screen recording failed.'), 'warning');
       }
     } finally {
       recordingStartBusyRef.current = false;
@@ -2066,6 +2090,7 @@ export function App() {
     closeTransientMenus,
     dockSide,
     flashMood,
+    formatCaptureError,
     daemonOnline,
     handleStopScreenRecording,
     playChimeIfAllowed,
@@ -2120,19 +2145,9 @@ export function App() {
           showBanner('Nothing deleted. Name a target, e.g. /clear @handle or /clear all');
           break;
         }
-        // The count shown before deleting can be wrong: the UI holds only part of the history, and the
-        // daemon matches more (case, recipients, handoffs). So the prompt names the target and says
-        // plainly what goes, without a number (#101 review, S5). The daemon's count is shown afterwards.
-        const scope = target === 'all' ? 'all chat and handoff history' : `all chats and handoffs involving ${target}`;
-        const confirmed = window.confirm(
-          `Delete ${scope}? This includes items not shown on screen and cannot be undone.`,
-        );
-        if (!confirmed) {
-          showBanner('Clear cancelled. Nothing deleted.');
-          break;
-        }
-        const count = await handleClearHistory(target);
-        showBanner(`Cleared ${count} item(s) for ${target}`);
+        // Use an in-app confirmation modal instead of window.confirm so desktop webviews
+        // (WebView2, WKWebView, WebKitGTK) always show a reliable, styled prompt (#222).
+        setPendingClearTarget(target);
         break;
       }
       case 'hide_tray':
@@ -4442,6 +4457,79 @@ export function App() {
           />
         )}
       </AnimatePresence>
+
+      {/* #222: in-app confirmation modal for /clear <target> (replaces unreliable window.confirm in webviews) */}
+      {pendingClearTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm clear history"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !clearingHistory) {
+              setPendingClearTarget(null);
+              showBanner('Clear cancelled. Nothing deleted.');
+            }
+          }}
+          onClick={() => {
+            if (clearingHistory) return;
+            setPendingClearTarget(null);
+            showBanner('Clear cancelled. Nothing deleted.');
+          }}
+        >
+          <div
+            className="w-full max-w-sm space-y-3 rounded-2xl border border-white/15 bg-[#12141c] p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-bold text-white">Clear history?</h3>
+            <p className="text-xs leading-relaxed text-slate-300">
+              Delete{' '}
+              {pendingClearTarget === 'all'
+                ? 'all chat and handoff history'
+                : `all chats and handoffs involving ${pendingClearTarget}`}
+              ? This includes items not shown on screen and cannot be undone.
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={clearingHistory}
+                onClick={() => {
+                  setPendingClearTarget(null);
+                  showBanner('Clear cancelled. Nothing deleted.');
+                }}
+                className="cursor-pointer rounded-xl border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/[0.12] disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingHistory}
+                onClick={() => {
+                  const target = pendingClearTarget;
+                  if (!target) return;
+                  setClearingHistory(true);
+                  void handleClearHistory(target)
+                    .then((count) => {
+                      setPendingClearTarget(null);
+                      showBanner(`Cleared ${count} item(s) for ${target}`);
+                    })
+                    .catch((err) => {
+                      setPendingClearTarget(null);
+                      showBanner(
+                        err instanceof Error ? err.message : 'Failed to clear history',
+                        'warning',
+                      );
+                    })
+                    .finally(() => setClearingHistory(false));
+                }}
+                className="cursor-pointer rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-400 disabled:opacity-40"
+              >
+                {clearingHistory ? 'Deleting…' : 'Delete History'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* #219: mandatory one-time recovery phrase backup (new accounts and upgraded installs) */}
       <RecoveryBackupGate
