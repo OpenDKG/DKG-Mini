@@ -32,6 +32,8 @@ export interface DkgNodeSupervisorOptions {
   store: DkgNodeSupervisorStore;
   /** Base URL of the managed node's API; when omitted the node's own `api.port` file is used. */
   apiUrl?: string;
+  /** Dynamic fallback URL consulted when neither explicit `apiUrl` nor `api.port` is available. */
+  resolveConfiguredApiUrl?: () => string | undefined;
   spawnFn?: typeof spawn;
   probeFn?: (url: string) => Promise<boolean>;
   installFn?: (nodeDir: string, onProgress: (phase: string, pct: number) => void) => Promise<void>;
@@ -52,6 +54,27 @@ function normalizeSha256(raw: string): string {
   return raw.trim().replace(/^sha256:/i, '').toLowerCase();
 }
 
+/** Quotes an argument for `cmd.exe /d /s /c "..."` so paths with spaces and trailing backslashes survive intact. */
+export function quoteWindowsCmdArg(arg: string): string {
+  const escaped = String(arg)
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/g, '$1$1');
+  return `"${escaped}"`;
+}
+
+/** Builds a Windows `cmd.exe /d /s /c` spawn invocation without `shell: true` (`DEP0190`). */
+export function buildWindowsCmdInvocation(
+  command: string,
+  args: readonly string[],
+): { command: string; args: string[]; options: SpawnOptions } {
+  const inner = [quoteWindowsCmdArg(command), ...args.map(quoteWindowsCmdArg)].join(' ');
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${inner}"`],
+    options: { shell: false, windowsVerbatimArguments: true },
+  };
+}
+
 export class DkgNodeSupervisor {
   public readonly nodeDir: string;
   public readonly nodeHomeDir: string;
@@ -59,6 +82,7 @@ export class DkgNodeSupervisor {
 
   private readonly store: DkgNodeSupervisorStore;
   private readonly apiUrl?: string;
+  private readonly resolveConfiguredApiUrl?: () => string | undefined;
   private readonly spawnFn: typeof spawn;
   private readonly probeFn?: (url: string) => Promise<boolean>;
   private readonly installFn?: (nodeDir: string, onProgress: (phase: string, pct: number) => void) => Promise<void>;
@@ -99,6 +123,7 @@ export class DkgNodeSupervisor {
     this.logFilePath = path.join(options.dataDir, 'logs', 'dkg-node.log');
     this.store = options.store;
     this.apiUrl = options.apiUrl;
+    this.resolveConfiguredApiUrl = options.resolveConfiguredApiUrl;
     this.spawnFn = options.spawnFn ?? spawn;
     this.probeFn = options.probeFn;
     this.installFn = options.installFn;
@@ -160,12 +185,21 @@ export class DkgNodeSupervisor {
 
     const pathValue = process.env.PATH ?? process.env.Path ?? '';
     for (const dir of pathValue.split(path.delimiter).filter((entry) => entry.length > 0)) {
-      const fromPath = [
-        path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        path.join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      ];
-      for (const candidate of fromPath) {
-        if (isFile(candidate)) return candidate;
+      const roots = [dir];
+      try {
+        const real = fs.realpathSync(dir);
+        if (real && real !== dir) roots.push(real);
+      } catch {
+        // ignore unresolvable PATH entry
+      }
+      for (const root of roots) {
+        const fromPath = [
+          path.join(root, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+          path.join(root, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        ];
+        for (const candidate of fromPath) {
+          if (isFile(candidate)) return candidate;
+        }
       }
     }
     return undefined;
@@ -437,7 +471,12 @@ export class DkgNodeSupervisor {
       const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
       const primary = npmCli
         ? run(process.execPath, [npmCli, ...args])
-        : run(npmCmd, args, process.platform === 'win32' ? { shell: true } : {});
+        : process.platform === 'win32'
+          ? (() => {
+              const win = buildWindowsCmdInvocation(npmCmd, args);
+              return run(win.command, win.args, win.options);
+            })()
+          : run(npmCmd, args);
 
       primary.on('error', (err) => {
         // npm missing from PATH: fall back to the npm-cli.js shipped with this runtime.
@@ -652,7 +691,7 @@ export class DkgNodeSupervisor {
     }
   }
 
-  /** Base API URL: explicit option, else the port the node wrote into its own home dir. */
+  /** Base API URL: explicit option, else `api.port` in `nodeHomeDir`, else dynamic configured URL, else default. */
   private resolveApiUrl(): string {
     if (this.apiUrl) return this.apiUrl;
     try {
@@ -664,6 +703,8 @@ export class DkgNodeSupervisor {
     } catch {
       // no port file yet
     }
+    const configured = this.resolveConfiguredApiUrl?.()?.trim();
+    if (configured) return configured;
     return 'http://127.0.0.1:9200';
   }
 

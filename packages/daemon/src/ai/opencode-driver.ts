@@ -32,6 +32,7 @@ import type { FetchLike } from './parser.js';
 import {
   discoverLocalOpenCodeBinary,
   discoverLocalOpenCodeUrl,
+  resolveOpenCodeSpawnTarget,
   runOpenCodeCliPrompt,
 } from './opencode-discovery.js';
 import type { AgentExecution, AgentStepInput, AgentStepResult } from './runner.js';
@@ -289,11 +290,12 @@ export class OpenCodeExecution implements AgentExecution {
       this.opts.prompt.length > 24_000 ? this.opts.prompt.slice(0, 24_000) : this.opts.prompt;
 
     this.cliClosed = false;
-    const child = spawn(binary, ['run', '--format', 'json', safePrompt], {
+    const target = resolveOpenCodeSpawnTarget(binary, ['run', '--format', 'json', safePrompt]);
+    const child = spawn(target.command, target.args, {
       cwd: this.opts.directory,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: /\.(?:cmd|bat)$/i.test(binary),
+      ...target.options,
     });
     this.cliChild = child;
 

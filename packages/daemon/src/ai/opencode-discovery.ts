@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildWindowsCmdInvocation } from '../dkg/node-supervisor.js';
 import type { FetchLike } from './parser.js';
 
 const execFileAsync = promisify(execFile);
@@ -137,6 +138,112 @@ function isExistingFile(filePath: string): boolean {
   }
 }
 
+function isWindowsExecutableCandidate(filePath: string): boolean {
+  return /^\.(?:exe|cmd|bat|com)$/i.test(path.extname(filePath));
+}
+
+/**
+ * Unwraps an npm/pnpm/yarn `.cmd` or `.bat` shim to the underlying `.exe` or `node` + `.js` entrypoint
+ * so callers can spawn it directly with `shell: false`.
+ */
+export function unwrapWindowsCmdWrapper(
+  cmdPath: string,
+  options?: { nodePath?: string },
+): { command: string; prefixArgs: string[] } | undefined {
+  if (!/\.(?:cmd|bat)$/i.test(cmdPath) || !isExistingFile(cmdPath)) {
+    return undefined;
+  }
+  let text = '';
+  try {
+    const fd = fs.openSync(cmdPath, 'r');
+    try {
+      const buf = Buffer.alloc(65_536);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      text = buf.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+
+  const cmdDir = path.dirname(cmdPath);
+  const exeMatch = text.match(/["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+?\.exe)["']?[^\r\n]*%\*/i);
+  if (exeMatch?.[1]) {
+    const resolved = path.resolve(cmdDir, exeMatch[1]);
+    if (isExistingFile(resolved)) {
+      return { command: resolved, prefixArgs: [] };
+    }
+  }
+
+  const jsMatch = text.match(/["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+?\.(?:m?js|cjs))["']?[^\r\n]*%\*/i);
+  if (jsMatch?.[1]) {
+    const resolved = path.resolve(cmdDir, jsMatch[1]);
+    if (isExistingFile(resolved)) {
+      return { command: options?.nodePath ?? process.execPath, prefixArgs: [resolved] };
+    }
+  }
+
+  const nodeBinMatch = text.match(
+    /(?:%_prog%|node(?:\.exe)?)\S*["']?\s+["']?%(?:~?dp0)%[\\/]?([^"'\r\n]+)["']?[^\r\n]*%\*/i,
+  );
+  if (nodeBinMatch?.[1] && !/\.(?:exe|cmd|bat|com)$/i.test(nodeBinMatch[1])) {
+    const resolved = path.resolve(cmdDir, nodeBinMatch[1]);
+    if (isExistingFile(resolved)) {
+      return { command: options?.nodePath ?? process.execPath, prefixArgs: [resolved] };
+    }
+  }
+
+  if (/@opencode/i.test(text) && /%\*/.test(text)) {
+    const siblingExe = path.join(cmdDir, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe');
+    if (isExistingFile(siblingExe)) {
+      return { command: siblingExe, prefixArgs: [] };
+    }
+  }
+
+  return undefined;
+}
+
+/** Resolves a Windows/POSIX `spawn` command, args, and options without `shell: true` (`DEP0190`). */
+export function resolveOpenCodeSpawnTarget(
+  binary: string,
+  args: string[],
+  options?: { platform?: NodeJS.Platform; nodePath?: string },
+): {
+  command: string;
+  args: string[];
+  options: { shell: boolean; windowsVerbatimArguments?: boolean };
+} {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(binary)) {
+    return { command: binary, args, options: { shell: false } };
+  }
+  const unwrapped = unwrapWindowsCmdWrapper(binary, { nodePath: options?.nodePath });
+  if (unwrapped) {
+    return {
+      command: unwrapped.command,
+      args: [...unwrapped.prefixArgs, ...args],
+      options: { shell: false },
+    };
+  }
+  const win = buildWindowsCmdInvocation(binary, args);
+  return {
+    command: win.command,
+    args: win.args,
+    options: { shell: false, windowsVerbatimArguments: true },
+  };
+}
+
+function unwrapExecutableIfDirect(candidate: string): string {
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(candidate)) {
+    const unwrapped = unwrapWindowsCmdWrapper(candidate);
+    if (unwrapped && unwrapped.prefixArgs.length === 0) {
+      return unwrapped.command;
+    }
+  }
+  return candidate;
+}
+
 function knownOpenCodeBinaryCandidates(env: NodeJS.ProcessEnv, home: string): string[] {
   if (process.platform === 'win32') {
     const localAppData = env.LOCALAPPDATA?.trim() || path.join(home, 'AppData', 'Local');
@@ -146,6 +253,7 @@ function knownOpenCodeBinaryCandidates(env: NodeJS.ProcessEnv, home: string): st
       path.join(localAppData, 'Programs', 'OpenCode', 'resources', 'opencode-cli', 'opencode.exe'),
       path.join(localAppData, 'OpenCode', 'opencode.exe'),
       path.join(home, '.opencode', 'bin', 'opencode.exe'),
+      path.join(appData, 'npm', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe'),
       path.join(appData, 'npm', 'opencode.cmd'),
     ];
   }
@@ -166,8 +274,11 @@ export async function discoverLocalOpenCodeBinary(options?: {
   const env = options?.env ?? process.env;
   const home = options?.homeDir ?? os.homedir();
   const explicit = env.OPENCODE_BIN?.trim();
+  if (explicit && /^(?:none|disabled|off|false|0)$/i.test(explicit)) {
+    return undefined;
+  }
   if (explicit && isExistingFile(explicit)) {
-    return explicit;
+    return unwrapExecutableIfDirect(explicit);
   }
 
   const customMode = Boolean(options?.env || options?.homeDir || options?.commandExistsFn);
@@ -195,12 +306,22 @@ export async function discoverLocalOpenCodeBinary(options?: {
       const { stdout } = await execFileAsync(locator, ['opencode'], {
         timeout: 1000,
         windowsHide: true,
+        env,
       });
-      for (const line of stdout.split(/\r?\n/)) {
-        const candidate = line.trim();
-        if (isExistingFile(candidate)) {
-          return remember(candidate);
-        }
+      const candidates = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(
+          (candidate) =>
+            isExistingFile(candidate) &&
+            (process.platform !== 'win32' || isWindowsExecutableCandidate(candidate)),
+        );
+      const preferred =
+        process.platform === 'win32'
+          ? (candidates.find((c) => /\.exe$/i.test(c)) ?? candidates[0])
+          : candidates[0];
+      if (preferred) {
+        return remember(unwrapExecutableIfDirect(preferred));
       }
     } catch {
       // opencode is not on PATH
@@ -209,7 +330,7 @@ export async function discoverLocalOpenCodeBinary(options?: {
 
   for (const candidate of knownOpenCodeBinaryCandidates(env, home)) {
     if (isExistingFile(candidate)) {
-      return remember(candidate);
+      return remember(unwrapExecutableIfDirect(candidate));
     }
   }
 
@@ -254,11 +375,12 @@ async function execOpenCodeCliOnce(
     throw new Error('aborted');
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {
+    const target = resolveOpenCodeSpawnTarget(binary, args);
+    const child = spawn(target.command, target.args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: /\.(?:cmd|bat)$/i.test(binary),
+      ...target.options,
     });
     let stdout = '';
     let stderr = '';
