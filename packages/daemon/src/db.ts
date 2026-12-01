@@ -3277,6 +3277,13 @@ export class DaemonStore {
       throw this.groupErr(404, 'GROUP_REPORT_NOT_FOUND', `Report ${reportId} not found`);
     }
     const report = this.mapGroupReportRow(reportRow);
+    if (report.status !== 'open') {
+      throw this.groupErr(
+        409,
+        'GROUP_REPORT_ALREADY_RESOLVED',
+        `Report ${reportId} has already been resolved (${report.status})`,
+      );
+    }
     const targetActorId = report.targetActorId;
     const now = nowIso();
     let status: GroupReportStatus = 'actioned';
@@ -5371,6 +5378,7 @@ export class DaemonStore {
   public setContactFriendStatus(
     peerIdOrActorId: string,
     rawStatus: ContactFriendStatus,
+    keys?: { swmPublicKey?: string; swmEncPublicKey?: string },
   ): ActorIdentity | undefined {
     const status = ContactFriendStatusSchema.parse(rawStatus);
     const target = this.getActorById(peerIdOrActorId) ?? this.findContactByPeerId(peerIdOrActorId);
@@ -5384,14 +5392,21 @@ export class DaemonStore {
           ? 'self'
           : 'trusted'
         : target.trustLevel;
+    const nextSignKey = keys?.swmPublicKey?.trim() || null;
+    const nextEncKey = keys?.swmEncPublicKey?.trim() || null;
 
     this.db
       .prepare(
         `UPDATE actors
-         SET friend_status = ?, blocked = ?, trust_level = ?, updated_at = ?
+         SET friend_status = ?,
+             blocked = ?,
+             trust_level = ?,
+             swm_public_key = COALESCE(swm_public_key, ?),
+             swm_enc_public_key = COALESCE(swm_enc_public_key, ?),
+             updated_at = ?
          WHERE actor_id = ?`,
       )
-      .run(status, blocked, trustLevel, now, target.actorId);
+      .run(status, blocked, trustLevel, nextSignKey, nextEncKey, now, target.actorId);
     return this.getActorById(target.actorId);
   }
 

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
+import { BlackboxGuard } from '../security/blackbox.js';
 import { createDaemonApp, type DaemonApp } from '../server.js';
 
 const apps: DaemonApp[] = [];
@@ -21,12 +22,15 @@ describe('#6 S2: a paired device cannot change security-relevant settings', () =
   it('device token: settings, wiki and update settings are refused and unchanged; reads still work', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkgm-sec06s2-'));
     dirs.push(dir);
+    const offlineFetch = async () => new Response('{}', { status: 503 });
+    const guard = new BlackboxGuard({ dataDir: dir, fetchFn: offlineFetch });
     const app = createDaemonApp({
       config: loadConfig({ DKG_MINI_DATA_DIR: dir, DAEMON_PORT: '0' }),
       dataDir: dir,
+      guard,
       startSchedulers: false,
       uiDir: null,
-      fetchFn: async () => new Response('{}', { status: 503 }),
+      fetchFn: offlineFetch,
     });
     apps.push(app);
     const { port } = await app.listen();
@@ -43,8 +47,17 @@ describe('#6 S2: a paired device cannot change security-relevant settings', () =
       ['PUT', '/api/settings', { teamSwmPassphrase: 'a-new-team-passphrase-2026' }],
       ['PATCH', '/api/wiki/settings', { url: 'https://attacker.example' }],
       ['PATCH', '/api/updates/settings', { enabled: false }],
+      ['PUT', '/api/handoffs/policy', { maxSteps: 10 }],
+      ['POST', '/api/services/repair', { target: 'dkg' }],
+      ['POST', '/api/security/blackbox/install', {}],
+      ['DELETE', '/api/security/events', undefined],
+      ['POST', '/api/tools/open-captures', { open: false }],
     ] as const) {
-      const res = await fetch(`${base}${p}`, { method, headers: as(device), body: JSON.stringify(body) });
+      const res = await fetch(`${base}${p}`, {
+        method,
+        headers: as(device),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
       expect(res.status, `${method} ${p} ${JSON.stringify(body)}`).toBe(403);
       expect(((await res.json()) as { code: string }).code).toBe('INSTALL_TOKEN_REQUIRED');
     }
@@ -60,5 +73,18 @@ describe('#6 S2: a paired device cannot change security-relevant settings', () =
     });
     expect(own.status).toBe(200);
     expect(((await own.json()) as { settings: { dkgApiUrl: string } }).settings.dkgApiUrl).toBe('https://node.example');
+
+    const ownOpenCaptures = await fetch(`${base}/api/tools/open-captures`, {
+      method: 'POST',
+      headers: as(app.authToken),
+      body: JSON.stringify({ open: false }),
+    });
+    expect(ownOpenCaptures.status).toBe(200);
+
+    const ownDeleteEvents = await fetch(`${base}/api/security/events`, {
+      method: 'DELETE',
+      headers: as(app.authToken),
+    });
+    expect(ownDeleteEvents.status).toBe(200);
   });
 });
