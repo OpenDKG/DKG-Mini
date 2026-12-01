@@ -98,8 +98,19 @@ describe('transport: real DKG node', () => {
     try {
       const from = cluster.transport.wire.length;
       await daemon.ok('POST', '/api/items', { mode: 'message', title: uid('fresh graph'), visibility: 'team_swm', recipient: { kind: 'team', handle: '@team' } });
-      await sleep(3_000);
-      await daemon.api('POST', '/api/dkg/sync', {});
+      await until(
+        async () => {
+          await daemon.api('POST', '/api/dkg/sync', {});
+          const status = await daemon.ok('GET', '/api/dkg/status');
+          const attempts = cluster.transport.wire
+            .slice(from)
+            .filter((w) => w.path === '/api/knowledge-assets' && JSON.stringify(w.body).includes(graph));
+          return attempts.length > 0 && status.queuedSyncCount === 0;
+        },
+        (done) => done,
+        25_000,
+        1_000,
+      );
       const writes = cluster.transport.wire.slice(from).filter((w) => w.path === '/api/knowledge-assets' && JSON.stringify(w.body).includes(graph));
       expect(writes.length, 'set-up: a write was attempted').toBeGreaterThan(0);
       await r.expect('the last write is accepted and nothing stays queued', async () => {
