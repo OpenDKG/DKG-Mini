@@ -1,6 +1,6 @@
 # DKG Sidekick
 
-**Your local-first floating desktop companion for humans, working memory, encrypted team groups, and AI agents — powered by OriginTrail DKG V10.**
+**Your local-first floating desktop companion for humans, working memory, encrypted team groups, and AI agents — built with OriginTrail DKG V10 and Umanitek Agent Blackbox.**
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![OpenDKG](https://img.shields.io/badge/OpenDKG-Independent%20Project-2dd4bf.svg)](https://opendkg.org/)
@@ -84,6 +84,15 @@ Linux (X11/Wayland) and macOS desktop builds are supported from source via Tauri
 1. Open **DKG Sidekick** on your desktop → **Settings → Connect a Phone (PWA Pairing)**.
 2. Click **Generate Pairing Code** and open the displayed local Wi-Fi URL on your phone's browser.
 3. Enter the 6-digit code and choose **Add to Home Screen** for a full-screen mobile companion.
+
+---
+
+## Built with OriginTrail DKG V10 & Umanitek Agent Blackbox
+
+Like [Axiom](https://opendkg.org/axiom/), **DKG Sidekick** is built within **OpenDKG** on top of two core ecosystem technologies:
+
+- **OriginTrail DKG V10 (`@origintrail-official/dkg`):** Powers personal Working Memory (`WM`), encrypted Shared Working Memory (`SWM`) team groups, zero-gas P2P messaging, and verifiable session handoffs — installable locally in one click via the bundled npm runtime.
+- **Umanitek Agent Blackbox (`umanitek/agent-blackbox`):** Provides pre-execution agent safety and guardrails alongside DKG Sidekick's built-in fast-path rules, inspecting commands, prompt injections, and group handoffs before an agent executes them.
 
 ---
 
