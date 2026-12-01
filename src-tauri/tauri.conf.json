@@ -48,7 +48,8 @@
       "resources/daemon/package.json": "daemon/package.json",
       "resources/daemon/NODE_LICENSE": "daemon/NODE_LICENSE",
       "resources/daemon/exit-with-parent.cjs": "daemon/exit-with-parent.cjs",
-      "resources/daemon/dist/blackbox_shim.py": "daemon/dist/blackbox_shim.py"
+      "resources/daemon/dist/blackbox_shim.py": "daemon/dist/blackbox_shim.py",
+      "resources/daemon/npm-runtime.tar.gz": "daemon/npm-runtime.tar.gz"
     }
   }
 }

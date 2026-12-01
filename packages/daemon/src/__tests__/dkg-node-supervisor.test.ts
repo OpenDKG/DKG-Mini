@@ -7,6 +7,7 @@
 // supervisor actually touches (stdout/stderr/pid/kill/exit/close).
 
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -793,4 +794,37 @@ describe('managed DKG node HTTP API', () => {
     },
     60_000,
   );
+
+  it('unpacks and resolves bundled npm-runtime.tar.gz when PATH has no npm (#231)', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-npm-bundle-'));
+    const prevArchive = process.env.DKG_MINI_NPM_ARCHIVE;
+    const prevCli = process.env.DKG_MINI_NPM_CLI;
+    try {
+      const fakeNpmSrc = path.join(tmpRoot, 'npm-src');
+      fs.mkdirSync(path.join(fakeNpmSrc, 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(fakeNpmSrc, 'bin', 'npm-cli.js'), '// bundled npm stub\n', 'utf8');
+      const archivePath = path.join(tmpRoot, 'npm-runtime.tar.gz');
+      execFileSync('tar', ['-czf', archivePath, '-C', fakeNpmSrc, '.']);
+
+      delete process.env.DKG_MINI_NPM_CLI;
+      process.env.DKG_MINI_NPM_ARCHIVE = archivePath;
+
+      const supDataDir = path.join(tmpRoot, 'data');
+      fs.mkdirSync(supDataDir, { recursive: true });
+      const sup = new DkgNodeSupervisor({
+        dataDir: supDataDir,
+        store: new MemoryStore(),
+      });
+
+      const resolved = (sup as unknown as { resolveNpmCliPath: () => string | undefined }).resolveNpmCliPath();
+      expect(resolved).toBe(path.join(supDataDir, 'npm-runtime', 'bin', 'npm-cli.js'));
+      expect(fs.existsSync(resolved!)).toBe(true);
+    } finally {
+      if (prevArchive === undefined) delete process.env.DKG_MINI_NPM_ARCHIVE;
+      else process.env.DKG_MINI_NPM_ARCHIVE = prevArchive;
+      if (prevCli === undefined) delete process.env.DKG_MINI_NPM_CLI;
+      else process.env.DKG_MINI_NPM_CLI = prevCli;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

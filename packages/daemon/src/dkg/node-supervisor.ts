@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import type { ManagedDkgNodeState, ManagedDkgNodeStatus } from '@dkg-mini/shared';
 
 /** The exact node package the bootstrapper installs into `<dataDir>/dkg-node`. */
@@ -142,11 +142,6 @@ export class DkgNodeSupervisor {
   }
 
   private resolveNpmCliPath(): string | undefined {
-    const execDir = path.dirname(process.execPath);
-    const candidates = [
-      path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      path.join(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    ];
     const isFile = (candidate: string): boolean => {
       try {
         return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
@@ -154,7 +149,69 @@ export class DkgNodeSupervisor {
         return false;
       }
     };
-    for (const candidate of candidates) {
+
+    const explicit = process.env.DKG_MINI_NPM_CLI?.trim();
+    if (explicit && isFile(explicit)) return explicit;
+
+    const execDir = path.dirname(process.execPath);
+    const entryDir = process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : '';
+    const extractedNpmDir = path.join(path.dirname(this.nodeDir), 'npm-runtime');
+    const extractedNpmCli = path.join(extractedNpmDir, 'bin', 'npm-cli.js');
+
+    const bundledCandidates = [
+      extractedNpmCli,
+      ...(entryDir
+        ? [
+            path.join(entryDir, '..', 'npm', 'bin', 'npm-cli.js'),
+            path.join(entryDir, 'npm', 'bin', 'npm-cli.js'),
+          ]
+        : []),
+    ];
+    for (const candidate of bundledCandidates) {
+      if (isFile(candidate)) return candidate;
+    }
+
+    const archiveCandidates = [
+      process.env.DKG_MINI_NPM_ARCHIVE?.trim() ?? '',
+      ...(entryDir
+        ? [
+            path.join(entryDir, '..', 'npm-runtime.tar.gz'),
+            path.join(entryDir, 'npm-runtime.tar.gz'),
+          ]
+        : []),
+      path.join(execDir, 'resources', 'daemon', 'npm-runtime.tar.gz'),
+      path.join(execDir, '..', 'resources', 'daemon', 'npm-runtime.tar.gz'),
+    ].filter((entry) => entry.length > 0);
+
+    for (const archive of archiveCandidates) {
+      if (!isFile(archive)) continue;
+      try {
+        const tmpDir = `${extractedNpmDir}.tmp-${process.pid}`;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        fs.mkdirSync(tmpDir, { recursive: true });
+        execFileSync('tar', ['-xzf', archive, '-C', tmpDir], {
+          stdio: 'pipe',
+          timeout: 60_000,
+          windowsHide: true,
+        });
+        if (isFile(path.join(tmpDir, 'bin', 'npm-cli.js'))) {
+          fs.rmSync(extractedNpmDir, { recursive: true, force: true });
+          fs.renameSync(tmpDir, extractedNpmDir);
+          if (isFile(extractedNpmCli)) return extractedNpmCli;
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch (err) {
+        this.appendLog(
+          `Failed to unpack bundled npm runtime from ${archive}: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
+    }
+
+    const execCandidates = [
+      path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      path.join(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ];
+    for (const candidate of execCandidates) {
       if (isFile(candidate)) return candidate;
     }
 

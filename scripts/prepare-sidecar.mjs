@@ -70,12 +70,21 @@ async function stageNode(triple) {
   fs.mkdirSync(resDir, { recursive: true });
 
   const local = process.env.DKG_MINI_SIDECAR_NODE?.trim();
+  const npmArchiveDest = path.join(resDir, 'npm-runtime.tar.gz');
   if (local) {
     const version = execFileSync(local, ['--version'], { encoding: 'utf8' }).trim();
     const [maj, min] = version.replace(/^v/, '').split('.').map(Number);
     if (maj < 22 || (maj === 22 && min < 13)) throw new Error(`${local} is ${version}; need >= 22.13`);
     fs.copyFileSync(local, out);
     fs.chmodSync(out, 0o755);
+    const localDir = path.dirname(local);
+    const localNpm = [
+      path.join(localDir, 'node_modules', 'npm'),
+      path.join(localDir, '..', 'lib', 'node_modules', 'npm'),
+    ].find((dir) => fs.existsSync(path.join(dir, 'bin', 'npm-cli.js')));
+    if (localNpm) {
+      packNpmRuntime(localNpm, npmArchiveDest);
+    }
     log(`node ${version} from DKG_MINI_SIDECAR_NODE -> ${path.relative(root, out)}`);
     return;
   }
@@ -90,14 +99,46 @@ async function stageNode(triple) {
 
   const unpack = path.join(cacheDir, base);
   const member = exe ? `${base}/node.exe` : `${base}/bin/node`;
-  if (!fs.existsSync(path.join(cacheDir, member))) {
+  const npmMember = exe ? `${base}/node_modules/npm` : `${base}/lib/node_modules/npm`;
+  if (
+    !fs.existsSync(path.join(cacheDir, member)) ||
+    !fs.existsSync(path.join(cacheDir, npmMember, 'bin', 'npm-cli.js'))
+  ) {
     // bsdtar (Windows, macOS) reads zip too; GNU tar handles the .tar.xz used on Linux.
-    execFileSync('tar', ['-xf', archive, '-C', cacheDir, member, `${base}/LICENSE`], { stdio: 'inherit' });
+    execFileSync('tar', ['-xf', archive, '-C', cacheDir, member, `${base}/LICENSE`, npmMember], {
+      stdio: 'inherit',
+    });
   }
   fs.copyFileSync(path.join(cacheDir, member), out);
   fs.chmodSync(out, 0o755);
   fs.copyFileSync(path.join(unpack, 'LICENSE'), path.join(resDir, 'NODE_LICENSE'));
+  packNpmRuntime(path.join(cacheDir, npmMember), npmArchiveDest);
   log(`node v${NODE_VERSION} (${plat}, sha256 ok) -> ${path.relative(root, out)}`);
+}
+
+function packNpmRuntime(npmSrcDir, archiveDest) {
+  if (!fs.existsSync(path.join(npmSrcDir, 'bin', 'npm-cli.js'))) {
+    throw new Error(`npm-cli.js not found under ${npmSrcDir}`);
+  }
+  const tmpArchive = `${archiveDest}.part`;
+  execFileSync(
+    'tar',
+    [
+      '-czf',
+      tmpArchive,
+      '--exclude',
+      'docs',
+      '--exclude',
+      'man',
+      '-C',
+      npmSrcDir,
+      '.',
+    ],
+    { stdio: 'inherit' },
+  );
+  fs.renameSync(tmpArchive, archiveDest);
+  const kb = (fs.statSync(archiveDest).size / 1024).toFixed(0);
+  log(`bundled npm runtime (${kb} KiB) -> ${path.relative(root, archiveDest)}`);
 }
 
 function stageDaemon() {
