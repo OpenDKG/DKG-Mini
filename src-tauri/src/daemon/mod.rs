@@ -321,6 +321,9 @@ impl Supervisor {
                     let mut inner = self.lock();
                     inner.child = None;
                     inner.stdin = None;
+                    drop(inner);
+                    // Clean up any surviving descendants in the dead daemon's process group (#235).
+                    process::kill_process_group(pid);
                     reason
                 }
             };

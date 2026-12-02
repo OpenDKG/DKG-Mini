@@ -18,25 +18,32 @@ pub fn configure(cmd: &mut Command) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // The parent may have died before prctl took effect.
-                if libc::getppid() != parent {
-                    libc::_exit(0);
+                // Put the daemon and all descendants (npm, managed DKG node, shims) in their
+                // own process group so stop/crash-reap can terminate the whole tree (#235).
+                let _ = libc::setpgid(0, 0);
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The parent may have died before prctl took effect.
+                    if libc::getppid() != parent {
+                        libc::_exit(0);
+                    }
                 }
                 Ok(())
             });
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, unix)))]
     let _ = cmd;
 }
 
@@ -102,42 +109,76 @@ impl LifeTie {
     }
 }
 
-/// Asks the child to stop (SIGTERM on Unix; on Windows the closed stdin is the request),
-/// waits up to `grace`, then kills it. Always reaps.
-pub fn stop(child: &mut Child, grace: Duration) {
+/// Reaps any surviving descendants in a dead child's Unix process group (#235).
+/// Called after a daemon crashes (e.g. SIGKILL) so child processes spawned via
+/// `process.execPath` (such as npm/DKG bootstrap helpers) do not linger as orphans.
+pub fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
-    // SAFETY: signalling our own child by pid.
+    // SAFETY: signalling the dedicated process group created via `setpgid(0, 0)`.
     unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        let neg = -(pgid as libc::pid_t);
+        if libc::kill(neg, libc::SIGTERM) != 0 {
+            return;
+        }
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(50));
+            if libc::kill(neg, 0) != 0 {
+                return;
+            }
+        }
+        let _ = libc::kill(neg, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// Asks the child (and its Unix process group) to stop, waits up to `grace`, then kills it. Always reaps.
+pub fn stop(child: &mut Child, grace: Duration) {
+    let pid = child.id();
+    #[cfg(unix)]
+    // SAFETY: signalling our own child and its dedicated process group.
+    unsafe {
+        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => {
+                kill_process_group(pid);
+                return;
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => break,
         }
+    }
+    #[cfg(unix)]
+    // SAFETY: force-killing our own child's process group after grace expired.
+    unsafe {
+        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Terminates a process we did not spawn in this run (an orphaned daemon from a crashed shell).
+/// Terminates a process (and its Unix process group) we did not spawn in this run.
 pub fn terminate_pid(pid: u32) {
     #[cfg(unix)]
     // SAFETY: plain signal calls; the caller has checked the pid serves our daemon.
     unsafe {
         let pid = pid as libc::pid_t;
-        if libc::kill(pid, libc::SIGTERM) != 0 {
+        let _ = libc::kill(-pid, libc::SIGTERM);
+        if libc::kill(pid, libc::SIGTERM) != 0 && libc::kill(-pid, 0) != 0 {
             return;
         }
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(50));
-            if libc::kill(pid, 0) != 0 {
+            if libc::kill(pid, 0) != 0 && libc::kill(-pid, 0) != 0 {
                 return;
             }
         }
-        libc::kill(pid, libc::SIGKILL);
+        let _ = libc::kill(-pid, libc::SIGKILL);
+        let _ = libc::kill(pid, libc::SIGKILL);
     }
     #[cfg(windows)]
     {
