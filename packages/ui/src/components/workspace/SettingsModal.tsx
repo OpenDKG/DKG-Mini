@@ -45,8 +45,10 @@ import {
 } from '../../lib/api';
 import {
   getTauriAutostart,
+  getTauriSilentTrayMode,
   isTauriRuntime,
   setTauriAutostart,
+  setTauriSilentTrayMode,
   writeTauriClipboardText,
   type DockSide,
 } from '../../lib/tauri';
@@ -193,6 +195,8 @@ export function SettingsModal({
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+  const [silentTrayEnabled, setSilentTrayEnabled] = useState(false);
+  const [silentTrayBusy, setSilentTrayBusy] = useState(false);
   const [pairingCode, setPairingCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
@@ -237,6 +241,9 @@ export function SettingsModal({
     let cancelled = false;
     void getTauriAutostart().then((enabled) => {
       if (!cancelled) setAutostartEnabled(enabled);
+    });
+    void getTauriSilentTrayMode().then((enabled) => {
+      if (!cancelled) setSilentTrayEnabled(enabled);
     });
     return () => {
       cancelled = true;
@@ -1774,6 +1781,35 @@ export function SettingsModal({
                   {autostartError}
                 </p>
               )}
+              <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+                <div>
+                  <p className="text-xs font-bold text-[var(--text-primary)]">
+                    Silent / Background-Only Tray Mode
+                  </p>
+                  <p className="text-[10px] text-[var(--text-muted)]">
+                    Start hidden in the system tray (no floating pill) while keeping MCP, Blackbox
+                    guardrails, and SWM sync active for your IDE.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={silentTrayBusy}
+                  checked={silentTrayEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setSilentTrayBusy(true);
+                    setAutostartError(null);
+                    void setTauriSilentTrayMode(next)
+                      .then((applied) => setSilentTrayEnabled(applied))
+                      .catch((err) =>
+                        setAutostartError(
+                          err instanceof Error ? err.message : 'Failed to update silent tray mode',
+                        ),
+                      )
+                      .finally(() => setSilentTrayBusy(false));
+                  }}
+                />
+              </label>
             </div>
           )}
 

@@ -1165,6 +1165,43 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     autostart::set_enabled(enabled)
 }
 
+const SILENT_TRAY_FILE: &str = "silent-tray";
+
+fn read_silent_tray_pref(app: &tauri::AppHandle) -> bool {
+    if std::env::args().any(|a| a == "--silent" || a == "--headless") {
+        return true;
+    }
+    if matches!(
+        std::env::var("DKG_MINI_SILENT_TRAY").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    ) {
+        return true;
+    }
+    let path = paths::data_dir(app).join(SILENT_TRAY_FILE);
+    matches!(
+        std::fs::read_to_string(path).ok().as_deref().map(str::trim),
+        Some("1" | "true")
+    )
+}
+
+#[tauri::command]
+fn get_silent_tray_mode(app: tauri::AppHandle) -> bool {
+    read_silent_tray_pref(&app)
+}
+
+#[tauri::command]
+fn set_silent_tray_mode(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let path = paths::data_dir(&app).join(SILENT_TRAY_FILE);
+    if enabled {
+        std::fs::write(&path, "1\n")
+            .map_err(|e| format!("Failed to save silent tray preference: {e}"))?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Failed to clear silent tray preference: {e}"))?;
+    }
+    Ok(enabled)
+}
+
 /// Exits the desktop application cleanly.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
@@ -1620,7 +1657,9 @@ pub fn run() {
             open_captures_folder,
             notify_user,
             get_autostart_enabled,
-            set_autostart_enabled
+            set_autostart_enabled,
+            get_silent_tray_mode,
+            set_silent_tray_mode
         ])
         .setup(move |app| {
             // One data dir for shell and daemon (migrates old locations once), then the daemon.
@@ -1676,6 +1715,14 @@ pub fn run() {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_else(|_| "pill".to_string());
+                // Silent / background-only tray mode (#240): keep daemon + MCP + sync running
+                // without showing the floating edge pill until the user clicks the tray or shortcut.
+                if read_silent_tray_pref(&handle) {
+                    if let Ok(mut mode_guard) = state.window_mode.lock() {
+                        *mode_guard = "hidden".to_string();
+                    }
+                    return;
+                }
                 if !should_apply_initial_window_placement(already_visible, &current_mode) {
                     return;
                 }

@@ -312,6 +312,23 @@ export async function setTauriAutostart(enabled: boolean): Promise<boolean> {
   return await invoke<boolean>('set_autostart_enabled', { enabled });
 }
 
+export async function getTauriSilentTrayMode(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('get_silent_tray_mode');
+  } catch (err) {
+    console.warn('[tauri] get_silent_tray_mode failed:', err);
+    return false;
+  }
+}
+
+export async function setTauriSilentTrayMode(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<boolean>('set_silent_tray_mode', { enabled });
+}
+
 export async function getTauriWindowAnchorState(): Promise<WindowAnchorState | null> {
   if (!isTauriRuntime()) return null;
   try {
