@@ -18,6 +18,7 @@ const platform = process.platform;
 const isWin = platform === 'win32';
 const isMac = platform === 'darwin';
 const IDENTIFIER = 'org.origintrail.dkgmini';
+const PRODUCT_NAMES = ['DKG Sidekick', 'DKG Mini'];
 const SIDECAR = isWin ? 'dkg-mini-daemon.exe' : 'dkg-mini-daemon';
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-smoke-'));
 
@@ -99,9 +100,12 @@ function install(artifact) {
   if (isWin) {
     run(artifact, ['/S'], { timeout: 180_000 });
     const roots = [
-      path.join(process.env.LOCALAPPDATA, 'DKG Mini'),
-      path.join(process.env.LOCALAPPDATA, 'Programs', 'DKG Mini'),
-      path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'DKG Mini'),
+      // Install dir follows tauri.conf.json productName ('DKG Sidekick' since the rebrand; 'DKG Mini' before).
+      ...PRODUCT_NAMES.flatMap((name) => [
+        path.join(process.env.LOCALAPPDATA, name),
+        path.join(process.env.LOCALAPPDATA, 'Programs', name),
+        path.join(process.env.ProgramFiles ?? 'C:\\Program Files', name),
+      ]),
     ];
     const dir = roots.find((d) => fs.existsSync(d));
     if (!dir) throw new Error(`install dir not found in ${roots.join(', ')}`);
@@ -352,7 +356,7 @@ for w in list where (w[kCGWindowOwnerPID as String] as? Int) == pid {
   };
   const byPid = ids(['--onlyvisible', '--pid', String(pid)]);
   if (byPid.length) return byPid.map((id) => `x11 window ${id}`);
-  return ids(['--onlyvisible', '--name', 'DKG Mini']).map((id) => `x11 window ${id} (by title)`);
+  return PRODUCT_NAMES.flatMap((name) => ids(['--onlyvisible', '--name', name])).map((id) => `x11 window ${id} (by title)`);
 }
 
 /** Why the daemon is not healthy: its log, and a direct run of the sidecar for 8 s. */

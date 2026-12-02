@@ -55,6 +55,7 @@ Configure your local sidecar daemon, OriginTrail DKG V10 node, ToS-safe MCP harn
 - **Guarded Agent Handoffs & MCP:**
   - Official one-click MCP registration for Claude Code, Cursor, OpenCode, and custom harnesses.
   - Receiver-controlled approval policies, command analysis, and optional **Umanitek Agent Blackbox** integration.
+  - **Layered protection, not an OS sandbox:** a command you approve runs with your user rights and can reach anything your account can, not only the working folder. See [Agent Handoff Protection](#agent-handoff-protection).
   - Zero-gas P2P messaging and session handoffs over OriginTrail DKG V10.
 - **Connect a Phone (PWA Pairing):** Generate a 6-digit pairing code in Settings to open DKG Sidekick on your Android or iOS phone over your local Wi-Fi — no app store or cloud relay required.
 - **Zero Telemetry:** No analytics, no crash reporting servers, no advertising IDs, and no tracking profiles. Everything stays on your device unless you explicitly sync to a DKG node or group.
@@ -93,6 +94,24 @@ Like [Axiom](https://opendkg.org/axiom/), **DKG Sidekick** is built within **Ope
 
 - **OriginTrail DKG V10 (`@origintrail-official/dkg`):** Powers personal Working Memory (`WM`), encrypted Shared Working Memory (`SWM`) team groups, zero-gas P2P messaging, and verifiable session handoffs — installable locally in one click via the bundled npm runtime.
 - **Umanitek Agent Blackbox (`umanitek/agent-blackbox`):** Provides pre-execution agent safety and guardrails alongside DKG Sidekick's built-in fast-path rules, inspecting commands, prompt injections, and group handoffs before an agent executes them.
+
+---
+
+## Agent Handoff Protection
+
+DKG Sidekick does **not** run agents in an OS sandbox. An agent that you allow to run a command runs it with your user rights. The protection is in layers, and each layer guarantees exactly this:
+
+| Layer | Guarantee |
+| :--- | :--- |
+| 1. Your approval decides | A handoff from another machine waits in `awaiting_approval` before anything runs, unless you marked that contact `trusted` **and** enabled auto-accept for it. The sender's `requireApproval` can only add an approval, never remove one. A remote item that claims to come from you is treated as `external`. Settings: `GET/PUT /api/handoffs/policy`. |
+| 2. Working folder you chose | The agent starts in an empty per-handoff scratch folder under the daemon data dir, or in one of your `workspaceRoots`. A sender's `repoPath` is used only if it resolves inside one of your roots. OpenCode is told to refuse paths outside that folder (`external_directory: deny`): it refuses literal outside paths, `cd ..` and symlinks before running. It does **not** catch a path that an approved command builds while it runs (for example a Python one-liner), so once you approve a command it can reach anything your user account can, until OS-level isolation (#201) exists. |
+| 3. Every shell, edit and web step asks you | Each OpenCode session gets permission rules: read-only tools run, everything else is `ask`. Each ask becomes a DKG Sidekick approval showing the exact command or file; *Approve* answers `once`, never `always`. Optional: `allowEditsWithoutAsking` for your own and trusted handoffs (shell and web still ask). |
+| 4. Command check (last line) | Each real command is parsed (quotes, `sh -c`, `cmd /c`, `powershell -enc`, `xargs`, Unicode tricks). Disk wipes, home/drive/system roots, shutdown and downloaded or decoded scripts piped into a shell are refused even if approved (`COMMAND_DENIED`). Other destructive commands are marked *Destructive* before you approve. Words and ordinary destructive commands in instructions never block a run; they add a start approval. Instructions that contain a refused command are blocked by Blackbox Guard. |
+| 5. Limits | `maxSteps` counts real tool calls, `stepTimeoutMs` bounds each step, three identical errors trip the circuit breaker. In each case the run ends (`failed`/`circuit_broken` with `endReason`) and OpenCode is told to abort. Output is capped: the run result keeps at most 64 KB (head and tail, with `…[output truncated, N bytes omitted]…`), an error 4 KB, one log line 4 KB and all log lines of a run 256 KB. The full result is stored once, in the run; the log keeps a 1 KB preview per step. |
+
+Runs are submitted to OpenCode once (`prompt_async`); completion is reported only when OpenCode says the session is idle, with its real output. An unreachable or unsupported OpenCode (2.x) fails the run (`endReason: executor_unavailable`). Each handoff has at most one active run (`409` on a second `/run`). After a daemon restart, unfinished runs end as `interrupted` (runs still waiting for their start approval stay approvable). Any unfinished run can be cancelled (`POST /api/handoffs/:runId/cancel`).
+
+Not covered yet: OS-level isolation (job objects/AppContainer, bubblewrap, macOS sandbox), commands OpenCode itself does not ask about, and earlier "always" approvals made directly in OpenCode for the same folder.
 
 ---
 
