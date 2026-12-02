@@ -217,7 +217,7 @@ export function AboutModal({
                       borderColor: `${modeTheme.accentHex}55`,
                     }}
                   >
-                    v1.2.0
+                    v1.2.1
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-[var(--text-muted)]">
