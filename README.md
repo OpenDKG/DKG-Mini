@@ -131,9 +131,9 @@ DKG Sidekick is a monorepo with four main layers:
 
 ### Where Data Lives
 
-- **Windows:** `%LOCALAPPDATA%\org.origintrail.dkgmini` (vault encryption key stored separately via Windows DPAPI in `%LOCALAPPDATA%\org.origintrail.dkgmini-keys`)
-- **macOS:** `~/Library/Application Support/org.origintrail.dkgmini` (vault key in Login Keychain)
-- **Linux:** `$XDG_DATA_HOME/org.origintrail.dkgmini` or `~/.local/share/org.origintrail.dkgmini` (vault key in freedesktop Secret Service)
+- **Windows:** `%LOCALAPPDATA%\org.opendkg.sidekick` (vault encryption key stored separately via Windows DPAPI in `%LOCALAPPDATA%\org.opendkg.sidekick-keys`; existing `org.origintrail.dkgmini` installs migrate automatically on first launch)
+- **macOS:** `~/Library/Application Support/org.opendkg.sidekick` (vault key in Login Keychain)
+- **Linux:** `$XDG_DATA_HOME/org.opendkg.sidekick` or `~/.local/share/org.opendkg.sidekick` (vault key in freedesktop Secret Service)
 
 ---
 

@@ -6,6 +6,7 @@
 // DKG_MINI_KEY_STORE=auto (default) | os (never fall back to a file) | file (headless servers, tests)
 // DKG_MINI_KEY_DIR overrides the key directory (default: outside the data directory, see below).
 
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DpapiBackend } from './dpapi.js';
@@ -34,10 +35,39 @@ export function defaultKeyDir(env: NodeJS.ProcessEnv = process.env, platform: No
   if (override) return path.resolve(override);
   const home = os.homedir();
   if (platform === 'win32') {
-    return path.win32.join(env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local'), 'org.origintrail.dkgmini-keys');
+    return path.win32.join(env.LOCALAPPDATA?.trim() || path.win32.join(home, 'AppData', 'Local'), 'org.opendkg.sidekick-keys');
   }
   if (platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'DKG Mini', 'keys');
   return path.posix.join(env.XDG_STATE_HOME?.trim() || path.posix.join(home, '.local', 'state'), 'dkg-mini', 'keys');
+}
+
+/**
+ * One-time migration from the pre-#234 Windows key folder (`org.origintrail.dkgmini-keys`)
+ * into `org.opendkg.sidekick-keys` without re-encrypting DPAPI blobs or fallback key files.
+ */
+export function migrateLegacyKeyDir(
+  targetKeyDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== 'win32' || env.DKG_MINI_KEY_DIR?.trim()) return;
+  const legacyDir = path.join(path.dirname(targetKeyDir), 'org.origintrail.dkgmini-keys');
+  if (legacyDir === targetKeyDir || !fs.existsSync(legacyDir)) return;
+  try {
+    const entries = fs.readdirSync(legacyDir);
+    if (entries.length === 0) return;
+    fs.mkdirSync(targetKeyDir, { recursive: true });
+    for (const name of entries) {
+      const src = path.join(legacyDir, name);
+      const dst = path.join(targetKeyDir, name);
+      if (fs.existsSync(dst)) continue;
+      const stat = fs.statSync(src);
+      if (!stat.isFile()) continue;
+      fs.copyFileSync(src, dst);
+    }
+  } catch {
+    // Non-fatal: never block startup if the legacy folder cannot be read.
+  }
 }
 
 export interface KeyBackendSet {
@@ -53,6 +83,9 @@ export function platformKeyBackends(
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const keyDir = options.keyDir ?? defaultKeyDir(env, platform);
+  if (!options.keyDir) {
+    migrateLegacyKeyDir(keyDir, env, platform);
+  }
   const osBackend: KeyBackend =
     platform === 'win32'
       ? new DpapiBackend({ keyDir, env })

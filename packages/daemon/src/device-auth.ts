@@ -104,9 +104,8 @@ export function connectionFilePathFor(dataDir: string, env: NodeJS.ProcessEnv = 
   return override ? path.resolve(override) : path.join(dataDir, CONNECTION_FILE);
 }
 
-/** OS app-local data dir the Tauri shell uses for identifier org.origintrail.dkgmini. */
-function appLocalDataDir(env: NodeJS.ProcessEnv): string {
-  const id = 'org.origintrail.dkgmini';
+/** OS app-local data dir the Tauri shell uses for a given bundle identifier. */
+function appLocalDataDir(env: NodeJS.ProcessEnv, id = 'org.opendkg.sidekick'): string {
   if (process.platform === 'win32') {
     return path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), id);
   }
@@ -122,7 +121,8 @@ export function connectionFileCandidates(env: NodeJS.ProcessEnv = process.env): 
   if (env.DKG_MINI_CONNECTION_FILE?.trim()) out.push(path.resolve(env.DKG_MINI_CONNECTION_FILE.trim()));
   if (env.DKG_MINI_DATA_DIR?.trim()) out.push(path.join(path.resolve(env.DKG_MINI_DATA_DIR.trim()), CONNECTION_FILE));
   out.push(path.join(os.homedir(), '.dkg-mini', CONNECTION_FILE));
-  out.push(path.join(appLocalDataDir(env), CONNECTION_FILE));
+  out.push(path.join(appLocalDataDir(env, 'org.opendkg.sidekick'), CONNECTION_FILE));
+  out.push(path.join(appLocalDataDir(env, 'org.origintrail.dkgmini'), CONNECTION_FILE));
   return Array.from(new Set(out));
 }
 

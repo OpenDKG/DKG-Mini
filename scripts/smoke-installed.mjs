@@ -17,7 +17,7 @@ const IDLE_S = Number(process.argv[3] ?? 60);
 const platform = process.platform;
 const isWin = platform === 'win32';
 const isMac = platform === 'darwin';
-const IDENTIFIER = 'org.origintrail.dkgmini';
+const IDENTIFIER = 'org.opendkg.sidekick';
 const PRODUCT_NAMES = ['DKG Sidekick', 'DKG Mini'];
 const SIDECAR = isWin ? 'dkg-mini-daemon.exe' : 'dkg-mini-daemon';
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-smoke-'));

@@ -15,7 +15,7 @@ import { VitePWA } from 'vite-plugin-pwa';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const repoEnv = { ...loadEnv('development', repoRoot, 'DKG_MINI_'), ...process.env };
 
-function appLocalDataConnectionFile(): string {
+function appLocalDataConnectionFile(id = 'org.opendkg.sidekick'): string {
   const home = os.homedir();
   const base =
     process.platform === 'win32'
@@ -23,14 +23,15 @@ function appLocalDataConnectionFile(): string {
       : process.platform === 'darwin'
         ? path.join(home, 'Library', 'Application Support')
         : process.env.XDG_DATA_HOME?.trim() || path.join(home, '.local', 'share');
-  return path.join(base, 'org.origintrail.dkgmini', 'connection.json');
+  return path.join(base, id, 'connection.json');
 }
 
 function connectionFileCandidates(): string[] {
   const out: string[] = [];
   if (repoEnv.DKG_MINI_CONNECTION_FILE) out.push(path.resolve(repoEnv.DKG_MINI_CONNECTION_FILE));
   if (repoEnv.DKG_MINI_DATA_DIR) out.push(path.join(path.resolve(repoEnv.DKG_MINI_DATA_DIR), 'connection.json'));
-  out.push(appLocalDataConnectionFile());
+  out.push(appLocalDataConnectionFile('org.opendkg.sidekick'));
+  out.push(appLocalDataConnectionFile('org.origintrail.dkgmini'));
   out.push(path.join(os.homedir(), '.dkg-mini', 'connection.json'));
   return out;
 }

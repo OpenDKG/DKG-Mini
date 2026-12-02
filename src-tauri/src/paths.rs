@@ -2,10 +2,11 @@
 //! One data directory for the shell and its daemon.
 //!
 //! Resolved once at startup: `DKG_MINI_DATA_DIR` if set (development), otherwise the OS
-//! app-local-data directory (`%LOCALAPPDATA%\org.origintrail.dkgmini`,
-//! `~/Library/Application Support/org.origintrail.dkgmini`,
-//! `$XDG_DATA_HOME/org.origintrail.dkgmini`). On first use, data from the old locations
-//! (`~/.dkg-mini`, and `H:\DKG-Mini-Runtime\data` on Windows) is moved or copied in once.
+//! app-local-data directory (`%LOCALAPPDATA%\org.opendkg.sidekick`,
+//! `~/Library/Application Support/org.opendkg.sidekick`,
+//! `$XDG_DATA_HOME/org.opendkg.sidekick`). On first use, data from the old locations
+//! (`org.origintrail.dkgmini`, `~/.dkg-mini`, and `H:\DKG-Mini-Runtime\data` on Windows)
+//! is moved or copied in once.
 //! Nothing is deleted, except the old plaintext vault key in a copied-from directory once
 //! its copy is verified (#20).
 
@@ -81,10 +82,18 @@ fn resolve(app: &tauri::AppHandle) -> PathBuf {
         Ok(dir) => dir,
         Err(err) => {
             eprintln!("[dkg-mini] no app-local-data dir ({err}); using the temp dir");
-            std::env::temp_dir().join("org.origintrail.dkgmini")
+            std::env::temp_dir().join("org.opendkg.sidekick")
         }
     };
-    let legacy = legacy_dirs(home_dir().as_deref());
+    let mut legacy = Vec::new();
+    // Pre-#234 identifier sibling (org.origintrail.dkgmini -> org.opendkg.sidekick), highest priority.
+    if let Some(parent) = target.parent() {
+        let prev = parent.join("org.origintrail.dkgmini");
+        if prev != target {
+            legacy.push(prev);
+        }
+    }
+    legacy.extend(legacy_dirs(home_dir().as_deref()));
     match migrate(&legacy, &target) {
         Ok(Migration::None) => {}
         Ok(m) => eprintln!("[dkg-mini] data migrated into {}: {m:?}", target.display()),

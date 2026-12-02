@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Cross-platform sign-in autostart support (#151):
+//! Cross-platform sign-in autostart support (#151, #234):
 //! - Windows: HKCU\Software\Microsoft\Windows\CurrentVersion\Run ("DKG Sidekick")
-//! - macOS:   ~/Library/LaunchAgents/org.origintrail.dkgmini.plist
+//! - macOS:   ~/Library/LaunchAgents/org.opendkg.sidekick.plist
 //! - Linux:   ~/.config/autostart/dkg-mini.desktop
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -24,7 +24,7 @@ fn render_macos_launch_agent(exe: &Path) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>org.origintrail.dkgmini</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{escaped}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>org.opendkg.sidekick</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{escaped}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
     )
 }
 
@@ -74,6 +74,17 @@ pub fn set_enabled(enabled: bool) -> Result<bool, String> {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        // Clean up any pre-rebrand "DKG Mini" Run key so it does not linger (#234).
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "DKG Mini",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         Ok(true)
     } else {
         let out = std::process::Command::new("reg")
@@ -89,6 +100,16 @@ pub fn set_enabled(enabled: bool) -> Result<bool, String> {
             .map_err(|e| format!("Failed to disable Windows autostart: {e}"))?;
         // Exit code 1 when the value is already absent is still disabled.
         let _ = out;
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "DKG Mini",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         Ok(false)
     }
 }
@@ -137,7 +158,17 @@ fn macos_plist_path() -> Result<std::path::PathBuf, String> {
     Ok(home
         .join("Library")
         .join("LaunchAgents")
-        .join("org.origintrail.dkgmini.plist"))
+        .join("org.opendkg.sidekick.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_legacy_plist_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("org.origintrail.dkgmini.plist")
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -157,11 +188,17 @@ pub fn set_enabled(enabled: bool) -> Result<bool, String> {
         }
         std::fs::write(&path, render_macos_launch_agent(&exe))
             .map_err(|e| format!("Failed to write LaunchAgent plist: {e}"))?;
+        if let Some(legacy) = macos_legacy_plist_path() {
+            let _ = std::fs::remove_file(legacy);
+        }
         Ok(true)
     } else {
         if path.exists() {
             std::fs::remove_file(&path)
                 .map_err(|e| format!("Failed to remove LaunchAgent plist: {e}"))?;
+        }
+        if let Some(legacy) = macos_legacy_plist_path() {
+            let _ = std::fs::remove_file(legacy);
         }
         Ok(false)
     }
@@ -195,7 +232,7 @@ mod tests {
         let content = render_macos_launch_agent(&PathBuf::from(
             "/Applications/DKG Mini.app/Contents/MacOS/dkg-mini",
         ));
-        assert!(content.contains("<string>org.origintrail.dkgmini</string>"));
+        assert!(content.contains("<string>org.opendkg.sidekick</string>"));
         assert!(content.contains("<string>/Applications/DKG Mini.app/Contents/MacOS/dkg-mini</string>"));
         assert!(content.contains("<key>RunAtLoad</key>"));
     }
