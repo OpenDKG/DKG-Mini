@@ -545,3 +545,270 @@ describe('managed DKG node auth token precedence over global DKG_HOME', () => {
     expect(abortedObserved).toBe(true);
   });
 });
+
+describe('shared local DKG node token discovery (#237)', () => {
+  it('falls back from dkg-node-home token (401) to a shared ecosystem node token once /api/status confirms a DKG node', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-shared-fallback-'));
+    const sharedHome = mkdtempSync(join(tmpdir(), 'dkg-axiom-home-'));
+    try {
+      const managedHome = join(dataDir, 'dkg-node-home');
+      mkdirSync(managedHome, { recursive: true });
+      writeFileSync(join(managedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(managedHome, 'auth.token'), 'sidekick-managed-token\n', 'utf8');
+
+      writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(sharedHome, 'auth.token'), '# header\naxiom-shared-token\n', 'utf8');
+
+      const store = new DaemonStore(dataDir);
+      store.setSetting('managedDkgNodeEnabled', 'true');
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        dkgApiUrl: 'http://127.0.0.1:9200',
+        dkgAuthToken: '',
+      };
+
+      const seenAuth: Array<string | null> = [];
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.endsWith('/api/info')) {
+          const auth = hdrs.get('authorization');
+          seenAuth.push(auth);
+          if (auth === 'Bearer axiom-shared-token') {
+            return new Response(
+              JSON.stringify({ peerId: '12D3KooWAxiomSharedPeer', version: '10.1.2' }),
+              { status: 200 },
+            );
+          }
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (url.endsWith('/api/status')) {
+          return new Response(
+            JSON.stringify({ peerId: '12D3KooWAxiomSharedPeer', version: '10.1.2' }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/context-graph/exists')) {
+          return new Response(JSON.stringify({ exists: true }), { status: 200 });
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({
+        store,
+        config,
+        broadcast: () => {},
+        fetchFn,
+        sharedNodeHomes: [sharedHome],
+      });
+      try {
+        const status = await bridge.checkStatus({ force: true });
+        expect(seenAuth).toEqual(['Bearer sidekick-managed-token', 'Bearer axiom-shared-token']);
+        expect(status.connected).toBe(true);
+        expect(status.healthState).toBe('running');
+        expect(status.peerId).toBe('12D3KooWAxiomSharedPeer');
+        expect(bridge.getNodeAuthForUrl('http://127.0.0.1:9200')).toBe('axiom-shared-token');
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+      rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('refuses to try shared home tokens when /api/status returns no peerId (not a DKG node)', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-shared-nonnode-'));
+    const sharedHome = mkdtempSync(join(tmpdir(), 'dkg-axiom-nonnode-'));
+    try {
+      const managedHome = join(dataDir, 'dkg-node-home');
+      mkdirSync(managedHome, { recursive: true });
+      writeFileSync(join(managedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(managedHome, 'auth.token'), 'sidekick-managed-token\n', 'utf8');
+
+      writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(sharedHome, 'auth.token'), 'axiom-shared-token\n', 'utf8');
+
+      const store = new DaemonStore(dataDir);
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        dkgApiUrl: 'http://127.0.0.1:9200',
+        dkgAuthToken: '',
+      };
+
+      const seenAuth: Array<string | null> = [];
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.endsWith('/api/info')) {
+          seenAuth.push(hdrs.get('authorization'));
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (url.endsWith('/api/status')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({
+        store,
+        config,
+        broadcast: () => {},
+        fetchFn,
+        sharedNodeHomes: [sharedHome],
+      });
+      try {
+        const status = await bridge.checkStatus({ force: true });
+        expect(seenAuth).toEqual(['Bearer sidekick-managed-token']);
+        expect(status.connected).toBe(false);
+        expect(status.lastError).toMatch(/not a DKG node/i);
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+      rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('refuses to try shared home tokens when dkgNodePin is pinned to a different peerId', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-shared-pin-'));
+    const sharedHome = mkdtempSync(join(tmpdir(), 'dkg-axiom-pin-'));
+    try {
+      const managedHome = join(dataDir, 'dkg-node-home');
+      mkdirSync(managedHome, { recursive: true });
+      writeFileSync(join(managedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(managedHome, 'auth.token'), 'sidekick-managed-token\n', 'utf8');
+
+      writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(sharedHome, 'auth.token'), 'axiom-shared-token\n', 'utf8');
+
+      const store = new DaemonStore(dataDir);
+      store.setSetting(
+        'dkgNodePin',
+        JSON.stringify({ baseUrl: 'http://127.0.0.1:9200', peerId: '12D3KooWOriginalPinnedPeer' }),
+      );
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        dkgApiUrl: 'http://127.0.0.1:9200',
+        dkgAuthToken: '',
+      };
+
+      const seenAuth: Array<string | null> = [];
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.endsWith('/api/info')) {
+          seenAuth.push(hdrs.get('authorization'));
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (url.endsWith('/api/status')) {
+          return new Response(
+            JSON.stringify({ peerId: '12D3KooWDifferentImpostorPeer', version: '10.1.2' }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({
+        store,
+        config,
+        broadcast: () => {},
+        fetchFn,
+        sharedNodeHomes: [sharedHome],
+      });
+      try {
+        const status = await bridge.checkStatus({ force: true });
+        expect(seenAuth).toEqual(['Bearer sidekick-managed-token']);
+        expect(status.connected).toBe(false);
+        expect(status.lastError).toMatch(/DKG node identity changed/);
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+      rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('does not override an explicit DKG_AUTH_TOKEN configured for the URL', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dkg-shared-explicit-'));
+    const sharedHome = mkdtempSync(join(tmpdir(), 'dkg-axiom-explicit-'));
+    try {
+      writeFileSync(join(sharedHome, 'config.json'), JSON.stringify({ apiPort: 9200 }), 'utf8');
+      writeFileSync(join(sharedHome, 'auth.token'), 'axiom-shared-token\n', 'utf8');
+
+      const store = new DaemonStore(dataDir);
+      const config = {
+        ...loadConfig({ DKG_MINI_DATA_DIR: dataDir }),
+        dataDir,
+        dkgApiUrl: 'http://127.0.0.1:9200',
+        dkgAuthToken: 'explicit-wrong-token',
+      };
+
+      const seenAuth: Array<string | null> = [];
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.endsWith('/api/info')) {
+          seenAuth.push(hdrs.get('authorization'));
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (url.endsWith('/api/status')) {
+          return new Response(
+            JSON.stringify({ peerId: '12D3KooWAxiomSharedPeer', version: '10.1.2' }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/api/context-graph/exists')) {
+          return new Response(JSON.stringify({ exists: true }), { status: 200 });
+        }
+        return new Response('Not found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bridge = new DkgBridge({
+        store,
+        config,
+        broadcast: () => {},
+        fetchFn,
+        sharedNodeHomes: [sharedHome],
+      });
+      try {
+        const status = await bridge.checkStatus({ force: true });
+        expect(seenAuth).toEqual(['Bearer explicit-wrong-token']);
+        expect(status.connected).toBe(false);
+        expect(status.healthState).toBe('degraded');
+        expect(status.lastError).toMatch(/rejected the API token/);
+      } finally {
+        bridge.stopPolling();
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // ignore transient Windows SQLite WAL handle delay in temp cleanup
+      }
+      rmSync(sharedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});

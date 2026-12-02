@@ -237,10 +237,7 @@ export function getDefaultDaemonUrl(): string {
   if (typeof window === 'undefined') return 'http://127.0.0.1:43110';
   const saved = window.localStorage.getItem(DAEMON_URL_KEY);
   if (saved !== null) return saved;
-  if (
-    isTauriRuntime() &&
-    (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
-  ) {
+  if (isTauriAppOrigin()) {
     return 'http://127.0.0.1:43110';
   }
   return '';
@@ -309,10 +306,11 @@ let shellConnectionListening = false;
 let pairingExchange: Promise<string> | null = null;
 
 function isTauriAppOrigin(): boolean {
-  return (
-    isTauriRuntime() &&
-    (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
-  );
+  if (!isTauriRuntime()) return false;
+  const { protocol, hostname } = window.location;
+  if (protocol === 'tauri:' || hostname === 'tauri.localhost') return true;
+  // `pnpm dev:tauri` serves the webview from Vite's loopback devUrl (http://localhost:5173).
+  return protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1');
 }
 
 /**

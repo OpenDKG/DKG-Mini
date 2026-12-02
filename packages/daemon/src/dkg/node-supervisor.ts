@@ -43,6 +43,8 @@ export interface DkgNodeSupervisorOptions {
   entrypointPath?: string;
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
   onReady?: () => void;
+  /** Checks whether an external/shared local DKG node is already running and authorized. */
+  checkExternalNode?: () => Promise<{ available: boolean; url?: string; version?: string }>;
 }
 
 export interface InstallAndStartOptions {
@@ -91,6 +93,7 @@ export class DkgNodeSupervisor {
   private readonly entrypoint: string;
   private readonly logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
   private readonly onReady?: () => void;
+  private readonly checkExternalNode?: () => Promise<{ available: boolean; url?: string; version?: string }>;
 
   private state: ManagedDkgNodeState = 'not_installed';
   private phase: string | undefined;
@@ -132,6 +135,7 @@ export class DkgNodeSupervisor {
     this.entrypoint = options.entrypointPath ?? this.defaultEntrypoint();
     this.logger = options.logger;
     this.onReady = options.onReady;
+    this.checkExternalNode = options.checkExternalNode;
   }
 
   private defaultEntrypoint(): string {
@@ -394,6 +398,12 @@ export class DkgNodeSupervisor {
       this.logger?.info(`Verified managed DKG node tarball ${tarball} (sha256 ${actual})`);
     }
 
+    if (!tarball && !expected && (await this.adoptExistingNodeIfAvailable())) {
+      await this.store.setSetting(ENABLED_SETTING, 'true');
+      this.enabledCached = true;
+      return;
+    }
+
     this.state = 'installing';
     this.phase = 'installing';
     this.progressPct = 0;
@@ -654,6 +664,33 @@ export class DkgNodeSupervisor {
     return this.launchInFlight;
   }
 
+  private async adoptExistingNodeIfAvailable(): Promise<boolean> {
+    if (!this.checkExternalNode) return false;
+    let existing: { available: boolean; url?: string; version?: string };
+    try {
+      existing = await this.checkExternalNode();
+    } catch {
+      return false;
+    }
+    if (!existing?.available) return false;
+    this.clearLateReadyTimer();
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+    this.state = 'running';
+    this.phase = undefined;
+    this.progressPct = undefined;
+    this.pid = undefined;
+    this.resolvedApiUrl = existing.url ?? this.resolveApiUrl();
+    if (existing.version) this.version = existing.version;
+    this.lastError = undefined;
+    this.touch();
+    this.logger?.info(`Reusing existing local DKG node at ${this.resolvedApiUrl}`);
+    this.onReady?.();
+    return true;
+  }
+
   private async doLaunchAndProbe(): Promise<boolean> {
     this.clearLateReadyTimer();
     if (this.restartTimer) {
@@ -661,6 +698,9 @@ export class DkgNodeSupervisor {
       this.restartTimer = undefined;
     }
     this.intentionalStop = false;
+    if (await this.adoptExistingNodeIfAvailable()) {
+      return true;
+    }
     this.state = 'starting';
     this.phase = 'starting';
     this.progressPct = undefined;
@@ -880,13 +920,24 @@ export class DkgNodeSupervisor {
     }
     let enabled = await this.getEnabled();
     if (!enabled) {
-      if (options.forceEnable && fs.existsSync(this.entrypoint)) {
+      if (options.forceEnable) {
+        if (await this.adoptExistingNodeIfAvailable()) {
+          await this.store.setSetting(ENABLED_SETTING, 'true');
+          this.enabledCached = true;
+          return true;
+        }
+        if (!fs.existsSync(this.entrypoint)) {
+          return false;
+        }
         await this.store.setSetting(ENABLED_SETTING, 'true');
         this.enabledCached = true;
         enabled = true;
       } else {
         return false;
       }
+    }
+    if (!this.child && (await this.adoptExistingNodeIfAvailable())) {
+      return true;
     }
     if (!fs.existsSync(this.entrypoint)) {
       try {

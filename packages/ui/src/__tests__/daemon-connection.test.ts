@@ -263,8 +263,32 @@ describe('shouldUseShellConnection', () => {
     expect(api.shouldUseShellConnection('https://remote.example.com', '')).toBe(false);
   });
 
+  it.each(['localhost', '127.0.0.1'])(
+    'uses the shell connection on Tauri dev loopback origin http://%s',
+    async (host) => {
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      setLocation('http:', host);
+
+      expect(api.shouldUseShellConnection(null, '')).toBe(true);
+      expect(api.getDefaultDaemonUrl()).toBe('http://127.0.0.1:43110');
+
+      const fetchMock = createFetchMock([
+        { ok: true, status: 200, json: async () => ({ items: [] }) },
+      ]);
+      vi.stubGlobal('fetch', fetchMock);
+
+      await api.apiFetch('/api/items');
+
+      expect(invokeMock).toHaveBeenCalledWith('daemon_connection');
+      const { url, init } = fetchCall(fetchMock, 0);
+      expect(url).toBe(`${SHELL_URL}/api/items`);
+      expect(headerOf(init, 'Authorization')).toBe(`Bearer ${SHELL_TOKEN}`);
+    },
+  );
+
   it('is false outside the Tauri desktop app', () => {
     disableTauriOrigin();
     expect(api.shouldUseShellConnection(null, '')).toBe(false);
+    expect(api.getDefaultDaemonUrl()).toBe('');
   });
 });
