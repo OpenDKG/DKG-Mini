@@ -108,6 +108,7 @@ import {
   quitTauriApp,
   setTauriDockSide,
   setTauriPillSize,
+  setTauriUiScale,
   setTauriWindowMode,
   snapTauriAfterDrag,
   startTauriWindowDrag,
@@ -122,6 +123,7 @@ import {
   SPRING_COZY,
   TAB_ENTER,
   TAB_EXIT,
+  UI_SCALE_FACTORS,
 } from './lib/theme';
 import { UiCustomizationContext } from './lib/customizationContext';
 import {
@@ -256,6 +258,12 @@ export function App() {
     return saved === 'left' ? 'left' : 'right';
   });
   const [customization, setCustomization] = useState<UiCustomization>(() => loadUiCustomization());
+
+  useEffect(() => {
+    const scaleKey = customization.uiScale ?? 'comfortable';
+    document.documentElement.dataset.uiScale = scaleKey;
+    void setTauriUiScale(UI_SCALE_FACTORS[scaleKey] ?? 1.12);
+  }, [customization.uiScale]);
   const [muted, setMuted] = useState<boolean>(() => isSoundMuted());
 
   const [activeMode, setActiveMode] = useState<WorkspaceMode>('note');

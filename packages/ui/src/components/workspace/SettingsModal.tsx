@@ -806,6 +806,42 @@ export function SettingsModal({
               </button>
             </div>
 
+            {/* Interface Scale (1080p / 1440p / 4K readability) */}
+            <div className="mt-2.5">
+              <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">
+                Interface Size (Display Scaling)
+              </span>
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'compact', label: 'Compact', sub: '100%' },
+                    { id: 'comfortable', label: 'Comfortable', sub: '112%' },
+                    { id: 'large', label: 'Large', sub: '125%' },
+                  ] as const
+                ).map((opt) => {
+                  const active = (customization.uiScale ?? 'comfortable') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateCustomization({ ...customization, uiScale: opt.id })
+                      }
+                      className="flex cursor-pointer flex-col items-center gap-0.5 rounded-xl px-2 py-2 text-[11px] font-semibold transition"
+                      style={{
+                        background: active ? modeTheme.softTintRgba : 'var(--surface-input)',
+                        border: `1px solid ${active ? modeTheme.accentHex : 'var(--border-subtle)'}`,
+                        color: active ? modeTheme.accentHex : 'var(--text-secondary)',
+                      }}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="font-mono-axiom text-[9.5px] opacity-75">{opt.sub}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* 4 Icon Shapes */}
             <div className="mt-2.5">
               <span className="font-mono-axiom text-[10px] text-[var(--text-muted)]">

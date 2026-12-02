@@ -60,10 +60,20 @@ export const ACCENT_PRESETS = [
   '#fb7185', // Crimson Pink
 ] as const;
 
+export const UI_SCALES = ['compact', 'comfortable', 'large'] as const;
+export type UiScaleOption = (typeof UI_SCALES)[number];
+
+export const UI_SCALE_FACTORS: Record<UiScaleOption, number> = {
+  compact: 1.0,
+  comfortable: 1.12,
+  large: 1.25,
+};
+
 export const UI_CUSTOMIZATION_KEY = 'dkg-mini-ui-customization-v2';
 
 export const DEFAULT_UI_CUSTOMIZATION: UiCustomization = {
   iconShape: 'squircle',
+  uiScale: 'comfortable',
   customModeAccents: {},
   globalAccentOverride: undefined,
   hoverExpandEnabled: true,
@@ -83,10 +93,15 @@ export function loadUiCustomization(): UiCustomization {
       parsed.iconShape && ICON_SHAPES.includes(parsed.iconShape)
         ? parsed.iconShape
         : DEFAULT_UI_CUSTOMIZATION.iconShape;
+    const uiScale =
+      parsed.uiScale && UI_SCALES.includes(parsed.uiScale)
+        ? parsed.uiScale
+        : DEFAULT_UI_CUSTOMIZATION.uiScale;
     return {
       ...DEFAULT_UI_CUSTOMIZATION,
       ...parsed,
       iconShape,
+      uiScale,
       customModeAccents: parsed.customModeAccents ?? {},
     };
   } catch {

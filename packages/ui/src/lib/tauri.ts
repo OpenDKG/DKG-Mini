@@ -329,6 +329,16 @@ export async function setTauriSilentTrayMode(enabled: boolean): Promise<boolean>
   return await invoke<boolean>('set_silent_tray_mode', { enabled });
 }
 
+export async function setTauriUiScale(scale: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_ui_scale', { scale });
+  } catch (err) {
+    console.warn('[tauri] set_ui_scale failed:', err);
+  }
+}
+
 export async function getTauriWindowAnchorState(): Promise<WindowAnchorState | null> {
   if (!isTauriRuntime()) return null;
   try {

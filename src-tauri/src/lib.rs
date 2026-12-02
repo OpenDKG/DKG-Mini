@@ -26,6 +26,7 @@ const MICRO_WIDTH: f64 = 44.0;
 const MICRO_HEIGHT: f64 = 44.0;
 const EXPANDED_WIDTH: f64 = 496.0;
 const EXPANDED_HEIGHT: f64 = 696.0;
+const DEFAULT_UI_SCALE: f64 = 1.12;
 const EDGE_MARGIN_LOGICAL: f64 = 8.0;
 const EXPANDED_SNAP_THRESHOLD_LOGICAL: f64 = 160.0;
 
@@ -91,6 +92,7 @@ struct AppState {
     custom_pos: Mutex<Option<(i32, i32)>>,
     monitor: Mutex<Option<String>>,
     pill_size: Mutex<(f64, f64)>,
+    ui_scale: Mutex<f64>,
     pre_overlay_mode: Mutex<String>,
     /// Wakes the one long-lived worker that snaps after a user drag (#68).
     moved_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -107,6 +109,7 @@ impl Default for AppState {
             custom_pos: Mutex::new(None),
             monitor: Mutex::new(None),
             pill_size: Mutex::new((PILL_WIDTH, PILL_HEIGHT)),
+            ui_scale: Mutex::new(DEFAULT_UI_SCALE),
             pre_overlay_mode: Mutex::new("pill".to_string()),
             moved_tx: Mutex::new(None),
             last_programmatic_move_ms: AtomicU64::new(0),
@@ -425,7 +428,26 @@ fn apply_window_geometry(
         return Ok(());
     }
 
-    let (target_w, target_h) = mode_logical_size(mode, pill_size);
+    let (mut target_w, mut target_h) = mode_logical_size(mode, pill_size);
+    let free_pos = if snapped { None } else { custom_pos };
+    let target_monitor = placement_monitor(window, free_pos, state)?;
+
+    if mode == "expanded" {
+        let ui_scale = state
+            .and_then(|s| s.ui_scale.lock().ok().map(|g| *g))
+            .unwrap_or(DEFAULT_UI_SCALE)
+            .clamp(0.9, 1.35);
+        target_w = (EXPANDED_WIDTH * ui_scale).round();
+        target_h = (EXPANDED_HEIGHT * ui_scale).round();
+        if let Some(monitor) = target_monitor.as_ref() {
+            let scale = monitor.scale_factor().max(0.5);
+            let wa = monitor.work_area();
+            let max_w = ((wa.size.width as f64 / scale) * 0.90).floor().max(420.0);
+            let max_h = ((wa.size.height as f64 / scale) * 0.90).floor().max(520.0);
+            target_w = target_w.min(max_w);
+            target_h = target_h.min(max_h);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -450,8 +472,7 @@ fn apply_window_geometry(
         let _ = window.set_resizable(false);
     }
 
-    let free_pos = if snapped { None } else { custom_pos };
-    if let Some(monitor) = placement_monitor(window, free_pos, state)? {
+    if let Some(monitor) = target_monitor {
         let scale = monitor.scale_factor();
         let phys_w = (target_w * scale).round() as i32;
         let phys_h = (target_h * scale).round() as i32;
@@ -1202,6 +1223,54 @@ fn set_silent_tray_mode(app: tauri::AppHandle, enabled: bool) -> Result<bool, St
     Ok(enabled)
 }
 
+#[tauri::command]
+fn set_ui_scale(app: tauri::AppHandle, scale: f64) -> Result<(), String> {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.9, 1.35)
+    } else {
+        DEFAULT_UI_SCALE
+    };
+    let state = app.state::<AppState>();
+    if let Ok(mut g) = state.ui_scale.lock() {
+        *g = clamped;
+    }
+    let current_mode = state
+        .window_mode
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "pill".to_string());
+    if current_mode == "expanded" {
+        if let Some(window) = app.get_webview_window("main") {
+            let dock_side = state
+                .dock_side
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "right".to_string());
+            let snapped = state.snapped.lock().map(|g| *g).unwrap_or(true);
+            let anchor_y_ratio = state.anchor_y_ratio.lock().map(|g| *g).unwrap_or(0.5);
+            let custom_pos = state.custom_pos.lock().map(|g| *g).unwrap_or(None);
+            let pill_size = state
+                .pill_size
+                .lock()
+                .map(|g| *g)
+                .unwrap_or((PILL_WIDTH, PILL_HEIGHT));
+            let _ = apply_window_geometry(
+                &window,
+                &current_mode,
+                DockPlacement {
+                    side: &dock_side,
+                    snapped,
+                    anchor_y_ratio,
+                    custom_pos,
+                },
+                pill_size,
+                Some(&state),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Exits the desktop application cleanly.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
@@ -1659,7 +1728,8 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             get_silent_tray_mode,
-            set_silent_tray_mode
+            set_silent_tray_mode,
+            set_ui_scale
         ])
         .setup(move |app| {
             // One data dir for shell and daemon (migrates old locations once), then the daemon.

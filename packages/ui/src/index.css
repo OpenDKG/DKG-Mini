@@ -74,6 +74,48 @@ select:focus-visible,
   }
 }
 
+/*
+ * User-selectable UI scale for readability across 1080p, 1440p, and 4K displays.
+ * Adjusts root rem size + lifts tiny sub-11px labels so buttons and text stay crisp and comfortable.
+ */
+html[data-ui-scale='compact'] {
+  font-size: 16px;
+}
+
+html[data-ui-scale='comfortable'] {
+  font-size: 17.5px;
+}
+
+html[data-ui-scale='large'] {
+  font-size: 19.5px;
+}
+
+html[data-ui-scale='comfortable'] .text-\[9px\],
+html[data-ui-scale='comfortable'] .text-\[9\.5px\] {
+  font-size: 11px;
+}
+
+html[data-ui-scale='comfortable'] .text-\[10px\] {
+  font-size: 11.5px;
+}
+
+html[data-ui-scale='comfortable'] .text-\[11px\] {
+  font-size: 12.5px;
+}
+
+html[data-ui-scale='large'] .text-\[9px\],
+html[data-ui-scale='large'] .text-\[9\.5px\] {
+  font-size: 12px;
+}
+
+html[data-ui-scale='large'] .text-\[10px\] {
+  font-size: 12.5px;
+}
+
+html[data-ui-scale='large'] .text-\[11px\] {
+  font-size: 13.5px;
+}
+
 .select-none-chrome,
 button {
   user-select: none;

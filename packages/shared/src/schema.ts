@@ -180,8 +180,12 @@ export const ClipboardEntrySchema = z.object({
 });
 export type ClipboardEntry = z.infer<typeof ClipboardEntrySchema>;
 
+export const UiScaleSchema = z.enum(['compact', 'comfortable', 'large']);
+export type UiScale = z.infer<typeof UiScaleSchema>;
+
 export const UiCustomizationSchema = z.object({
   iconShape: IconShapeSchema.default('squircle'),
+  uiScale: UiScaleSchema.default('comfortable'),
   customModeAccents: z.partialRecord(WorkspaceModeSchema, z.string()).optional(),
   globalAccentOverride: z.string().optional(),
   hoverExpandEnabled: z.boolean().default(true),
