@@ -12,6 +12,8 @@ import {
 export type HarnessId =
   | 'claude-code'
   | 'opencode'
+  | 'openchamber'
+  | 'openbot'
   | 'cursor'
   | 'windsurf'
   | 'codex'
@@ -142,6 +144,20 @@ function harnessPolicySpec(id: HarnessId): HarnessConfigSpec {
         topKey: 'mcp',
         tosPolicy: 'official-mcp-auto',
         tosNote: 'ToS-safe: writes official user MCP config (~/.config/opencode/opencode.json).',
+        canAutoConnect: true,
+      };
+    case 'openchamber':
+      return {
+        topKey: 'mcp',
+        tosPolicy: 'official-mcp-auto',
+        tosNote: 'ToS-safe: writes official OpenChamber / OpenCode MCP config (~/.config/opencode/opencode.json).',
+        canAutoConnect: true,
+      };
+    case 'openbot':
+      return {
+        topKey: 'mcpServers',
+        tosPolicy: 'official-mcp-auto',
+        tosNote: 'ToS-safe: writes official OpenBot MCP config (~/.openbot/mcp.json) for orchestrated local agents.',
         canAutoConnect: true,
       };
     case 'claude-code':
@@ -497,6 +513,54 @@ export async function detectHarnesses(
         2,
       ),
       notes: 'Place in workspace .vscode/mcp.json for VS Code Copilot MCP.',
+    }),
+    checkHarness({
+      id: 'openchamber',
+      name: 'OpenChamber',
+      commands: ['openchamber'],
+      dirs: [path.join(home, '.config', 'openchamber'), path.join(home, '.openchamber')],
+      running: opencodeRunning,
+      httpSource: opencodeRunning ? effectiveOpencodeBase : undefined,
+      configPath: path.join(home, '.config', 'opencode', 'opencode.json'),
+      mcpSupported: true,
+      mcpTransport: 'http',
+      mcpSnippet: JSON.stringify(
+        {
+          mcp: {
+            'dkg-mini': {
+              type: 'remote',
+              url: mcpHttpUrl,
+              headers: mcpHttpHeaders,
+              enabled: true,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      notes: 'OpenChamber IDE shares ~/.config/opencode/opencode.json; 1-click connect exposes unified OpenDKG + DKG-Wiki MCP tools.',
+    }),
+    checkHarness({
+      id: 'openbot',
+      name: 'OpenBot (Nightly Labs)',
+      commands: ['openbot'],
+      dirs: [path.join(home, '.openbot'), path.join(home, '.config', 'openbot')],
+      configPath: path.join(home, '.openbot', 'mcp.json'),
+      mcpSupported: true,
+      mcpTransport: 'http',
+      mcpSnippet: JSON.stringify(
+        {
+          mcpServers: {
+            'dkg-mini': {
+              url: mcpHttpUrl,
+              headers: mcpHttpHeaders,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      notes: 'Registers unified OpenDKG MCP in ~/.openbot/mcp.json so OpenBot-orchestrated CLI/ACP agents share team memory and guardrails.',
     }),
     checkHarness({
       id: 'ollama',

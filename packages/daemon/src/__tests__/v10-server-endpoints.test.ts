@@ -249,7 +249,7 @@ describe('v1.0 daemon HTTP & WS server endpoints', () => {
     };
     expect(harnessesJson.mcpHttpUrl).toBe(`${baseUrl}/mcp`);
     expect(harnessesJson.mcpStdioCommand).toBe('dkg-mini-mcp');
-    expect(harnessesJson.harnesses).toHaveLength(9);
+    expect(harnessesJson.harnesses).toHaveLength(11);
     expect(harnessesJson.harnesses.find((h) => h.id === 'opencode')?.running).toBe(true);
     expect(harnessesJson.harnesses.find((h) => h.id === 'ollama')?.running).toBe(true);
     expect(harnessesJson.apiKeyProviders.length).toBeGreaterThanOrEqual(6);

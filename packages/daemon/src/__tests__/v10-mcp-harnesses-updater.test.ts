@@ -459,6 +459,8 @@ describe('v1.0 AI coding harness auto-detector', () => {
       'antigravity',
       'gemini-cli',
       'vscode-copilot',
+      'openchamber',
+      'openbot',
       'ollama',
     ]);
 
