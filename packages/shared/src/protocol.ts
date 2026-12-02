@@ -645,6 +645,12 @@ export const DkgStatusSchema = z.object({
   undecryptableCount: z.number().int().min(0).optional(),
   /** Count of legacy v1 packets rejected without decryption. */
   rejectedLegacyCount: z.number().int().min(0).optional(),
+  /** Whether the local DKG node's on-chain async publisher is enabled and ready (#238). */
+  asyncPublisherAvailable: z.boolean().optional(),
+  /** Machine reason when `asyncPublisherAvailable === false` (e.g. `publisher_disabled`). */
+  asyncPublisherReason: z.string().optional(),
+  /** Optional operational wallet address reported by the local DKG node for funding guidance. */
+  operationalWalletAddress: z.string().optional(),
   checkedAt: z.string(),
 });
 export type DkgStatus = z.infer<typeof DkgStatusSchema>;

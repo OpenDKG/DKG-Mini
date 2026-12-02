@@ -1423,6 +1423,26 @@ export function SettingsModal({
               {dkgStatus?.peerId && (
                 <p className="truncate">Peer ID: {dkgStatus.peerId}</p>
               )}
+              {dkgStatus?.asyncPublisherAvailable === false && (
+                <div
+                  data-testid="dkg-async-publisher-hint"
+                  className="mt-1 rounded-lg border border-amber-400/25 bg-amber-500/10 p-2 text-[9.5px] leading-relaxed text-amber-100/90"
+                >
+                  <p className="font-semibold text-amber-200">
+                    On-chain VM anchoring disabled ({dkgStatus.asyncPublisherReason ?? 'publisher_disabled'})
+                  </p>
+                  <p className="mt-0.5 text-amber-100/80">
+                    Zero-gas Working Memory (WM) and encrypted team SWM work without funding. For
+                    on-chain VM anchoring, fund the node wallet on Base Sepolia (<code>base:84532</code>)
+                    with gas ETH + testnet TRAC and run <code>dkg publisher enable</code>.
+                  </p>
+                  {dkgStatus.operationalWalletAddress && (
+                    <p className="mt-0.5 truncate font-mono text-[9px] text-amber-200/90">
+                      Wallet: {dkgStatus.operationalWalletAddress}
+                    </p>
+                  )}
+                </div>
+              )}
               {dkgStatus?.lastError && (
                 <p className="text-amber-300">Last error: {dkgStatus.lastError}</p>
               )}

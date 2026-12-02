@@ -188,6 +188,9 @@ interface ProbeResult {
   isDkgNode: boolean;
   peerId?: string;
   version?: string;
+  asyncPublisherAvailable?: boolean;
+  asyncPublisherReason?: string;
+  operationalWalletAddress?: string;
   error?: string;
 }
 
@@ -540,6 +543,13 @@ export class DkgBridge {
         ? { undecryptableCount: this.undecryptablePacketIds.size }
         : {}),
       ...(this.rejectedLegacyCount > 0 ? { rejectedLegacyCount: this.rejectedLegacyCount } : {}),
+      ...(typeof probe.asyncPublisherAvailable === 'boolean'
+        ? { asyncPublisherAvailable: probe.asyncPublisherAvailable }
+        : {}),
+      ...(probe.asyncPublisherReason ? { asyncPublisherReason: probe.asyncPublisherReason } : {}),
+      ...(probe.operationalWalletAddress
+        ? { operationalWalletAddress: probe.operationalWalletAddress }
+        : {}),
       healthState,
       summary,
       checkedAt,
@@ -604,6 +614,13 @@ export class DkgBridge {
               isDkgNode: true,
               peerId,
               ...(typeof retryBody?.version === 'string' ? { version: retryBody.version } : {}),
+              ...(typeof pub?.asyncPublisherAvailable === 'boolean'
+                ? { asyncPublisherAvailable: pub.asyncPublisherAvailable }
+                : {}),
+              ...(pub?.asyncPublisherReason ? { asyncPublisherReason: pub.asyncPublisherReason } : {}),
+              ...(pub?.operationalWalletAddress
+                ? { operationalWalletAddress: pub.operationalWalletAddress }
+                : {}),
             };
           } catch {
             break;
@@ -641,16 +658,70 @@ export class DkgBridge {
       };
     }
     if (!pinned) this.pinPeerId(peerId);
+    const infoPublisher = this.extractPublisherStatus(body);
+    const statusPublisher =
+      typeof infoPublisher.asyncPublisherAvailable === 'boolean'
+        ? infoPublisher
+        : await this.publicIdentity(baseUrl);
     return {
       reachable: true,
       authorized: true,
       isDkgNode: true,
       peerId,
       ...(typeof body?.version === 'string' ? { version: body.version } : {}),
+      ...(typeof statusPublisher?.asyncPublisherAvailable === 'boolean'
+        ? { asyncPublisherAvailable: statusPublisher.asyncPublisherAvailable }
+        : {}),
+      ...(statusPublisher?.asyncPublisherReason
+        ? { asyncPublisherReason: statusPublisher.asyncPublisherReason }
+        : {}),
+      ...(statusPublisher?.operationalWalletAddress
+        ? { operationalWalletAddress: statusPublisher.operationalWalletAddress }
+        : {}),
     };
   }
 
-  private async publicIdentity(baseUrl: string): Promise<{ peerId?: string; version?: string } | undefined> {
+  private extractPublisherStatus(body: Record<string, unknown> | undefined): {
+    asyncPublisherAvailable?: boolean;
+    asyncPublisherReason?: string;
+    operationalWalletAddress?: string;
+  } {
+    if (!body || typeof body !== 'object') return {};
+    const asyncPub =
+      body.asyncPublisher && typeof body.asyncPublisher === 'object'
+        ? (body.asyncPublisher as Record<string, unknown>)
+        : undefined;
+    const wallet =
+      body.wallet && typeof body.wallet === 'object'
+        ? (body.wallet as Record<string, unknown>)
+        : undefined;
+    const rawAddr =
+      (typeof body.operationalWalletAddress === 'string' && body.operationalWalletAddress) ||
+      (typeof body.operationalWallet === 'string' && body.operationalWallet) ||
+      (typeof wallet?.operational === 'string' && wallet.operational) ||
+      (typeof wallet?.address === 'string' && wallet.address) ||
+      undefined;
+    return {
+      ...(typeof asyncPub?.available === 'boolean'
+        ? { asyncPublisherAvailable: asyncPub.available }
+        : {}),
+      ...(typeof asyncPub?.reason === 'string' && asyncPub.reason.trim()
+        ? { asyncPublisherReason: asyncPub.reason.trim() }
+        : {}),
+      ...(rawAddr && rawAddr.trim() ? { operationalWalletAddress: rawAddr.trim() } : {}),
+    };
+  }
+
+  private async publicIdentity(baseUrl: string): Promise<
+    | {
+        peerId?: string;
+        version?: string;
+        asyncPublisherAvailable?: boolean;
+        asyncPublisherReason?: string;
+        operationalWalletAddress?: string;
+      }
+    | undefined
+  > {
     try {
       const res = await this.requestUrl(baseUrl, '/api/status', { method: 'GET' }, PROBE_TIMEOUT_MS, {
         withToken: false,
@@ -660,6 +731,7 @@ export class DkgBridge {
       return {
         ...(typeof body.peerId === 'string' ? { peerId: body.peerId } : {}),
         ...(typeof body.version === 'string' ? { version: body.version } : {}),
+        ...this.extractPublisherStatus(body),
       };
     } catch {
       return undefined;

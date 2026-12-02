@@ -2467,7 +2467,17 @@ export function App() {
     } catch (err) {
       flashMood('error', 2400);
       playChimeIfAllowed(playErrorChime);
-      showBanner(`VM anchor failed: ${err instanceof Error ? err.message : 'DKG node unavailable'}`);
+      const rawMsg = err instanceof Error ? err.message : 'DKG node unavailable';
+      if (/async_publisher_unavailable|publisher_disabled|asynchronous publisher/i.test(rawMsg)) {
+        const walletHint = dkgStatus?.operationalWalletAddress
+          ? ` Wallet: ${dkgStatus.operationalWalletAddress}.`
+          : '';
+        showBanner(
+          `On-chain VM anchoring isn't enabled on this DKG node yet. Zero-gas Working Memory (WM) and encrypted team SWM already work without funding. To enable VM anchoring, fund your Base Sepolia (base:84532) wallet with ETH + testnet TRAC and run "dkg publisher enable".${walletHint}`,
+        );
+      } else {
+        showBanner(`VM anchor failed: ${rawMsg}`);
+      }
     }
   };
 
