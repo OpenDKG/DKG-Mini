@@ -871,11 +871,18 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
 
   const daemonVersion = readDaemonPackageVersion();
 
+  const wikiBridge = new DkgWikiBridge({
+    store,
+    dataDir,
+    fetchFn: options.fetchFn as typeof fetch | undefined,
+  });
+
   const mcpServer = new DkgMiniMcpServer({
     store,
     config,
     guard,
     antiSpam,
+    wikiBridge,
     broadcast,
     onItemCreated: async (item) => {
       try {
@@ -895,12 +902,6 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
   const updateChecker = new UpdateChecker({
     store,
     currentVersion: daemonVersion,
-    fetchFn: options.fetchFn as typeof fetch | undefined,
-  });
-
-  const wikiBridge = new DkgWikiBridge({
-    store,
-    dataDir,
     fetchFn: options.fetchFn as typeof fetch | undefined,
   });
 

@@ -413,4 +413,155 @@ export class DkgWikiBridge {
       };
     }
   }
+
+  /** True when a DKG-Wiki URL and valid origin-bound bearer token are configured (#240). */
+  public isMcpConfigured(): boolean {
+    const rawUrl = this.store.getSetting(SETTING_WIKI_URL)?.trim();
+    return Boolean(rawUrl) && this.hasToken();
+  }
+
+  /**
+   * Queries the configured DKG-Wiki Streamable HTTP `/mcp` endpoint for its tool list (#240).
+   * Never throws: returns `[]` if DKG-Wiki is unconfigured, unreachable, or rejects the token,
+   * so Sidekick's own local MCP tools stay available.
+   */
+  public async listMcpTools(): Promise<
+    Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
+  > {
+    if (!this.isMcpConfigured()) return [];
+    const wikiUrl = this.getConfiguredUrl();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4_000);
+    try {
+      const res = await this.fetchFn(`${wikiUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          ...this.buildHeaders(true),
+          accept: 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 'sidekick-list', method: 'tools/list', params: {} }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return [];
+      const payload = (await res.json().catch(() => null)) as {
+        result?: { tools?: unknown };
+      } | null;
+      const rawTools = payload?.result?.tools;
+      if (!Array.isArray(rawTools)) return [];
+      const out: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [];
+      for (const entry of rawTools) {
+        if (!entry || typeof entry !== 'object') continue;
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.name !== 'string' || !obj.name.trim()) continue;
+        out.push({
+          name: obj.name.trim(),
+          description:
+            typeof obj.description === 'string' && obj.description.trim()
+              ? obj.description.trim()
+              : `DKG-Wiki tool: ${obj.name.trim()}`,
+          inputSchema:
+            obj.inputSchema && typeof obj.inputSchema === 'object' && !Array.isArray(obj.inputSchema)
+              ? (obj.inputSchema as Record<string, unknown>)
+              : { type: 'object', properties: {} },
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Proxies a single MCP `tools/call` invocation to the configured DKG-Wiki `/mcp` server (#240). */
+  public async callMcpTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
+    if (!this.isMcpConfigured()) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: 'DKG-Wiki MCP bridge is not configured.' }) }],
+      };
+    }
+    const wikiUrl = this.getConfiguredUrl();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const res = await this.fetchFn(`${wikiUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          ...this.buildHeaders(true),
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `sidekick-call-${Date.now()}`,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+        signal: controller.signal,
+      });
+      if (res.status === 401 || res.status === 403) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: 'DKG-Wiki rejected the bearer token (401/403); update your DKG-Wiki token in Settings.',
+              }),
+            },
+          ],
+        };
+      }
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ error: `DKG-Wiki MCP call failed (HTTP ${res.status})` }),
+            },
+          ],
+        };
+      }
+      const payload = (await res.json().catch(() => null)) as {
+        result?: { content?: Array<{ type: 'text'; text: string }>; isError?: boolean };
+        error?: { message?: string };
+      } | null;
+      if (payload?.error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ error: payload.error.message ?? 'DKG-Wiki MCP error' }),
+            },
+          ],
+        };
+      }
+      if (payload?.result && Array.isArray(payload.result.content)) {
+        return {
+          content: payload.result.content,
+          ...(payload.result.isError ? { isError: true } : {}),
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(payload?.result ?? { ok: true }) }],
+      };
+    } catch {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ error: 'DKG-Wiki MCP request failed or timed out.' }),
+          },
+        ],
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }

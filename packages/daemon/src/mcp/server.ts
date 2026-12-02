@@ -23,6 +23,7 @@ import { loadConfig, type DaemonConfig } from '../config.js';
 import type { DaemonStore, InboxAckRecord } from '../db.js';
 import type { SwmAntiSpamGuard } from '../security/antispam.js';
 import { maxFindingSeverity, type BlackboxGuard } from '../security/blackbox.js';
+import type { DkgWikiBridge } from '../wiki.js';
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const SERVER_NAME = 'dkg-mini-mcp';
@@ -111,6 +112,7 @@ export interface DkgMiniMcpServerOptions {
   config?: DaemonConfig;
   guard?: BlackboxGuard;
   antiSpam?: SwmAntiSpamGuard;
+  wikiBridge?: DkgWikiBridge;
   broadcast?: (event: DaemonWsEvent) => void;
   onItemCreated?: (item: WorkspaceItem) => Promise<void> | void;
   onHandoffCreated?: (
@@ -351,6 +353,8 @@ export class DkgMiniMcpServer {
   private readonly config: DaemonConfig;
   private readonly guard?: BlackboxGuard;
   private readonly antiSpam?: SwmAntiSpamGuard;
+  private readonly wikiBridge?: DkgWikiBridge;
+  private readonly proxiedWikiToolNames = new Set<string>();
   private readonly broadcast?: (event: DaemonWsEvent) => void;
   private readonly onItemCreated?: (item: WorkspaceItem) => Promise<void> | void;
   private readonly onHandoffCreated?: (
@@ -372,6 +376,7 @@ export class DkgMiniMcpServer {
     this.config = options.config ?? loadConfig();
     this.guard = options.guard;
     this.antiSpam = options.antiSpam;
+    this.wikiBridge = options.wikiBridge;
     this.broadcast = options.broadcast;
     this.onItemCreated = options.onItemCreated;
     this.onHandoffCreated = options.onHandoffCreated;
@@ -451,8 +456,10 @@ export class DkgMiniMcpServer {
         case 'ping':
           return makeJsonRpcSuccess(id, {});
 
-        case 'tools/list':
-          return makeJsonRpcSuccess(id, { tools: TOOL_DEFINITIONS });
+        case 'tools/list': {
+          const mergedTools = await this.listAllTools();
+          return makeJsonRpcSuccess(id, { tools: mergedTools });
+        }
 
         case 'tools/call': {
           if (!isRecord(params) || typeof params.name !== 'string' || !params.name.trim()) {
@@ -463,13 +470,23 @@ export class DkgMiniMcpServer {
           if (!isRecord(args)) {
             return makeJsonRpcError(id, -32602, 'Invalid params: tool arguments must be an object');
           }
-          const known = TOOL_DEFINITIONS.some((t) => t.name === toolName);
-          if (!known) {
-            return makeJsonRpcError(id, -32602, `Unknown tool: ${toolName}`);
+          const knownLocal = TOOL_DEFINITIONS.some((t) => t.name === toolName);
+          if (knownLocal) {
+            const result = await this.executeTool(toolName, args);
+            if (isNotification) return null;
+            return makeJsonRpcSuccess(id, result);
           }
-          const result = await this.executeTool(toolName, args);
-          if (isNotification) return null;
-          return makeJsonRpcSuccess(id, result);
+          if (this.wikiBridge?.isMcpConfigured()) {
+            if (!this.proxiedWikiToolNames.has(toolName)) {
+              await this.listAllTools();
+            }
+            if (this.proxiedWikiToolNames.has(toolName)) {
+              const result = await this.wikiBridge.callMcpTool(toolName, args);
+              if (isNotification) return null;
+              return makeJsonRpcSuccess(id, result);
+            }
+          }
+          return makeJsonRpcError(id, -32602, `Unknown tool: ${toolName}`);
         }
 
         case 'resources/list':
@@ -499,6 +516,22 @@ export class DkgMiniMcpServer {
         err instanceof Error ? err.message : 'Internal MCP error',
       );
     }
+  }
+
+  private async listAllTools(): Promise<McpToolDefinition[]> {
+    const localNames = new Set(TOOL_DEFINITIONS.map((t) => t.name));
+    this.proxiedWikiToolNames.clear();
+    if (!this.wikiBridge?.isMcpConfigured()) {
+      return TOOL_DEFINITIONS;
+    }
+    const wikiTools = await this.wikiBridge.listMcpTools();
+    const extra: McpToolDefinition[] = [];
+    for (const tool of wikiTools) {
+      if (localNames.has(tool.name)) continue;
+      this.proxiedWikiToolNames.add(tool.name);
+      extra.push(tool);
+    }
+    return [...TOOL_DEFINITIONS, ...extra];
   }
 
   private async executeTool(
