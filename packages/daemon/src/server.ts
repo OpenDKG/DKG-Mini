@@ -758,6 +758,12 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
     dataDir,
     store,
     resolveConfiguredApiUrl: resolveManagedNodeApiUrl,
+    checkExternalNode: async () => {
+      const status = await dkg.checkStatus({ force: true });
+      return status.connected
+        ? { available: true, url: status.url, version: status.nodeVersion }
+        : { available: false };
+    },
     onReady: () => {
       void dkg
         .checkStatus({ force: true })
@@ -3126,6 +3132,9 @@ export function createDaemonApp(options: CreateDaemonAppOptions = {}): DaemonApp
           }
         }
         store.updateRuntimeSettings(patch, config);
+        if (patch.dkgApiUrl !== undefined) {
+          dkg.resetNodeBinding();
+        }
         sendJson(res, 200, { settings: getPublicSettings() });
         return;
       }

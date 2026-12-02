@@ -162,6 +162,8 @@ export interface DkgBridgeOptions {
    * `null` disables the lookup.
    */
   nodeHomeDir?: string | null;
+  /** Override candidate shared ecosystem DKG home directories (primarily for tests). */
+  sharedNodeHomes?: readonly string[];
 }
 
 export interface DkgSyncSummary {
@@ -224,6 +226,43 @@ export function isAllowedNodeUrl(raw: string): { ok: boolean; reason?: string } 
     ok: false,
     reason: `Refusing to talk to ${u.origin} over plaintext HTTP: a non-local DKG node needs https://`,
   };
+}
+
+/** Known shared OpenDKG / Axiom / Hermes local DKG node homes on this host. */
+export function resolveSharedEcosystemNodeHomes(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.join(homeDir, 'AppData', 'Local');
+    return [
+      path.join(localAppData, 'Axiom', 'modules', 'dkg-home'),
+      path.join(localAppData, 'Axiom', 'modules', 'blackbox', 'agent-blackbox', '.dkg'),
+      path.join(localAppData, 'Axiom', 'modules', 'dkg'),
+      path.join(localAppData, 'hermes', 'blackbox', 'dkg'),
+    ];
+  }
+  if (platform === 'darwin') {
+    const appSupport = path.join(homeDir, 'Library', 'Application Support');
+    const localShare = path.join(homeDir, '.local', 'share');
+    return [
+      path.join(appSupport, 'Axiom', 'modules', 'dkg-home'),
+      path.join(appSupport, 'Axiom', 'modules', 'blackbox', 'agent-blackbox', '.dkg'),
+      path.join(appSupport, 'Axiom', 'modules', 'dkg'),
+      path.join(localShare, 'Axiom', 'modules', 'dkg-home'),
+      path.join(localShare, 'hermes', 'blackbox', 'dkg'),
+      path.join(homeDir, '.hermes', 'blackbox', 'dkg'),
+    ];
+  }
+  const xdgData = env.XDG_DATA_HOME?.trim() || path.join(homeDir, '.local', 'share');
+  return [
+    path.join(xdgData, 'Axiom', 'modules', 'dkg-home'),
+    path.join(xdgData, 'Axiom', 'modules', 'blackbox', 'agent-blackbox', '.dkg'),
+    path.join(xdgData, 'Axiom', 'modules', 'dkg'),
+    path.join(xdgData, 'hermes', 'blackbox', 'dkg'),
+    path.join(homeDir, '.hermes', 'blackbox', 'dkg'),
+  ];
 }
 
 function readLocalNodeHome(dir: string | null | undefined): LocalNodeHome {
@@ -301,12 +340,14 @@ export class DkgBridge {
   private readonly onAutoAcceptHandoff?: (item: WorkspaceItem) => void;
   private readonly passphraseResolver?: () => string;
   private readonly explicitNodeHomeDir: string | null | undefined;
+  private readonly sharedNodeHomes: readonly string[];
   private pollTimer: NodeJS.Timeout | undefined;
   private lastStatus: DkgStatus;
   /** A rediscovered URL lives in memory only and is never written over the user's setting (#87). */
   private discoveredApiUrl: string | undefined;
   /** Base URL for which `discoveredApiUrl` was found; changing `dkgApiUrl` invalidates it. */
   private discoveredForBaseUrl: string | undefined;
+  private readonly verifiedHomeTokensByOrigin = new Map<string, string>();
   private lastProbe: ProbeResult = { reachable: false, authorized: false, isDkgNode: false };
   private lastProbeAt = 0;
   private lastProbeUrl: string | undefined;
@@ -339,6 +380,7 @@ export class DkgBridge {
     this.onAutoAcceptHandoff = options.onAutoAcceptHandoff;
     this.passphraseResolver = options.passphraseResolver;
     this.explicitNodeHomeDir = options.nodeHomeDir;
+    this.sharedNodeHomes = options.sharedNodeHomes ?? resolveSharedEcosystemNodeHomes();
     this.store.discardUnreadableLegacyDeadLetters();
     this.lastStatus = DkgStatusSchema.parse({
       connected: false,
@@ -510,15 +552,64 @@ export class DkgBridge {
     if (!policy.ok) {
       return { reachable: false, authorized: false, isDkgNode: false, error: policy.reason };
     }
+    const initialToken = this.tokenFor(baseUrl);
     let res: Response;
     try {
-      res = await this.requestUrl(baseUrl, '/api/info', { method: 'GET' }, PROBE_TIMEOUT_MS);
+      res = await this.requestUrl(baseUrl, '/api/info', { method: 'GET' }, PROBE_TIMEOUT_MS, {
+        overrideToken: initialToken,
+      });
     } catch (err) {
       return { reachable: false, authorized: false, isDkgNode: false, error: asDkgError(err).message };
     }
     if (res.status === 401 || res.status === 403) {
       // /api/status is public on the node: use it to tell "our node, bad token" from "not a node".
       const pub = await this.publicIdentity(baseUrl);
+      const pinned = this.getPinnedPeerId();
+      if (pub?.peerId && pinned && pinned !== pub.peerId) {
+        return {
+          reachable: true,
+          authorized: false,
+          isDkgNode: false,
+          peerId: pub.peerId,
+          error: `DKG node identity changed: expected ${pinned}, got ${pub.peerId}. Change the node URL in settings to switch nodes.`,
+        };
+      }
+      const origin = normalizeOrigin(baseUrl);
+      if (pub?.peerId && origin) {
+        this.verifiedHomeTokensByOrigin.delete(origin);
+        for (const candidateToken of this.candidateTokensFor(baseUrl)) {
+          if (candidateToken === initialToken) continue;
+          try {
+            const retry = await this.requestUrl(baseUrl, '/api/info', { method: 'GET' }, PROBE_TIMEOUT_MS, {
+              overrideToken: candidateToken,
+            });
+            if (!retry.ok) continue;
+            const retryBody = await this.readJson(retry);
+            const peerId = typeof retryBody?.peerId === 'string' ? retryBody.peerId : undefined;
+            if (!peerId) continue;
+            if (pinned && pinned !== peerId) {
+              return {
+                reachable: true,
+                authorized: false,
+                isDkgNode: false,
+                peerId,
+                error: `DKG node identity changed: expected ${pinned}, got ${peerId}. Change the node URL in settings to switch nodes.`,
+              };
+            }
+            this.verifiedHomeTokensByOrigin.set(origin, candidateToken);
+            if (!pinned) this.pinPeerId(peerId);
+            return {
+              reachable: true,
+              authorized: true,
+              isDkgNode: true,
+              peerId,
+              ...(typeof retryBody?.version === 'string' ? { version: retryBody.version } : {}),
+            };
+          } catch {
+            break;
+          }
+        }
+      }
       return {
         reachable: true,
         authorized: false,
@@ -607,6 +698,14 @@ export class DkgBridge {
     this.store.setSetting('dkgNodePin', JSON.stringify({ baseUrl: this.getBaseApiUrl(), peerId }));
   }
 
+  /** Clears cached node identity pin, discovered local URL, and verified home tokens (e.g. when changing dkgApiUrl). */
+  public resetNodeBinding(): void {
+    this.store.deleteSetting('dkgNodePin');
+    this.verifiedHomeTokensByOrigin.clear();
+    this.discoveredApiUrl = undefined;
+    this.discoveredForBaseUrl = undefined;
+  }
+
   /**
    * Resolves the local node home at call time so the managed `dkg-node-home` created after
    * startup is discovered without a restart.
@@ -636,6 +735,9 @@ export class DkgBridge {
     }
     add(process.env.DKG_HOME);
     add(path.join(os.homedir(), '.dkg'));
+    for (const sharedHome of this.sharedNodeHomes) {
+      add(sharedHome);
+    }
     add(managedNodeHome);
     return candidates;
   }
@@ -682,28 +784,45 @@ export class DkgBridge {
     return true;
   }
 
-  /** Token only for the origin it belongs to: env token for the configured URL, node-home token for the node's own port. */
+  private candidateTokensFor(baseUrl: string): string[] {
+    const origin = normalizeOrigin(baseUrl);
+    if (!origin) return [];
+    if (this.config.dkgAuthToken && origin === normalizeOrigin(this.config.dkgApiUrl)) {
+      return [];
+    }
+    let configuredLoopback = false;
+    let targetLoopback = false;
+    try {
+      configuredLoopback = isLoopbackHost(new URL(this.getBaseApiUrl()).hostname);
+      targetLoopback = isLoopbackHost(new URL(baseUrl).hostname);
+    } catch {
+      return [];
+    }
+    if (!configuredLoopback || !targetLoopback) return [];
+    const tokens: string[] = [];
+    const seen = new Set<string>();
+    for (const dir of this.resolveCandidateNodeHomes()) {
+      const home = readLocalNodeHome(dir);
+      if (home.token && home.port && origin === normalizeOrigin(`http://127.0.0.1:${home.port}`)) {
+        if (!seen.has(home.token)) {
+          seen.add(home.token);
+          tokens.push(home.token);
+        }
+      }
+    }
+    return tokens;
+  }
+
+  /** Token only for the origin it belongs to: env token for the configured URL, verified or node-home token for the node's own port. */
   private tokenFor(baseUrl: string): string | undefined {
     const origin = normalizeOrigin(baseUrl);
     if (!origin) return undefined;
     if (this.config.dkgAuthToken && origin === normalizeOrigin(this.config.dkgApiUrl)) {
       return this.config.dkgAuthToken;
     }
-    let configuredLoopback = false;
-    try {
-      configuredLoopback = isLoopbackHost(new URL(this.getBaseApiUrl()).hostname);
-    } catch {
-      configuredLoopback = false;
-    }
-    if (configuredLoopback) {
-      for (const dir of this.resolveCandidateNodeHomes()) {
-        const home = readLocalNodeHome(dir);
-        if (home.token && home.port && origin === normalizeOrigin(`http://127.0.0.1:${home.port}`)) {
-          return home.token;
-        }
-      }
-    }
-    return undefined;
+    const verified = this.verifiedHomeTokensByOrigin.get(origin);
+    if (verified) return verified;
+    return this.candidateTokensFor(baseUrl)[0];
   }
 
   public getNodeAuthForUrl(baseUrl: string): string | undefined {
@@ -2696,7 +2815,7 @@ export class DkgBridge {
     routePath: string,
     init: RequestInit,
     timeoutMs: number,
-    options: { withToken?: boolean } = {},
+    options: { withToken?: boolean; overrideToken?: string } = {},
   ): Promise<Response> {
     const policy = isAllowedNodeUrl(baseUrl);
     if (!policy.ok) throw new DkgRequestError(policy.reason!, 'refused');
@@ -2704,7 +2823,12 @@ export class DkgBridge {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers = new Headers(init.headers);
-      const token = options.withToken === false ? undefined : this.tokenFor(baseUrl);
+      const token =
+        options.withToken === false
+          ? undefined
+          : options.overrideToken !== undefined
+            ? options.overrideToken
+            : this.tokenFor(baseUrl);
       if (token) headers.set('Authorization', `Bearer ${token}`);
       return await this.fetchFn(`${baseUrl.replace(/\/+$/, '')}${routePath}`, {
         ...init,

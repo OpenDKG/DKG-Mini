@@ -3,9 +3,9 @@ import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 
 /**
  * `loading`: nothing has been read yet. `unreachable`: it could not be read.
- * `stale`: it was read, then the connection dropped.
+ * `unauthorized`: the service answered 401/403. `stale`: it was read, then the connection dropped.
  */
-export type ConnectionNoticeState = 'loading' | 'unreachable' | 'stale';
+export type ConnectionNoticeState = 'loading' | 'unreachable' | 'unauthorized' | 'stale';
 
 interface ConnectionNoticeProps {
   state: ConnectionNoticeState;
@@ -50,6 +50,25 @@ export function ConnectionNotice({ state, retrying, onRetry }: ConnectionNoticeP
             className="h-14 rounded-2xl border border-white/[0.06] bg-white/[0.03]"
           />
         ))}
+      </div>
+    );
+  }
+
+  if (state === 'unauthorized') {
+    return (
+      <div
+        role="alert"
+        data-testid="connection-unauthorized"
+        className="flex flex-col items-center gap-2 rounded-2xl border border-amber-400/30 bg-amber-400/[0.07] px-4 py-7 text-center"
+      >
+        <AlertTriangle size={20} className="text-amber-300/90" />
+        <p className="text-xs font-bold text-white">
+          DKG Sidekick&apos;s background service rejected authentication
+        </p>
+        <p className="text-[11px] leading-relaxed text-amber-100/80">
+          The service is running, but this window&apos;s device bearer token was rejected (HTTP 401). Check your connection token in Settings or retry.
+        </p>
+        <RetryButton retrying={retrying} onRetry={onRetry} />
       </div>
     );
   }

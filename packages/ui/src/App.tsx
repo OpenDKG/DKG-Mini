@@ -68,7 +68,7 @@ import {
   type WorkspaceItem,
   type WorkspaceMode,
 } from '@dkg-mini/shared';
-import { connectDaemonWs, daemonApi, type UpdateStatusResponse, type WikiPromoteResponse } from './lib/api';
+import { ApiError, connectDaemonWs, daemonApi, type UpdateStatusResponse, type WikiPromoteResponse } from './lib/api';
 import {
   captureDisplayFramePng,
   captureFileStamp,
@@ -283,7 +283,7 @@ export function App() {
   const [guardMode, setGuardMode] = useState<GuardMode>('strict');
   const [daemonOnline, setDaemonOnline] = useState(false);
   // Whether saved data has been read at all; an empty list means nothing until it has (#152).
-  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable'>('loading');
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'unreachable' | 'unauthorized'>('loading');
   const [reconnecting, setReconnecting] = useState(false);
   // Files picked in the Drop Shelf and not attached yet. Kept here so Send can see them (#145).
   const [shelfQueue, setShelfQueue] = useState<QueuedLocalFile[]>([]);
@@ -920,9 +920,13 @@ export function App() {
         return next;
       });
       setLoadState('ready');
-    } catch {
+    } catch (err) {
       setDaemonOnline(false);
-      setLoadState((prev) => (prev === 'ready' ? 'ready' : 'unreachable'));
+      const nextFailure =
+        err instanceof ApiError && (err.status === 401 || err.status === 403)
+          ? 'unauthorized'
+          : 'unreachable';
+      setLoadState((prev) => (prev === 'ready' ? 'ready' : nextFailure));
     }
   }, []);
 

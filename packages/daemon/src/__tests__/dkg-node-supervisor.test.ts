@@ -677,6 +677,58 @@ describe('DkgNodeSupervisor', () => {
     expect(getHeaderValue(init, 'authorization')).toBe('Bearer test-token-abc');
     expect((sup.getStatus() as any).version).toBe('10.1.3');
   });
+
+  it('adopts an existing healthy local DKG node without installing or spawning a duplicate (#237)', async () => {
+    const store = new MemoryStore();
+    const entrypointPath = writeEntrypoint(entrypointPathFor(dataDir));
+    const { spawnFn } = makeSpawnFn();
+    const installFn = vi.fn(async () => undefined);
+    const checkExternalNode = vi.fn(async () => ({
+      available: true,
+      url: 'http://127.0.0.1:9200',
+      version: '10.1.2',
+    }));
+
+    const sup = makeSupervisor({ store, spawnFn, installFn, checkExternalNode, entrypointPath });
+    await sup.installAndStart();
+
+    expect(installFn).not.toHaveBeenCalled();
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(checkExternalNode).toHaveBeenCalledTimes(1);
+    expect(sup.getStatus()).toMatchObject({
+      state: 'running',
+      enabled: true,
+      apiUrl: 'http://127.0.0.1:9200',
+      version: '10.1.2',
+    });
+    expect(sup.getStatus().pid).toBeUndefined();
+
+    await sup.autoStartIfEnabled();
+    expect(spawnFn).not.toHaveBeenCalled();
+    await expect(sup.close()).resolves.toBeUndefined();
+  });
+
+  it('never calls checkExternalNode in zero-network standby and still fails closed on tarball checksum mismatch', async () => {
+    const store = new MemoryStore();
+    const checkExternalNode = vi.fn(async () => ({
+      available: true,
+      url: 'http://127.0.0.1:9200',
+      version: '10.1.2',
+    }));
+    const { spawnFn } = makeSpawnFn();
+    const installFn = vi.fn(async () => undefined);
+
+    const sup = makeSupervisor({ store, spawnFn, installFn, checkExternalNode });
+    await sup.autoStartIfEnabled();
+    expect(checkExternalNode).not.toHaveBeenCalled();
+
+    const tarballPath = path.join(dataDir, 'bad-tarball.tgz');
+    fs.writeFileSync(tarballPath, 'bad');
+    await expect(
+      sup.installAndStart({ tarballPath, expectedSha256: 'f'.repeat(64) }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+    expect(checkExternalNode).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------

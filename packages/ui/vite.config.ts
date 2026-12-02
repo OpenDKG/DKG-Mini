@@ -15,10 +15,22 @@ import { VitePWA } from 'vite-plugin-pwa';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const repoEnv = { ...loadEnv('development', repoRoot, 'DKG_MINI_'), ...process.env };
 
+function appLocalDataConnectionFile(): string {
+  const home = os.homedir();
+  const base =
+    process.platform === 'win32'
+      ? process.env.LOCALAPPDATA?.trim() || path.join(home, 'AppData', 'Local')
+      : process.platform === 'darwin'
+        ? path.join(home, 'Library', 'Application Support')
+        : process.env.XDG_DATA_HOME?.trim() || path.join(home, '.local', 'share');
+  return path.join(base, 'org.origintrail.dkgmini', 'connection.json');
+}
+
 function connectionFileCandidates(): string[] {
   const out: string[] = [];
   if (repoEnv.DKG_MINI_CONNECTION_FILE) out.push(path.resolve(repoEnv.DKG_MINI_CONNECTION_FILE));
   if (repoEnv.DKG_MINI_DATA_DIR) out.push(path.join(path.resolve(repoEnv.DKG_MINI_DATA_DIR), 'connection.json'));
+  out.push(appLocalDataConnectionFile());
   out.push(path.join(os.homedir(), '.dkg-mini', 'connection.json'));
   return out;
 }
@@ -34,12 +46,16 @@ function pidAlive(pid: unknown): boolean {
   }
 }
 
-function readDaemonConnection(): { url: string; token: string } | null {
+function readDaemonConnection(expectedUrl?: string): { url: string; token: string } | null {
   for (const file of connectionFileCandidates()) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { url?: unknown; token?: unknown; pid?: unknown };
       if (typeof parsed.url === 'string' && typeof parsed.token === 'string' && parsed.token && pidAlive(parsed.pid)) {
-        return { url: parsed.url.replace(/\/+$/, ''), token: parsed.token };
+        const normalizedUrl = parsed.url.replace(/\/+$/, '');
+        if (expectedUrl && normalizedUrl !== expectedUrl) {
+          continue;
+        }
+        return { url: normalizedUrl, token: parsed.token };
       }
     } catch {
       // try next
@@ -59,7 +75,7 @@ type ProxyLike = {
 function injectDaemonToken(proxy: ProxyLike): void {
   const add = (proxyReq: { getHeader(n: string): unknown; setHeader(n: string, v: string): void }) => {
     if (proxyReq.getHeader('authorization')) return;
-    const connection = readDaemonConnection();
+    const connection = readDaemonConnection(daemonTarget);
     // Only send the token to the daemon that wrote it.
     if (connection && connection.url === daemonTarget) {
       proxyReq.setHeader('authorization', `Bearer ${connection.token}`);
