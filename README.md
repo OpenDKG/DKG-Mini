@@ -139,6 +139,7 @@ DKG Sidekick is a monorepo with four main layers:
 
 ## Documentation
 
+- [docs/REPO_DROP_IN_KIT.md](docs/REPO_DROP_IN_KIT.md) — Drop-in `.mcp.json` and `AGENTS.md` template for IDE-first teams (OpenChamber, OpenBot, Cursor, Claude Code, VS Code)
 - [docs/DESKTOP_DAEMON.md](docs/DESKTOP_DAEMON.md) — Bundled sidecar daemon lifecycle, orphan reaping, and supervision
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — Wire formats, actor identities, invite cards, inbox semantics, and handoff guardrails
 - [docs/V10-MESSAGING-HANDOFF.md](docs/V10-MESSAGING-HANDOFF.md) — OriginTrail DKG V10 zero-gas messaging, encrypted groups, and session handoffs
